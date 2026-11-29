@@ -1,3 +1,5 @@
+import { mountSearchTermDashboard } from './search-terms.mjs';
+
 const messages={
   UNAUTHENTICATED:'请先登录工作台，再打开店铺广告接入。',IDENTITY_NETWORK_DISABLED:'接入服务尚未启用，请等待上线确认。',
   AMAZON_NETWORK_DISABLED:'真实授权尚未启用，请等待上线确认。',NOT_FOUND:'没有该店铺的访问权限。',
@@ -13,42 +15,72 @@ const messages={
   REAUTHORIZATION_REQUIRED:'授权已失效，请重新生成链接并完成授权。',CONSENT_EXPIRED:'授权已到期，请重新授权。',
   REPORT_ACCESS_DENIED:'广告数据访问被拒绝，请核对广告权限。',REPORT_GENERATION_FAILED:'亚马逊报表生成失败，已保留上次有效数据。',
   REPORT_DEADLINE:'报表长时间未完成，已保留上次有效数据。',REPORT_BINDING_UNAVAILABLE:'账户或操作人的权限已变化，更新已暂停。',
-  REPORT_PROVIDER_UNAVAILABLE:'亚马逊服务暂时不可用，系统将自动重试。',COPY_FAILED:'浏览器未允许自动复制，请选中下方链接手动复制。'
+  REPORT_PROVIDER_UNAVAILABLE:'亚马逊服务暂时不可用，系统将自动重试。',COPY_FAILED:'浏览器未允许自动复制，请选中下方链接手动复制。',
+  INVALID_DATE_RANGE:'结束日期不能早于开始日期。'
 };
 const message=code=>messages[code]??'操作未完成，请稍后刷新状态；上次有效数据会保留。';
 const dt=v=>v?new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Shanghai'}).format(new Date(v)):'—';
 const count=v=>v==null?'—':BigInt(v).toLocaleString('zh-CN');
 const money=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
-export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,clipboard=globalThis.navigator?.clipboard,pollMs=10000,demo=false}){
-  let storeId='',stores=[],requestId=null,authorizationUrl='',expiresAt=0,profiles=[],selected=null,busy=false,disposed=false,revision=0,timer;
+export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,clipboard=globalThis.navigator?.clipboard,pollMs=10000,demo=false,initialTab='overview'}){
+  let storeId='',stores=[],requestId=null,authorizationUrl='',expiresAt=0,profiles=[],selected=null,busy=false,disposed=false,revision=0,timer,activeTab=initialTab;
   const lifecycle=new AbortController();
   const origin=new URL(apiOrigin).origin;
   if(!(origin==='https://api.amzwn.com'||(demo&&/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))))throw new Error('UNAPPROVED_API_ORIGIN');
-  root.innerHTML=`<div class="ads-row"><h1>店铺广告接入</h1><span class="ads-subtle">美国站 · Sponsored Products</span></div>
-    <p class="ads-banner" data-demo hidden>本地模拟：虚构账户和报表，链接不能用于真实店铺。</p>
-    <div class="ads-row"><label>店铺 <select data-store aria-label="店铺"></select></label><button class="ads-button" data-refresh>刷新状态</button></div>
+  root.innerHTML=`<div class="ads-row ads-hero"><h1>店铺广告接入与<span class="ads-accent">分析</span></h1><span class="ads-subtle">美国站 · Sponsored Products</span></div>
+    <p class="ads-banner" data-demo hidden>本地预览：使用隔离本地数据库，不会改动线上生产环境。</p>
+    <div class="ads-row">
+      <label>店铺 <select data-store aria-label="店铺"></select></label>
+      <button class="ads-button" data-refresh>刷新状态</button>
+      <nav class="ads-tabs" role="tablist" aria-label="视图切换">
+        <button type="button" role="tab" class="ads-tab" data-tab="overview" aria-selected="true">授权与活动日报</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="search-terms" aria-selected="false">搜索词分析看板</button>
+      </nav>
+    </div>
     <p data-status role="status" aria-live="polite">正在检查工作台登录状态…</p><p class="ads-error" data-error role="alert" hidden></p>
-    <section class="ads-panel"><h2>1. 生成链接，到店铺紫鸟确认授权</h2><p>生成后复制到该店铺紫鸟的新标签页打开，在亚马逊页面核对 LanJiang Data Reports 并确认。</p>
-    <button class="ads-button ads-primary" data-generate>生成授权链接</button><div data-link-panel hidden><label>本次授权链接<textarea class="ads-link" data-link readonly spellcheck="false" aria-label="本次授权链接"></textarea></label>
-    <div class="ads-row"><button class="ads-button" data-copy>复制链接</button><span data-expiry></span></div></div></section>
-    <section class="ads-panel" data-confirm-panel hidden><h2>2. 确认美国广告账户</h2><p>请核对名称、账户编号和美国站归属。尚未确认时，不会开始读取报表。</p><div data-profiles></div>
-    <label class="ads-check"><input type="checkbox" data-ownership><span data-ownership-label>我已核对这个美国广告账户属于当前店铺。</span></label>
-    <label class="ads-check"><input type="checkbox" data-auto><span>确认后启用每日自动更新，回刷近14个完整日期；广告销售额与订单采用7天归因。</span></label>
-    <button class="ads-button ads-primary" data-confirm>确认美国站并启用自动更新</button></section>
-    <section class="ads-panel"><div class="ads-row"><h2>广告数据</h2><span data-sync class="ads-subtle">尚未绑定美国广告账户</span></div>
-    <p data-warning class="ads-error" hidden></p><p class="ads-subtle">USD · 站点当地日期 · 7天归因，近期销售额和订单可能回补。</p>
-    <div class="ads-table-wrap"><table><thead><tr><th>日期</th><th class="ads-number">活动数</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">广告销售额 USD</th><th class="ads-number">广告订单</th></tr></thead><tbody data-daily></tbody></table></div>
-    <details><summary>数据状态</summary><div data-details></div></details><button class="ads-button" data-disable hidden>停用此店铺的 Ads 接入</button></section>`;
+    <div data-view-overview class="ads-view-stack">
+      <section class="ads-panel"><h2>1. 生成链接，到店铺紫鸟确认授权</h2><p>生成后复制到该店铺紫鸟的新标签页打开，在亚马逊页面核对 LanJiang Data Reports 并确认。</p>
+      <button class="ads-button ads-primary" data-generate>生成授权链接</button><div data-link-panel hidden><label>本次授权链接<textarea class="ads-link" data-link readonly spellcheck="false" aria-label="本次授权链接"></textarea></label>
+      <div class="ads-row"><button class="ads-button" data-copy>复制链接</button><span data-expiry></span></div></div></section>
+      <section class="ads-panel" data-confirm-panel hidden><h2>2. 确认美国广告账户</h2><p>请核对名称、账户编号和美国站归属。尚未确认时，不会开始读取报表。</p><div data-profiles></div>
+      <label class="ads-check"><input type="checkbox" data-ownership><span data-ownership-label>我已核对这个美国广告账户属于当前店铺。</span></label>
+      <label class="ads-check"><input type="checkbox" data-auto><span>确认后启用每日自动更新，回刷近14个完整日期；广告销售额与订单采用7天归因。</span></label>
+      <button class="ads-button ads-primary" data-confirm>确认美国站并启用自动更新</button></section>
+      <section class="ads-panel"><div class="ads-row"><h2>广告数据（活动日报）</h2><span data-sync class="ads-subtle">尚未绑定美国广告账户</span></div>
+      <p data-warning class="ads-error" hidden></p><p class="ads-subtle">USD · 站点当地日期 · 7天归因，近期销售额和订单可能回补。</p>
+      <div class="ads-table-wrap"><table><thead><tr><th>日期</th><th class="ads-number">活动数</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">广告销售额 USD</th><th class="ads-number">广告订单</th></tr></thead><tbody data-daily></tbody></table></div>
+      <details><summary>数据状态</summary><div data-details></div></details><button class="ads-button" data-disable hidden>停用此店铺的 Ads 接入</button></section>
+    </div>
+    <div data-view-search-terms class="ads-view-stack" hidden></div>`;
   const el=k=>root.querySelector(`[data-${k}]`),say=t=>{if(!disposed)el('status').textContent=t;},error=e=>{if(disposed)return;el('error').hidden=!e;el('error').textContent=e?message(e.code??e.message):'';};
   el('demo').hidden=!demo;
   const controls=()=>{if(disposed)return;const canManage=stores.find(s=>s.id===storeId)?.can_manage;for(const key of ['generate','confirm','disable'])el(key).disabled=busy||!canManage;
     el('store').disabled=busy;el('copy').disabled=!authorizationUrl||Date.now()>=expiresAt;};
-  const call=async(path,{method='GET',body}={})=>{
+  const callRaw=async(path,{method='GET',body}={})=>{
     const session=await getSession();if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});if(!session?.access_token)throw Object.assign(new Error('UNAUTHENTICATED'),{code:'UNAUTHENTICATED'});
     const r=await transport(origin+path,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.any([lifecycle.signal,AbortSignal.timeout(15000)]),
       headers:{authorization:`Bearer ${session.access_token}`,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
-    const data=await r.json();if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});if(!r.ok)throw Object.assign(new Error(data.error),{code:data.error});return data;
+    if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
+    if(!r.ok){let err='REQUEST_FAILED';try{err=(await r.json()).error||err;}catch{}throw Object.assign(new Error(err),{code:err});}
+    return r;
   };
+  const call=async(path,opts={})=>(await callRaw(path,opts)).json();
+  let stView=null;
+  const ensureStView=()=>{if(!stView)stView=mountSearchTermDashboard(el('view-search-terms'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e)});return stView;};
+  function setTab(tab){
+    activeTab=tab==='search-terms'?'search-terms':'overview';
+    el('view-overview').hidden=activeTab!=='overview';
+    el('view-search-terms').hidden=activeTab!=='search-terms';
+    for(const btn of root.querySelectorAll('[data-tab]')){
+      const active=btn.dataset.tab===activeTab;
+      btn.setAttribute('aria-selected',String(active));
+      btn.classList.toggle('ads-tab-active',active);
+    }
+    if(activeTab==='search-terms'){const view=ensureStView();if(storeId)view.reload();}
+  }
+  for(const btn of root.querySelectorAll('[data-tab]'))btn.addEventListener('click',()=>setTab(btn.dataset.tab));
+  setTab(activeTab);
+
   function clearLink(){authorizationUrl='';expiresAt=0;if(disposed)return;el('link').value='';el('link-panel').hidden=true;controls();}
   function renderProfiles(items){
     const signature=JSON.stringify(items.map(p=>[p.grant_id,p.profile_id,p.discovery_expires_at]));
@@ -78,6 +110,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
         if(r.status==='succeeded'){clearLink();requestId=null;say(profiles.length?'已收到亚马逊授权，请在下方核对美国广告账户。':'账户状态已更新。');}
         else if(['failed','uncertain','cancelled','expired'].includes(r.status)){clearLink();requestId=null;say(r.status==='expired'?'授权链接已过期，请重新生成。':message(r.resultCode));}
       }
+      if(activeTab==='search-terms'&&stView)await stView.reload();
       controls();
     }catch(e){if(at===revision&&!disposed)error(e);}
   }
@@ -100,10 +133,10 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
   }));
   el('refresh').addEventListener('click',()=>{error(null);refresh();});
   for(const key of ['ownership','auto'])el(key).addEventListener('change',()=>error(null));
-  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;error(null);refresh();});
+  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();error(null);refresh();});
   async function init(){try{stores=(await call('/ads-auth/stores')).stores;if(disposed)return;el('store').replaceChildren();for(const s of stores){const o=document.createElement('option');o.value=s.id;o.textContent=s.name;el('store').append(o);}
-    storeId=stores[0]?.id??'';controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权。':'尚未登记可访问的试点店铺，请联系工作台管理员。');await refresh();
+    storeId=stores[0]?.id??'';controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权；已绑定的店铺可直接切到「搜索词分析看板」。':'尚未登记可访问的试点店铺，请联系工作台管理员。');await refresh();
   }catch(e){if(disposed)return;error(e);say('暂时无法读取接入状态。');controls();}}
-  init();timer=setInterval(()=>{if(authorizationUrl&&Date.now()>=expiresAt){clearLink();say('链接已过期，请重新生成。');}if(!busy)refresh();},pollMs);
-  return {refresh,destroy(){disposed=true;clearInterval(timer);lifecycle.abort();authorizationUrl='';expiresAt=0;root.replaceChildren();}};
+  init();timer=setInterval(()=>{if(authorizationUrl&&Date.now()>=expiresAt){clearLink();say('链接已过期，请重新生成。');}if(!busy&&activeTab==='overview')refresh();},pollMs);
+  return {refresh,setTab,destroy(){disposed=true;clearInterval(timer);lifecycle.abort();clearLink();root.replaceChildren();}};
 }
