@@ -1,3 +1,5 @@
+import { createCampaignLink } from './campaign-link.mjs';
+
 const MATCH_LABELS = {
   EXACT: '精准 EXACT',
   PHRASE: '词组 PHRASE',
@@ -20,7 +22,7 @@ const fmtSignedMoney = (a, b) => {
   return `${d > 0 ? '+' : ''}${d.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, onError }) {
+export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, onError, onOpenCampaign = null }) {
   const state = {
     startDate: '',
     endDate: '',
@@ -296,8 +298,19 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       const asinText = p.adGroupAsins.length
         ? p.adGroupAsins.join(', ') + (p.isMultiAsinAdGroup ? ' [多商品组级对照]' : '')
         : '— 未匹配';
+      const campCell = document.createElement('span');
+      campCell.className = 'st-camp-cell';
+      campCell.append(
+        createCampaignLink({
+          campaignId: p.campaignId,
+          campaignName: p.campaignName,
+          storeId: getStoreId(),
+          onOpenCampaign,
+        }),
+        document.createTextNode(` (${p.campaignStatus})`),
+      );
       const cells = [
-        `${p.campaignName} (${p.campaignStatus})`,
+        campCell,
         p.adGroupName,
         `${p.targeting || p.keyword} · ${matchLabel(p.matchType)}`,
         asinText,
@@ -310,7 +323,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       ];
       cells.forEach((v, i) => {
         const td = document.createElement('td');
-        td.textContent = v;
+        if (v instanceof Node) td.append(v);
+        else td.textContent = v;
         if (i >= 4) td.className = 'ads-number';
         tr.append(td);
       });

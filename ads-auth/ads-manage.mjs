@@ -1,4 +1,5 @@
 import { mountSearchTermDashboard } from './search-terms.mjs';
+import { createCampaignLink } from './campaign-link.mjs';
 
 const STATE_LABEL = Object.freeze({
   ENABLED: '投放中',
@@ -350,14 +351,13 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
   }
 
   function makeCampaignNameNode(campaignId, campaignName) {
-    if (onOpenCampaign && campaignId) {
-      return makeDrillButton(campaignName || campaignId, () => onOpenCampaign(campaignId, campaignName));
-    }
-    const span = document.createElement('span');
-    span.className = 'am-ellipsis';
-    span.title = campaignName || campaignId || '';
-    span.textContent = campaignName || campaignId || '—';
-    return span;
+    return createCampaignLink({
+      campaignId,
+      campaignName,
+      storeId: getStoreId(),
+      countryCode: queryState.countryCode,
+      onOpenCampaign,
+    });
   }
 
   function columnsForTab(tab) {
@@ -649,7 +649,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
     renderChips();
     if (activeSubTab === 'search-terms') {
       if (!stEmbedded) {
-        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, onError });
+        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, onError, onOpenCampaign });
       }
       await stEmbedded.reload();
       return;

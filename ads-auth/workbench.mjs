@@ -1,5 +1,7 @@
 import { mountSearchTermDashboard } from './search-terms.mjs';
 import { mountAdsManage } from './ads-manage.mjs';
+import { mountCampaignDetail } from './campaign-detail.mjs';
+import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 
 const messages={
   UNAUTHENTICATED:'请先登录工作台，再打开店铺广告接入。',IDENTITY_NETWORK_DISABLED:'接入服务尚未启用，请等待上线确认。',
@@ -58,6 +60,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
       <details><summary>数据状态</summary><div data-details></div></details><button class="ads-button" data-disable hidden>停用此店铺的 Ads 接入</button></section>
     </div>
     <div data-view-ads-manage class="ads-view-stack" hidden></div>
+    <div data-view-campaign-detail class="ads-view-stack" hidden></div>
     <div data-view-search-terms class="ads-view-stack" hidden></div>`;
   const el=k=>root.querySelector(`[data-${k}]`),say=t=>{if(!disposed)el('status').textContent=t;},error=e=>{if(disposed)return;el('error').hidden=!e;el('error').textContent=e?message(e.code??e.message):'';};
   el('demo').hidden=!demo;
@@ -84,24 +87,70 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
     return r;
   };
   const call=async(path,opts={})=>(await callRaw(path,opts)).json();
-  let stView=null,amView=null;
-  const ensureStView=()=>{if(!stView)stView=mountSearchTermDashboard(el('view-search-terms'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e)});return stView;};
-  const ensureAmView=()=>{if(!amView)amView=mountAdsManage(el('view-ads-manage'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e)});return amView;};
-  function setTab(tab){
-    activeTab=(tab==='search-terms'||tab==='ads-manage')?tab:'overview';
-    el('view-overview').hidden=activeTab!=='overview';
-    el('view-ads-manage').hidden=activeTab!=='ads-manage';
-    el('view-search-terms').hidden=activeTab!=='search-terms';
+  let stView=null,amView=null,cdView=null,detailOpen=false,returnSnapshot=null;
+  const ensureStView=()=>{if(!stView)stView=mountSearchTermDashboard(el('view-search-terms'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e),onOpenCampaign:(id,name)=>openCampaign(id,name)});return stView;};
+  const ensureAmView=()=>{if(!amView)amView=mountAdsManage(el('view-ads-manage'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e),onOpenCampaign:(id,name)=>openCampaign(id,name)});return amView;};
+  const ensureCdView=()=>{if(!cdView)cdView=mountCampaignDetail(el('view-campaign-detail'),{call,getStoreId:()=>storeId,onBack:()=>closeCampaign(),onError:e=>error(e)});return cdView;};
+  function syncNavHighlight(highlightTab){
     for(const btn of root.querySelectorAll('[data-tab]')){
-      const active=btn.dataset.tab===activeTab;
+      const active=btn.dataset.tab===highlightTab;
       btn.setAttribute('aria-selected',String(active));
       btn.classList.toggle('ads-tab-active',active);
     }
-    if(activeTab==='search-terms'){const view=ensureStView();if(storeId)view.reload();}
-    if(activeTab==='ads-manage'){const view=ensureAmView();if(storeId)view.reload();}
   }
+  function setTab(tab,{reloadView=true,clearCampaignUrl=true}={}){
+    detailOpen=false;
+    activeTab=(tab==='search-terms'||tab==='ads-manage')?tab:'overview';
+    el('view-overview').hidden=activeTab!=='overview';
+    el('view-ads-manage').hidden=activeTab!=='ads-manage';
+    el('view-campaign-detail').hidden=true;
+    el('view-search-terms').hidden=activeTab!=='search-terms';
+    syncNavHighlight(activeTab);
+    if(clearCampaignUrl)syncCampaignUrl(null,{replace:true});
+    if(reloadView){
+      if(activeTab==='search-terms'){const view=ensureStView();if(storeId)view.reload();}
+      if(activeTab==='ads-manage'){const view=ensureAmView();if(storeId)view.reload();}
+    }
+  }
+  function openCampaign(campaignId,campaignName='',{pushUrl=true,countryCode='US'}={}){
+    if(!campaignId)return;
+    if(!detailOpen){
+      returnSnapshot={fromTab:activeTab,scrollY:typeof globalThis.scrollY==='number'?globalThis.scrollY:0};
+    }
+    detailOpen=true;
+    el('view-overview').hidden=true;
+    el('view-ads-manage').hidden=true;
+    el('view-search-terms').hidden=true;
+    el('view-campaign-detail').hidden=false;
+    // Highlight top-level 广告管理 tab while viewing campaign detail (full-site convention)
+    syncNavHighlight('ads-manage');
+    if(pushUrl)syncCampaignUrl(campaignId,{storeId,countryCode,replace:false});
+    const view=ensureCdView();
+    if(storeId)view.open(campaignId,{countryCode});
+    if(typeof globalThis.scrollTo==='function')globalThis.scrollTo(0,0);
+  }
+  function closeCampaign({restoreScroll=true,syncUrl=true}={}){
+    const snap=returnSnapshot;
+    returnSnapshot=null;
+    const targetTab=snap?.fromTab&&['overview','ads-manage','search-terms'].includes(snap.fromTab)?snap.fromTab:'ads-manage';
+    // Restore previous view WITHOUT reloading so expanded search terms & filters stay intact!
+    const hasMountedTarget=(targetTab==='search-terms'&&!!stView)||(targetTab==='ads-manage'&&!!amView)||(targetTab==='overview');
+    setTab(targetTab,{reloadView:!hasMountedTarget,clearCampaignUrl:syncUrl});
+    if(restoreScroll&&snap&&typeof globalThis.scrollTo==='function'){
+      const y=snap.scrollY??0;
+      const run=()=>globalThis.scrollTo(0,y);
+      if(typeof globalThis.requestAnimationFrame==='function')globalThis.requestAnimationFrame(run);
+      else run();
+    }
+  }
+  const onPopState=()=>{
+    const parsed=parseCampaignFromUrl();
+    if(parsed?.campaignId){openCampaign(parsed.campaignId,'',{pushUrl:false,countryCode:parsed.countryCode||'US'});}
+    else if(detailOpen){closeCampaign({restoreScroll:true,syncUrl:false});}
+  };
+  if(typeof globalThis.addEventListener==='function')globalThis.addEventListener('popstate',onPopState);
   for(const btn of root.querySelectorAll('[data-tab]'))btn.addEventListener('click',()=>setTab(btn.dataset.tab));
-  setTab(activeTab);
+  setTab(activeTab,{reloadView:false,clearCampaignUrl:false});
 
   function clearLink(){authorizationUrl='';expiresAt=0;if(disposed)return;el('link').value='';el('link-panel').hidden=true;controls();}
   function renderProfiles(items){
@@ -113,7 +162,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
       text.textContent=`${p.account_name||'账户未提供名称'} · 美国 US · ${p.currency_code} · ${p.timezone} ｜账户 ${p.advertiser_id} ｜profile ${p.profile_id}`;
       label.append(radio,text);el('profiles').append(label);}
   }
-  async function refresh(){
+  async function refresh({skipSubView=false}={}){
     if(!storeId||disposed)return;const at=revision,id=storeId;
     try{
       const [d,p]=await Promise.all([call(`/ads-auth/dashboard?storeId=${id}`),call(`/ads-auth/discoveries?storeId=${id}`).catch(e=>{if(stores.find(s=>s.id===id)?.can_manage)throw e;return {profiles:[]};})]);
@@ -132,8 +181,11 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
         if(r.status==='succeeded'){clearLink();requestId=null;say(profiles.length?'已收到亚马逊授权，请在下方核对美国广告账户。':'账户状态已更新。');}
         else if(['failed','uncertain','cancelled','expired'].includes(r.status)){clearLink();requestId=null;say(r.status==='expired'?'授权链接已过期，请重新生成。':message(r.resultCode));}
       }
-      if(activeTab==='search-terms'&&stView)await stView.reload();
-      if(activeTab==='ads-manage'&&amView)await amView.reload();
+      if(!skipSubView){
+        if(detailOpen&&cdView)await cdView.reload();
+        else if(activeTab==='search-terms'&&stView)await stView.reload();
+        else if(activeTab==='ads-manage'&&amView)await amView.reload();
+      }
       controls();
     }catch(e){if(at===revision&&!disposed)error(e);}
   }
@@ -156,10 +208,15 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
   }));
   el('refresh').addEventListener('click',()=>{error(null);refresh();});
   for(const key of ['ownership','auto'])el(key).addEventListener('change',()=>error(null));
-  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();amView?.resetForStore();error(null);refresh();});
+  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();amView?.resetForStore();cdView?.resetForStore();if(detailOpen)setTab('ads-manage',{reloadView:false});error(null);refresh();});
   async function init(){try{stores=(await call('/ads-auth/stores')).stores;if(disposed)return;el('store').replaceChildren();for(const s of stores){const o=document.createElement('option');o.value=s.id;o.textContent=s.name;el('store').append(o);}
-    storeId=stores[0]?.id??'';controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权；已绑定的店铺可直接切到「广告管理」或「搜索词分析看板」。':'尚未登记可访问的试点店铺，请联系工作台管理员。');await refresh();
+    const urlTarget=parseCampaignFromUrl();
+    if(urlTarget?.storeId&&stores.some(s=>s.id===urlTarget.storeId)){storeId=urlTarget.storeId;el('store').value=storeId;}
+    else{storeId=stores[0]?.id??'';}
+    controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权；已绑定的店铺可直接切到「广告管理」或「搜索词分析看板」。':'尚未登记可访问的试点店铺，请联系工作台管理员。');
+    if(urlTarget?.campaignId&&storeId){openCampaign(urlTarget.campaignId,'',{pushUrl:false,countryCode:urlTarget.countryCode||'US'});await refresh({skipSubView:true});}
+    else{await refresh();}
   }catch(e){if(disposed)return;error(e);say('暂时无法读取接入状态。');controls();}}
-  init();timer=setInterval(()=>{if(authorizationUrl&&Date.now()>=expiresAt){clearLink();say('链接已过期，请重新生成。');}if(!busy&&activeTab==='overview')refresh();},pollMs);
-  return {refresh,setTab,destroy(){disposed=true;clearInterval(timer);lifecycle.abort();clearLink();root.replaceChildren();}};
+  init();timer=setInterval(()=>{if(authorizationUrl&&Date.now()>=expiresAt){clearLink();say('链接已过期，请重新生成。');}if(!busy&&!detailOpen&&activeTab==='overview')refresh();},pollMs);
+  return {refresh,setTab,openCampaign,closeCampaign,destroy(){disposed=true;clearInterval(timer);if(typeof globalThis.removeEventListener==='function')globalThis.removeEventListener('popstate',onPopState);lifecycle.abort();clearLink();root.replaceChildren();}};
 }

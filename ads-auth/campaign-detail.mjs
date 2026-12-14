@@ -1,0 +1,689 @@
+const STATE_LABEL = Object.freeze({
+  ENABLED: '投放中',
+  PAUSED: '已暂停',
+  ARCHIVED: '已归档',
+});
+const STRATEGY_LABEL = Object.freeze({
+  LEGACY_FOR_SALES: '动态竞价-仅降低',
+  AUTO_FOR_SALES: '动态竞价-提高和降低',
+  MANUAL: '固定竞价',
+  RULE_BASED: '基于规则',
+  OTHER: '其他',
+});
+const TARGETING_LABEL = Object.freeze({
+  MANUAL: '手动投放',
+  AUTO: '自动投放',
+});
+const PLACEMENT_LABEL = Object.freeze({
+  PLACEMENT_TOP: '搜索结果顶部',
+  PLACEMENT_REST_OF_SEARCH: '其余搜索位置',
+  PLACEMENT_PRODUCT_PAGE: '商品页面',
+  OFF_AMAZON: '站外 (Off Amazon)',
+  OTHER: '其他位置',
+});
+const MATCH_LABEL = Object.freeze({
+  BROAD: '广泛',
+  PHRASE: '词组',
+  EXACT: '精准',
+  NEGATIVE_EXACT: '精准否定',
+  NEGATIVE_PHRASE: '词组否定',
+  NEGATIVE_BROAD: '广泛否定',
+  TARGETING_EXPRESSION: '商品/分类定向',
+  TARGETING_EXPRESSION_PREDEFINED: '自动匹配',
+});
+
+const intFmt = v => (v === null || v === undefined ? '—' : Number(v).toLocaleString('zh-CN'));
+const moneyFmt = (v, symbol = '$') => (v === null || v === undefined ? '—' : `${symbol}${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const pctFmt = v => (v === null || v === undefined ? '—' : `${(Number(v) * 100).toFixed(2)}%`);
+const syncFmt = iso => {
+  if (!iso) return { text: '未同步', stale: true };
+  const d = new Date(iso);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return { text: `同步于 ${mm}-${dd} ${hh}:${mi}`, stale: (Date.now() - +d) > 24 * 3600_000 };
+};
+
+function makeStateBadge(state) {
+  const span = document.createElement('span');
+  const cls = state === 'ENABLED' ? 'am-state-on' : state === 'PAUSED' ? 'am-state-paused' : 'am-state-arch';
+  span.className = `am-state ${cls}`;
+  span.textContent = STATE_LABEL[state] ?? (state || '—');
+  return span;
+}
+
+function makeSyncTag(iso) {
+  const { text, stale } = syncFmt(iso);
+  const span = document.createElement('span');
+  span.className = `am-sync-ts${stale ? ' am-sync-stale' : ''}`;
+  span.textContent = text;
+  return span;
+}
+
+function makeDeltaBadge(deltaObj, { lowerIsBetter = false } = {}) {
+  const span = document.createElement('span');
+  span.className = 'cd-delta cd-delta-flat';
+  if (!deltaObj || (deltaObj.pct === null && deltaObj.diff === null)) {
+    span.textContent = '对比上期 —';
+    return span;
+  }
+  if (deltaObj.pct === null) {
+    if (deltaObj.diff > 0) {
+      span.className = `cd-delta ${lowerIsBetter ? 'cd-delta-bad' : 'cd-delta-good'}`;
+      span.textContent = '较上期新增';
+    } else if (deltaObj.diff < 0) {
+      span.className = `cd-delta ${lowerIsBetter ? 'cd-delta-good' : 'cd-delta-bad'}`;
+      span.textContent = '较上期回落';
+    } else {
+      span.textContent = '较上期持平';
+    }
+    return span;
+  }
+  const pct = deltaObj.pct * 100;
+  if (Math.abs(pct) < 0.05) {
+    span.textContent = '较上期 0.0%';
+    return span;
+  }
+  const up = pct > 0;
+  const good = lowerIsBetter ? !up : up;
+  span.className = `cd-delta ${good ? 'cd-delta-good' : 'cd-delta-bad'}`;
+  span.textContent = `${up ? '↑' : '↓'} ${up ? '+' : ''}${pct.toFixed(1)}%`;
+  return span;
+}
+
+function buildTrendSvg(dailyTrend) {
+  const wrap = document.createElement('div');
+  wrap.className = 'cd-chart-wrap';
+  if (!dailyTrend?.length) {
+    const p = document.createElement('p');
+    p.className = 'ads-subtle cd-chart-empty';
+    p.textContent = '所选时间段内暂无逐日花费与订单数据。';
+    wrap.append(p);
+    return wrap;
+  }
+
+  const width = 920;
+  const height = 240;
+  const pad = { top: 24, right: 54, bottom: 38, left: 56 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const maxCost = Math.max(1, ...dailyTrend.map(d => Number(d.cost ?? 0)));
+  const maxOrders = Math.max(1, ...dailyTrend.map(d => Number(d.purchases7d ?? 0)));
+  const n = dailyTrend.length;
+  const step = plotW / Math.max(1, n);
+  const barW = Math.max(8, Math.min(34, step * 0.52));
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('class', 'cd-chart-svg');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', '逐日花费柱状图与订单折线图');
+
+  const add = (tag, attrs, text = null) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    if (text !== null) node.textContent = text;
+    svg.append(node);
+    return node;
+  };
+
+  // Horizontal grid lines + left/right Y labels
+  for (let i = 0; i <= 4; i++) {
+    const ratio = i / 4;
+    const y = pad.top + plotH * (1 - ratio);
+    add('line', { x1: pad.left, y1: y, x2: width - pad.right, y2: y, stroke: '#e5e0d5', 'stroke-width': 1 });
+    add('text', { x: pad.left - 8, y: y + 4, 'text-anchor': 'end', class: 'cd-axis-txt' }, `$${(maxCost * ratio).toFixed(maxCost >= 100 ? 0 : 1)}`);
+    add('text', { x: width - pad.right + 8, y: y + 4, 'text-anchor': 'start', class: 'cd-axis-txt' }, `${Math.round(maxOrders * ratio)}单`);
+  }
+
+  // Spend bars & order line points
+  const linePts = [];
+  const labelEvery = n > 14 ? Math.ceil(n / 10) : 1;
+  dailyTrend.forEach((d, idx) => {
+    const cx = pad.left + step * idx + step / 2;
+    const cost = Number(d.cost ?? 0);
+    const orders = Number(d.purchases7d ?? 0);
+    const bh = (cost / maxCost) * plotH;
+    const by = pad.top + plotH - bh;
+    const rect = add('rect', {
+      x: (cx - barW / 2).toFixed(1),
+      y: by.toFixed(1),
+      width: barW.toFixed(1),
+      height: Math.max(1, bh).toFixed(1),
+      rx: 4,
+      fill: '#173a39',
+      opacity: '0.82',
+    });
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = `${d.date}｜花费 $${cost.toFixed(2)}｜订单 ${orders}｜销售 $${Number(d.sales7d ?? 0).toFixed(2)}`;
+    rect.append(title);
+
+    const oy = pad.top + plotH - (orders / maxOrders) * plotH;
+    linePts.push([cx, oy, d]);
+
+    if (idx % labelEvery === 0 || idx === n - 1) {
+      add('text', { x: cx.toFixed(1), y: height - 14, 'text-anchor': 'middle', class: 'cd-axis-txt' }, String(d.date).slice(5));
+    }
+  });
+
+  if (linePts.length > 1) {
+    add('polyline', {
+      fill: 'none',
+      stroke: '#ff4d8b',
+      'stroke-width': 2.5,
+      'stroke-linejoin': 'round',
+      'stroke-linecap': 'round',
+      points: linePts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '),
+    });
+  }
+  for (const [cx, oy, d] of linePts) {
+    const dot = add('circle', { cx: cx.toFixed(1), cy: oy.toFixed(1), r: 4, fill: '#ff4d8b', stroke: '#fff', 'stroke-width': 1.5 });
+    const title = document.createElementNS(ns, 'title');
+    title.textContent = `${d.date}｜订单 ${d.purchases7d}｜花费 $${Number(d.cost ?? 0).toFixed(2)}`;
+    dot.append(title);
+  }
+
+  wrap.append(svg);
+  const legend = document.createElement('div');
+  legend.className = 'cd-chart-legend';
+  legend.innerHTML = '<span><i class="cd-dot-cost"></i>每日花费（USD，左轴）</span><span><i class="cd-dot-order"></i>7天订单（单，右轴）</span>';
+  wrap.append(legend);
+  return wrap;
+}
+
+function renderSimpleTable(container, { columns, rows, emptyText }) {
+  container.replaceChildren();
+  const tableWrap = document.createElement('div');
+  tableWrap.className = 'ads-table-wrap am-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'am-table';
+  const colgroup = document.createElement('colgroup');
+  const thead = document.createElement('thead');
+  const tbody = document.createElement('tbody');
+
+  let totalW = 0;
+  const htr = document.createElement('tr');
+  for (const c of columns) {
+    totalW += c.width;
+    const col = document.createElement('col');
+    col.style.width = `${c.width}px`;
+    colgroup.append(col);
+    const th = document.createElement('th');
+    if (c.numeric) th.className = 'ads-number';
+    th.textContent = c.label;
+    htr.append(th);
+  }
+  table.style.width = `${totalW}px`;
+  thead.append(htr);
+
+  if (!rows?.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = columns.length;
+    td.className = 'am-empty';
+    td.textContent = emptyText;
+    tr.append(td);
+    tbody.append(tr);
+  } else {
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      for (const c of columns) {
+        const td = document.createElement('td');
+        if (c.numeric) td.className = 'ads-number';
+        const out = c.render(r);
+        if (out instanceof Node) td.append(out);
+        else td.textContent = out ?? '—';
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+  }
+  table.append(colgroup, thead, tbody);
+  tableWrap.append(table);
+  container.append(tableWrap);
+}
+
+export function mountCampaignDetail(container, { call, getStoreId, onBack, onError }) {
+  container.innerHTML = `
+    <section class="ads-panel cd-shell">
+      <div class="ads-row cd-topbar">
+        <button type="button" class="ads-button cd-back-btn" data-cd-back>← 返回</button>
+        <div class="cd-title-block">
+          <div class="ads-row cd-name-row">
+            <h2 data-cd-name>正在加载活动详情…</h2>
+            <span data-cd-state-slot></span>
+          </div>
+          <p class="ads-subtle cd-meta-sub" data-cd-id-line></p>
+        </div>
+        <div class="ads-row cd-actions">
+          <button type="button" class="ads-button ads-primary" data-cd-refresh>刷新这个活动</button>
+        </div>
+      </div>
+
+      <p class="cd-notice" data-cd-notice hidden role="status" aria-live="polite"></p>
+
+      <div class="cd-settings-grid" data-cd-settings></div>
+
+      <form class="am-filters cd-date-form" data-cd-date-form>
+        <label class="st-field">时间范围
+          <select data-cd-preset aria-label="详情时间范围">
+            <option value="today">今天</option>
+            <option value="yesterday">昨天</option>
+            <option value="3d">近 3 天</option>
+            <option value="7d" selected>近 7 天</option>
+            <option value="14d">近 14 天</option>
+            <option value="30d">近 30 天</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <label class="st-field" data-cd-custom-wrap hidden>开始日期
+          <input type="date" data-cd-start aria-label="开始日期">
+        </label>
+        <label class="st-field" data-cd-custom-wrap2 hidden>结束日期
+          <input type="date" data-cd-end aria-label="结束日期">
+        </label>
+        <div class="ads-row am-filter-btns">
+          <button type="submit" class="ads-button ads-primary" data-cd-query>查询</button>
+        </div>
+        <span class="ads-subtle cd-period-hint" data-cd-period-hint></span>
+      </form>
+
+      <p class="am-today-warn" data-cd-today-warn hidden>今天按站点当地日期算，数据还不完整，判断请看昨天或近 7 天。</p>
+
+      <div class="cd-kpi-grid" data-cd-kpis></div>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>逐日趋势（花费与订单）</h3></div>
+        <div data-cd-trend></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>1. 广告位</h3><span class="ads-subtle" data-cd-count-placements></span></div>
+        <div data-cd-placements></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>2. 广告组</h3><span class="ads-subtle" data-cd-count-adgroups></span></div>
+        <div data-cd-adgroups></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>3. 投放</h3><span class="ads-subtle" data-cd-count-targets></span></div>
+        <div data-cd-targets></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>4. 搜索词</h3><span class="ads-subtle" data-cd-count-searchterms></span></div>
+        <div data-cd-searchterms></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>5. 否定</h3><span class="ads-subtle" data-cd-count-negatives></span></div>
+        <div data-cd-negatives></div>
+      </section>
+
+      <section class="cd-section">
+        <div class="cd-sec-head"><h3>6. 推广商品</h3><span class="ads-subtle" data-cd-count-products></span></div>
+        <div data-cd-products></div>
+      </section>
+    </section>
+  `;
+
+  const el = k => container.querySelector(`[data-cd-${k}]`);
+  let currentCampaignId = null;
+  let countryCode = 'US';
+  let preset = '7d';
+  let startDate = '';
+  let endDate = '';
+  let reqSeq = 0;
+  let refreshing = false;
+  const autoRefreshedIds = new Set();
+
+  function showNotice(text, kind = 'info') {
+    const box = el('notice');
+    if (!text) {
+      box.hidden = true;
+      box.textContent = '';
+      box.className = 'cd-notice';
+      return;
+    }
+    box.hidden = false;
+    box.textContent = text;
+    box.className = `cd-notice cd-notice-${kind}`;
+  }
+
+  function renderSettings(camp) {
+    el('name').textContent = camp.name || camp.campaignId;
+    el('state-slot').replaceChildren(makeStateBadge(camp.state));
+    const portfolio = camp.portfolioName ? `所属组合：${camp.portfolioName} ｜ ` : '';
+    el('id-line').textContent = `${portfolio}活动编号 ${camp.campaignId} ｜ ${TARGETING_LABEL[camp.targetingType] ?? (camp.targetingType || 'SP')} ｜ 起止 ${camp.startDate || '—'} ~ ${camp.endDate || '不限'}`;
+
+    const grid = el('settings');
+    grid.replaceChildren();
+    const items = [
+      ['状态', makeStateBadge(camp.state), camp.syncedAt],
+      ['每日预算', moneyFmt(camp.dailyBudget), camp.syncedAt],
+      ['竞价策略', STRATEGY_LABEL[camp.biddingStrategy] ?? (camp.biddingStrategy || '—'), camp.syncedAt],
+      ['投放方式', TARGETING_LABEL[camp.targetingType] ?? (camp.targetingType || '—'), camp.syncedAt],
+    ];
+    for (const [label, val, syncedAt] of items) {
+      const card = document.createElement('div');
+      card.className = 'cd-setting-card';
+      const l = document.createElement('span');
+      l.className = 'cd-setting-label';
+      l.textContent = label;
+      const v = document.createElement('div');
+      v.className = 'cd-setting-val';
+      if (val instanceof Node) v.append(val);
+      else v.textContent = val;
+      card.append(l, v, makeSyncTag(syncedAt));
+      grid.append(card);
+    }
+  }
+
+  function renderKpis(metrics, prev, delta) {
+    const wrap = el('kpis');
+    wrap.replaceChildren();
+    const cards = [
+      { label: '花费 USD', value: moneyFmt(metrics.cost), prev: `上期 ${moneyFmt(prev.cost)}`, delta: delta.cost, lowerIsBetter: true },
+      { label: '7天销售额 USD', value: moneyFmt(metrics.sales7d), prev: `上期 ${moneyFmt(prev.sales7d)}`, delta: delta.sales7d, lowerIsBetter: false },
+      { label: '7天订单', value: intFmt(metrics.purchases7d), prev: `上期 ${intFmt(prev.purchases7d)}`, delta: delta.purchases7d, lowerIsBetter: false },
+      { label: 'ACoS', value: pctFmt(metrics.acos), prev: `上期 ${pctFmt(prev.acos)}`, delta: delta.acos, lowerIsBetter: true },
+      { label: '点击 / CTR', value: `${intFmt(metrics.clicks)} · ${pctFmt(metrics.ctr)}`, prev: `上期点击 ${intFmt(prev.clicks)}`, delta: delta.clicks, lowerIsBetter: false },
+      { label: 'CPC / CPA', value: `${moneyFmt(metrics.cpc)} · ${moneyFmt(metrics.cpa)}`, prev: `上期 CPA ${moneyFmt(prev.cpa)}`, delta: delta.cpa, lowerIsBetter: true },
+    ];
+    for (const c of cards) {
+      const card = document.createElement('div');
+      card.className = 'cd-kpi-card';
+      const l = document.createElement('div');
+      l.className = 'cd-kpi-label';
+      l.textContent = c.label;
+      const v = document.createElement('div');
+      v.className = 'cd-kpi-val';
+      v.textContent = c.value;
+      const foot = document.createElement('div');
+      foot.className = 'cd-kpi-foot';
+      const p = document.createElement('span');
+      p.className = 'ads-subtle';
+      p.textContent = c.prev;
+      foot.append(makeDeltaBadge(c.delta, { lowerIsBetter: c.lowerIsBetter }), p);
+      card.append(l, v, foot);
+      wrap.append(card);
+    }
+  }
+
+  function metricColsCompact() {
+    return [
+      { label: '曝光', width: 84, numeric: true, render: r => intFmt(r.impressions) },
+      { label: '点击', width: 70, numeric: true, render: r => intFmt(r.clicks) },
+      { label: 'CTR', width: 74, numeric: true, render: r => pctFmt(r.ctr) },
+      { label: '花费', width: 88, numeric: true, render: r => moneyFmt(r.cost) },
+      { label: 'CPC', width: 76, numeric: true, render: r => moneyFmt(r.cpc) },
+      { label: '订单', width: 66, numeric: true, render: r => intFmt(r.purchases7d) },
+      { label: 'CVR', width: 74, numeric: true, render: r => pctFmt(r.cvr) },
+      { label: '销售额', width: 92, numeric: true, render: r => moneyFmt(r.sales7d) },
+      { label: 'ACoS', width: 76, numeric: true, render: r => pctFmt(r.acos) },
+      { label: 'CPA', width: 80, numeric: true, render: r => moneyFmt(r.cpa) },
+    ];
+  }
+
+  async function loadSearchTermsForCampaign(storeId, campaignId, dateRange, seq) {
+    el('count-searchterms').textContent = '加载中…';
+    try {
+      const qs = new URLSearchParams({
+        storeId,
+        campaignId,
+        startDate: dateRange.startDate,
+        endDate: dateRange.endDate,
+        limit: '100',
+        sortBy: 'cost',
+        sortDir: 'desc',
+      });
+      const res = await call(`/ads-auth/search-terms?${qs}`);
+      if (seq !== reqSeq) return;
+      const terms = res.terms ?? [];
+      el('count-searchterms').textContent = `共 ${intFmt(res.totalTerms ?? terms.length)} 个搜索词（复用第 16 期接口）`;
+      renderSimpleTable(el('searchterms'), {
+        emptyText: '所选时间段内该活动暂无产生点击的搜索词记录。',
+        rows: terms,
+        columns: [
+          { label: '搜索词', width: 240, render: r => {
+            const box = document.createElement('div');
+            box.className = 'cd-inline-cell';
+            const txt = document.createElement('span');
+            txt.className = 'am-ellipsis';
+            txt.title = r.searchTerm;
+            txt.textContent = r.searchTerm;
+            const badge = document.createElement('span');
+            badge.className = `st-badge ${r.trafficType === 'asin' ? 'st-badge-asin' : 'st-badge-keyword'}`;
+            badge.textContent = r.trafficType === 'asin' ? 'ASIN' : '词';
+            box.append(txt, badge);
+            return box;
+          } },
+          { label: '匹配', width: 110, render: r => (r.matchTypes ?? []).map(m => MATCH_LABEL[m] ?? m).join(' / ') || '—' },
+          ...metricColsCompact(),
+        ],
+      });
+    } catch {
+      if (seq !== reqSeq) return;
+      el('count-searchterms').textContent = '搜索词加载失败';
+    }
+  }
+
+  async function triggerRefresh({ isAuto = false } = {}) {
+    if (!currentCampaignId || refreshing) return;
+    const storeId = getStoreId();
+    if (!storeId) return;
+    refreshing = true;
+    const btn = el('refresh');
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    if (isAuto) {
+      showNotice('当前活动设置距上次同步已超过 6 小时，正在后台自动补拉最新设置…', 'info');
+    } else {
+      showNotice('正在从亚马逊拉取该活动的最新设置…', 'info');
+    }
+    try {
+      const res = await call(`/ads-auth/manage/campaigns/${encodeURIComponent(currentCampaignId)}/refresh`, {
+        method: 'POST',
+        body: { storeId, countryCode },
+      });
+      await loadDetail({ allowAutoRefresh: false });
+      const ts = syncFmt(res.syncedAt).text;
+      showNotice(`已刷新为最新设置（${ts}）`, 'ok');
+    } catch (e) {
+      if (isAuto) {
+        // Auto-refresh failure (e.g. 429 cooldown or 503 worker disabled) must not block viewing existing cached detail
+        showNotice('', 'info');
+      } else {
+        const msg = e.code === 'REFRESH_RATE_LIMITED'
+          ? '刷新过于频繁，同一个活动 1 分钟内只允许刷新一次，请稍后再试。'
+          : (e.code === 'ENTITY_REFRESH_UNAVAILABLE' || e.code === 'ENTITY_SYNC_UNAVAILABLE')
+            ? '即时刷新服务暂未开启，请等待每日自动同步。'
+            : `刷新失败（${e.code || e.message}），已保留上次同步设置。`;
+        showNotice(msg, 'warn');
+        onError?.(e);
+      }
+    } finally {
+      refreshing = false;
+      btn.disabled = false;
+      btn.textContent = '刷新这个活动';
+    }
+  }
+
+  async function loadDetail({ allowAutoRefresh = true } = {}) {
+    const storeId = getStoreId();
+    if (!storeId || !currentCampaignId) return;
+    const seq = ++reqSeq;
+    const qs = new URLSearchParams({ storeId, countryCode, preset });
+    if (preset === 'custom') {
+      if (startDate) qs.set('startDate', startDate);
+      if (endDate) qs.set('endDate', endDate);
+    }
+
+    try {
+      const data = await call(`/ads-auth/manage/campaigns/${encodeURIComponent(currentCampaignId)}?${qs}`);
+      if (seq !== reqSeq) return;
+
+      const camp = data.campaign;
+      renderSettings(camp);
+
+      const dr = data.dateRange;
+      el('today-warn').hidden = !dr?.includesToday;
+      el('period-hint').textContent = `本期 ${dr.startDate} ~ ${dr.endDate} ｜ 对比上期 ${dr.previousStartDate} ~ ${dr.previousEndDate}`;
+
+      renderKpis(data.metrics, data.previousMetrics, data.delta);
+
+      el('trend').replaceChildren(buildTrendSvg(data.dailyTrend));
+
+      // 1. Placements
+      el('count-placements').textContent = `共 ${data.placements.length} 个位置`;
+      renderSimpleTable(el('placements'), {
+        emptyText: '暂无广告位数据。',
+        rows: data.placements,
+        columns: [
+          { label: '广告位', width: 160, render: r => PLACEMENT_LABEL[r.placementCode] ?? r.placementCode },
+          { label: '出价加成 / 同步', width: 145, numeric: true, render: r => {
+            const box = document.createElement('div');
+            box.className = 'am-cell-stack am-cell-right';
+            const v = document.createElement('strong');
+            v.textContent = `${Number(r.percentage ?? 0)}%`;
+            box.append(v, makeSyncTag(r.syncedAt));
+            return box;
+          } },
+          ...metricColsCompact(),
+        ],
+      });
+
+      // 2. Ad groups
+      el('count-adgroups').textContent = `共 ${data.adGroups.length} 个广告组`;
+      renderSimpleTable(el('adgroups'), {
+        emptyText: '该活动下暂无广告组。',
+        rows: data.adGroups,
+        columns: [
+          { label: '广告组名称', width: 230, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.name; s.textContent = r.name; return s; } },
+          { label: '状态 / 同步时间', width: 150, render: r => { const b = document.createElement('div'); b.className = 'am-cell-stack'; b.append(makeStateBadge(r.state), makeSyncTag(r.syncedAt)); return b; } },
+          { label: '默认竞价', width: 88, numeric: true, render: r => moneyFmt(r.defaultBid) },
+          { label: '推广 ASIN', width: 140, render: r => { const s = document.createElement('span'); s.className = 'st-asin-list am-ellipsis'; s.textContent = r.asins?.length ? r.asins.join(', ') : '—'; s.title = s.textContent; return s; } },
+          ...metricColsCompact(),
+        ],
+      });
+
+      // 3. Targets
+      el('count-targets').textContent = `展示 ${data.targets.length} 条投放`;
+      renderSimpleTable(el('targets'), {
+        emptyText: '该活动下暂无投放词或定向。',
+        rows: data.targets,
+        columns: [
+          { label: '投放词 / 定向', width: 220, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.displayText; s.textContent = r.displayText; return s; } },
+          { label: '类型 / 匹配', width: 112, render: r => r.targetKind === 'keyword' ? `投放词 · ${MATCH_LABEL[r.matchType] ?? r.matchType}` : `定向 · ${r.expressionType || 'MANUAL'}` },
+          { label: '状态 / 同步时间', width: 150, render: r => { const b = document.createElement('div'); b.className = 'am-cell-stack'; b.append(makeStateBadge(r.state), makeSyncTag(r.syncedAt)); return b; } },
+          { label: '当前竞价', width: 100, numeric: true, render: r => {
+            const box = document.createElement('div');
+            box.className = 'am-cell-stack am-cell-right';
+            const v = document.createElement('span');
+            v.textContent = moneyFmt(r.effectiveBid);
+            box.append(v);
+            if (r.bid == null && r.defaultBid != null) {
+              const sub = document.createElement('span');
+              sub.className = 'am-sync-ts';
+              sub.textContent = '继承默认';
+              box.append(sub);
+            }
+            return box;
+          } },
+          { label: '所属广告组', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; } },
+          ...metricColsCompact(),
+        ],
+      });
+
+      // 4. Search terms (reusing Episode 16 API with campaignId filter)
+      loadSearchTermsForCampaign(storeId, currentCampaignId, dr, seq);
+
+      // 5. Negatives
+      const negTotal = data.negatives?.total ?? 0;
+      const negRows = data.negatives?.rows ?? [];
+      el('count-negatives').textContent = negTotal > negRows.length
+        ? `共 ${intFmt(negTotal)} 条否定（展示前 ${negRows.length} 条）`
+        : `共 ${intFmt(negTotal)} 条否定`;
+      renderSimpleTable(el('negatives'), {
+        emptyText: '该活动暂无否定词或否定 ASIN。',
+        rows: negRows,
+        columns: [
+          { label: '否定词 / 否定 ASIN', width: 260, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.displayText; s.textContent = r.displayText; return s; } },
+          { label: '级别', width: 96, render: r => r.level === 'campaign' ? '活动级' : '广告组级' },
+          { label: '类型 / 匹配', width: 120, render: r => r.negativeType === 'keyword' ? (MATCH_LABEL[r.matchType] ?? r.matchType) : '否定 ASIN' },
+          { label: '状态 / 同步时间', width: 150, render: r => { const b = document.createElement('div'); b.className = 'am-cell-stack'; b.append(makeStateBadge(r.state), makeSyncTag(r.syncedAt)); return b; } },
+          { label: '所属广告组', width: 200, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; } },
+        ],
+      });
+
+      // 6. Product Ads
+      el('count-products').textContent = `共 ${data.productAds.length} 个推广商品`;
+      renderSimpleTable(el('products'), {
+        emptyText: '该活动暂无推广商品。',
+        rows: data.productAds,
+        columns: [
+          { label: 'ASIN', width: 130, render: r => { const s = document.createElement('span'); s.className = 'st-asin-list'; s.textContent = r.asin || '—'; return s; } },
+          { label: 'SKU', width: 190, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.sku || ''; s.textContent = r.sku || '—'; return s; } },
+          { label: '状态 / 同步时间', width: 150, render: r => { const b = document.createElement('div'); b.className = 'am-cell-stack'; b.append(makeStateBadge(r.state), makeSyncTag(r.syncedAt)); return b; } },
+          { label: '所属广告组', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; } },
+          ...metricColsCompact(),
+        ],
+      });
+
+      // >6h stale auto-refresh (once per opened campaign per session)
+      if (allowAutoRefresh && camp.staleOver6h && !autoRefreshedIds.has(currentCampaignId)) {
+        autoRefreshedIds.add(currentCampaignId);
+        triggerRefresh({ isAuto: true });
+      }
+    } catch (e) {
+      if (seq !== reqSeq) return;
+      el('name').textContent = '无法加载活动详情';
+      onError?.(e);
+    }
+  }
+
+  el('back').addEventListener('click', () => onBack?.());
+  el('refresh').addEventListener('click', () => triggerRefresh({ isAuto: false }));
+  el('preset').addEventListener('change', () => {
+    const isCustom = el('preset').value === 'custom';
+    el('custom-wrap').hidden = !isCustom;
+    el('custom-wrap2').hidden = !isCustom;
+  });
+  el('date-form').addEventListener('submit', e => {
+    e.preventDefault();
+    preset = el('preset').value;
+    startDate = el('start').value;
+    endDate = el('end').value;
+    loadDetail({ allowAutoRefresh: false });
+  });
+
+  return {
+    open(campaignId, { countryCode: cc = 'US' } = {}) {
+      currentCampaignId = String(campaignId);
+      countryCode = cc || 'US';
+      showNotice('', 'info');
+      el('name').textContent = '正在加载活动详情…';
+      el('preset').value = preset;
+      const isCustom = preset === 'custom';
+      el('custom-wrap').hidden = !isCustom;
+      el('custom-wrap2').hidden = !isCustom;
+      return loadDetail({ allowAutoRefresh: true });
+    },
+    reload() {
+      return loadDetail({ allowAutoRefresh: false });
+    },
+    resetForStore() {
+      currentCampaignId = null;
+      autoRefreshedIds.clear();
+      showNotice('', 'info');
+    },
+    getCampaignId() {
+      return currentCampaignId;
+    },
+  };
+}
