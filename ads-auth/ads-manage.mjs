@@ -1,0 +1,776 @@
+import { mountSearchTermDashboard } from './search-terms.mjs';
+
+const STATE_LABEL = Object.freeze({
+  ENABLED: '投放中',
+  PAUSED: '已暂停',
+  ARCHIVED: '已归档',
+});
+const STRATEGY_LABEL = Object.freeze({
+  LEGACY_FOR_SALES: '动态竞价-仅降低',
+  AUTO_FOR_SALES: '动态竞价-提高和降低',
+  MANUAL: '固定竞价',
+  RULE_BASED: '基于规则',
+  OTHER: '其他',
+});
+const PLACEMENT_LABEL = Object.freeze({
+  PLACEMENT_TOP: '搜索结果顶部',
+  PLACEMENT_REST_OF_SEARCH: '其余搜索位置',
+  PLACEMENT_PRODUCT_PAGE: '商品页面',
+  OFF_AMAZON: '站外 (Off Amazon)',
+  OTHER: '其他位置',
+});
+const MATCH_LABEL = Object.freeze({
+  BROAD: '广泛',
+  PHRASE: '词组',
+  EXACT: '精准',
+  NEGATIVE_EXACT: '精准否定',
+  NEGATIVE_PHRASE: '词组否定',
+  NEGATIVE_BROAD: '广泛否定',
+});
+const ENTITY_CN = Object.freeze({
+  portfolios: '组合',
+  campaigns: '活动',
+  ad_groups: '广告组',
+  keywords: '投放词',
+  targets: '商品/词组定向',
+  campaign_negative_keywords: '活动级否定词',
+  negative_keywords: '广告组级否定词',
+  negative_targets: '广告组级否定ASIN',
+  campaign_negative_targets: '活动级否定ASIN',
+  product_ads: '推广商品',
+});
+const SUB_TABS = Object.freeze([
+  ['portfolios', '组合'],
+  ['campaigns', '活动'],
+  ['ad-groups', '广告组'],
+  ['placements', '广告位'],
+  ['targets', '投放'],
+  ['negatives', '否定'],
+  ['search-terms', '搜索词'],
+  ['products', '产品'],
+]);
+
+const intFmt = v => (v === null || v === undefined ? '—' : Number(v).toLocaleString('zh-CN'));
+const moneyFmt = (v, symbol = '$') => (v === null || v === undefined ? '—' : `${symbol}${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const pctFmt = v => (v === null || v === undefined ? '—' : `${(Number(v) * 100).toFixed(2)}%`);
+const syncFmt = iso => {
+  if (!iso) return { text: '未同步', stale: true };
+  const d = new Date(iso);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return { text: `同步于 ${mm}-${dd} ${hh}:${mi}`, stale: (Date.now() - +d) > 24 * 3600_000 };
+};
+
+function makeStateBadge(state) {
+  const span = document.createElement('span');
+  const cls = state === 'ENABLED' ? 'am-state-on' : state === 'PAUSED' ? 'am-state-paused' : 'am-state-arch';
+  span.className = `am-state ${cls}`;
+  span.textContent = STATE_LABEL[state] ?? (state || '—');
+  return span;
+}
+
+function makeSyncTag(iso) {
+  const { text, stale } = syncFmt(iso);
+  const span = document.createElement('span');
+  span.className = `am-sync-ts${stale ? ' am-sync-stale' : ''}`;
+  span.textContent = text;
+  return span;
+}
+
+function makeStateWithSync(state, syncedAt) {
+  const box = document.createElement('div');
+  box.className = 'am-cell-stack';
+  box.append(makeStateBadge(state), makeSyncTag(syncedAt));
+  return box;
+}
+
+function metricCols() {
+  return [
+    { key: 'impressions', label: '曝光', width: 92, numeric: true, sort: 'impressions', render: r => intFmt(r.impressions), total: t => intFmt(t.impressions) },
+    { key: 'clicks', label: '点击', width: 78, numeric: true, sort: 'clicks', render: r => intFmt(r.clicks), total: t => intFmt(t.clicks) },
+    { key: 'ctr', label: 'CTR', width: 78, numeric: true, sort: 'ctr', render: r => pctFmt(r.ctr), total: t => pctFmt(t.ctr) },
+    { key: 'cost', label: '花费', width: 96, numeric: true, sort: 'cost', render: r => moneyFmt(r.cost), total: t => moneyFmt(t.cost) },
+    { key: 'cpc', label: 'CPC', width: 82, numeric: true, sort: 'cpc', render: r => moneyFmt(r.cpc), total: t => moneyFmt(t.cpc) },
+    { key: 'purchases7d', label: '订单', width: 74, numeric: true, sort: 'purchases7d', render: r => intFmt(r.purchases7d), total: t => intFmt(t.purchases7d) },
+    { key: 'cvr', label: 'CVR', width: 78, numeric: true, sort: 'cvr', render: r => pctFmt(r.cvr), total: t => pctFmt(t.cvr) },
+    { key: 'sales7d', label: '销售额', width: 102, numeric: true, sort: 'sales7d', render: r => moneyFmt(r.sales7d), total: t => moneyFmt(t.sales7d) },
+    { key: 'acos', label: 'ACoS', width: 82, numeric: true, sort: 'acos', render: r => pctFmt(r.acos), total: t => pctFmt(t.acos) },
+    { key: 'cpa', label: 'CPA', width: 86, numeric: true, sort: 'cpa', render: r => moneyFmt(r.cpa), total: t => moneyFmt(t.cpa) },
+  ];
+}
+
+export function mountAdsManage(container, { call, callRaw, getStoreId, onError, onOpenCampaign = null }) {
+  container.innerHTML = `
+    <section class="ads-panel am-shell">
+      <div class="ads-row am-header-row">
+        <div>
+          <h2>广告管理</h2>
+          <p class="ads-subtle am-subtitle">商品推广（SP）· 纯只读 · 按站点当地日期 · 7天归因</p>
+        </div>
+        <div class="am-freshness" data-am-freshness aria-live="polite">正在读取数据新鲜度…</div>
+      </div>
+
+      <nav class="ads-tabs am-subtabs" role="tablist" aria-label="广告管理页签" data-am-subtabs></nav>
+
+      <div data-am-main>
+        <form class="am-filters" data-am-filters>
+          <label class="st-field">站点
+            <select data-am-country aria-label="站点">
+              <option value="US">美国 US (USD)</option>
+            </select>
+          </label>
+          <label class="st-field">时间范围
+            <select data-am-preset aria-label="时间范围">
+              <option value="today">今天</option>
+              <option value="yesterday">昨天</option>
+              <option value="3d">近 3 天</option>
+              <option value="7d" selected>近 7 天</option>
+              <option value="14d">近 14 天</option>
+              <option value="30d">近 30 天</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-custom-wrap hidden>开始日期
+            <input type="date" data-am-start aria-label="开始日期">
+          </label>
+          <label class="st-field" data-am-custom-wrap2 hidden>结束日期
+            <input type="date" data-am-end aria-label="结束日期">
+          </label>
+          <label class="st-field">状态
+            <select data-am-state aria-label="状态">
+              <option value="all">全部状态</option>
+              <option value="ENABLED">投放中</option>
+              <option value="PAUSED">已暂停</option>
+              <option value="ARCHIVED">已归档</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-extra-placement hidden>广告位
+            <select data-am-placement-code aria-label="广告位筛选">
+              <option value="all">全部广告位</option>
+              <option value="PLACEMENT_TOP">搜索结果顶部</option>
+              <option value="PLACEMENT_REST_OF_SEARCH">其余搜索位置</option>
+              <option value="PLACEMENT_PRODUCT_PAGE">商品页面</option>
+              <option value="OFF_AMAZON">站外 (Off Amazon)</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-extra-target hidden>投放类型
+            <select data-am-target-kind aria-label="投放类型筛选">
+              <option value="all">全部类型</option>
+              <option value="keyword">投放词</option>
+              <option value="target">商品/词组定向</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-extra-neg-level hidden>否定级别
+            <select data-am-neg-level aria-label="否定级别筛选">
+              <option value="all">全部级别</option>
+              <option value="campaign">活动级</option>
+              <option value="ad_group">广告组级</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-extra-neg-type hidden>否定类型
+            <select data-am-neg-type aria-label="否定类型筛选">
+              <option value="all">全部类型</option>
+              <option value="keyword">否定词</option>
+              <option value="target">否定 ASIN</option>
+            </select>
+          </label>
+          <label class="st-field am-field-search">名称 / 词搜索
+            <input type="search" data-am-q placeholder="按名称、词或 ASIN 搜索…" maxlength="200">
+          </label>
+          <div class="ads-row am-filter-btns">
+            <button type="submit" class="ads-button ads-primary" data-am-query>查询</button>
+            <button type="button" class="ads-button" data-am-reset>重置</button>
+          </div>
+        </form>
+
+        <div class="am-chips" data-am-chips hidden></div>
+        <p class="am-today-warn" data-am-today-warn hidden>今天按站点当地日期算，数据还不完整，判断请看昨天或近 7 天。</p>
+        <p class="ads-subtle am-meta-line" data-am-meta></p>
+
+        <div class="ads-table-wrap am-table-wrap">
+          <table class="am-table" data-am-table>
+            <colgroup data-am-colgroup></colgroup>
+            <thead data-am-thead></thead>
+            <tbody data-am-tbody></tbody>
+          </table>
+        </div>
+
+        <div class="ads-row am-pager" data-am-pager>
+          <span class="ads-subtle" data-am-page-info></span>
+          <div class="ads-row">
+            <label class="am-pagesize-label">每页
+              <select data-am-pagesize aria-label="每页条数">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+            <button type="button" class="ads-button" data-am-prev>上一页</button>
+            <button type="button" class="ads-button" data-am-next>下一页</button>
+          </div>
+        </div>
+      </div>
+
+      <div data-am-search-terms-host hidden></div>
+    </section>
+  `;
+
+  const el = k => container.querySelector(`[data-am-${k}]`);
+  const subtabsEl = el('subtabs');
+  let activeSubTab = 'campaigns';
+  for (const [key, label] of SUB_TABS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.role = 'tab';
+    const isActive = key === activeSubTab;
+    btn.className = `ads-tab${isActive ? ' ads-tab-active' : ''}`;
+    btn.setAttribute('aria-selected', String(isActive));
+    btn.dataset.amTab = key;
+    btn.textContent = label;
+    subtabsEl.append(btn);
+  }
+  let stEmbedded = null;
+  let reqSeq = 0;
+  let expandedProducts = new Map();
+  let lastData = null;
+
+  // Committed query state (filters only apply after clicking "查询" or drill-down/sort/page)
+  const queryState = {
+    countryCode: 'US',
+    preset: '7d',
+    startDate: '',
+    endDate: '',
+    state: 'all',
+    q: '',
+    placementCode: 'all',
+    targetKind: 'all',
+    negLevel: 'all',
+    negType: 'all',
+    portfolioId: null,
+    portfolioName: '',
+    campaignId: null,
+    campaignName: '',
+    adGroupId: null,
+    adGroupName: '',
+    sortBy: 'cost',
+    sortDir: 'desc',
+    page: 1,
+    pageSize: 50,
+  };
+
+  function defaultSortForTab(tab) {
+    return tab === 'negatives' ? 'syncedAt' : 'cost';
+  }
+
+  function syncFormFromState() {
+    el('country').value = queryState.countryCode;
+    el('preset').value = queryState.preset;
+    el('start').value = queryState.startDate;
+    el('end').value = queryState.endDate;
+    el('state').value = queryState.state;
+    el('placement-code').value = queryState.placementCode;
+    el('target-kind').value = queryState.targetKind;
+    el('neg-level').value = queryState.negLevel;
+    el('neg-type').value = queryState.negType;
+    el('q').value = queryState.q;
+    el('pagesize').value = String(queryState.pageSize);
+    const isCustom = el('preset').value === 'custom';
+    el('custom-wrap').hidden = !isCustom;
+    el('custom-wrap2').hidden = !isCustom;
+  }
+
+  function readFormIntoState() {
+    queryState.countryCode = el('country').value;
+    queryState.preset = el('preset').value;
+    queryState.startDate = el('start').value;
+    queryState.endDate = el('end').value;
+    queryState.state = el('state').value;
+    queryState.placementCode = el('placement-code').value;
+    queryState.targetKind = el('target-kind').value;
+    queryState.negLevel = el('neg-level').value;
+    queryState.negType = el('neg-type').value;
+    queryState.q = el('q').value.trim();
+    queryState.page = 1;
+  }
+
+  function updateExtraFilterVisibility() {
+    el('extra-placement').hidden = activeSubTab !== 'placements';
+    el('extra-target').hidden = activeSubTab !== 'targets';
+    el('extra-neg-level').hidden = activeSubTab !== 'negatives';
+    el('extra-neg-type').hidden = activeSubTab !== 'negatives';
+  }
+
+  function renderChips() {
+    const chips = [];
+    if (queryState.portfolioId && activeSubTab === 'campaigns') {
+      chips.push({ label: `组合：${queryState.portfolioName || queryState.portfolioId}`, clear: () => { queryState.portfolioId = null; queryState.portfolioName = ''; } });
+    }
+    if (queryState.campaignId && ['ad-groups', 'placements', 'targets', 'negatives'].includes(activeSubTab)) {
+      chips.push({ label: `活动：${queryState.campaignName || queryState.campaignId}`, clear: () => { queryState.campaignId = null; queryState.campaignName = ''; queryState.adGroupId = null; queryState.adGroupName = ''; } });
+    }
+    if (queryState.adGroupId && ['targets', 'negatives'].includes(activeSubTab)) {
+      chips.push({ label: `广告组：${queryState.adGroupName || queryState.adGroupId}`, clear: () => { queryState.adGroupId = null; queryState.adGroupName = ''; } });
+    }
+    const host = el('chips');
+    host.replaceChildren();
+    host.hidden = chips.length === 0;
+    for (const c of chips) {
+      const chip = document.createElement('span');
+      chip.className = 'am-chip';
+      const txt = document.createElement('span');
+      txt.textContent = c.label;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'am-chip-x';
+      btn.setAttribute('aria-label', `清除筛选 ${c.label}`);
+      btn.textContent = '✕';
+      btn.addEventListener('click', () => { c.clear(); queryState.page = 1; loadCurrentTab(); });
+      chip.append(txt, btn);
+      host.append(chip);
+    }
+  }
+
+  function drillTo(tab, patch) {
+    Object.assign(queryState, patch);
+    queryState.page = 1;
+    queryState.sortBy = defaultSortForTab(tab);
+    queryState.sortDir = 'desc';
+    setSubTab(tab, { keepDrill: true });
+  }
+
+  function makeDrillButton(text, onClick) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'am-link-btn';
+    btn.textContent = text;
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function makeCampaignNameNode(campaignId, campaignName) {
+    if (onOpenCampaign && campaignId) {
+      return makeDrillButton(campaignName || campaignId, () => onOpenCampaign(campaignId, campaignName));
+    }
+    const span = document.createElement('span');
+    span.className = 'am-ellipsis';
+    span.title = campaignName || campaignId || '';
+    span.textContent = campaignName || campaignId || '—';
+    return span;
+  }
+
+  function columnsForTab(tab) {
+    const metrics = metricCols();
+    if (tab === 'portfolios') {
+      return [
+        { key: 'name', label: '组合名称', width: 250, sort: 'name', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.name; s.textContent = r.name; return s; }, total: t => `合计（共 ${intFmt(t.total)} 个组合）` },
+        { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'budget', label: '预算策略', width: 120, render: r => r.budgetAmount != null ? moneyFmt(r.budgetAmount) : (r.budgetPolicy === 'NO_CAP' ? '无上限' : (r.budgetPolicy || '—')), total: () => '' },
+        { key: 'campaignCount', label: '活动数', width: 84, numeric: true, sort: 'campaignCount', render: r => makeDrillButton(intFmt(r.campaignCount), () => drillTo('campaigns', { portfolioId: r.portfolioId, portfolioName: r.name })), total: () => '' },
+        ...metrics,
+      ];
+    }
+    if (tab === 'campaigns') {
+      return [
+        { key: 'name', label: '活动名称', width: 260, sort: 'name', render: r => makeCampaignNameNode(r.campaignId, r.name), total: t => `合计（共 ${intFmt(t.total)} 个活动）` },
+        { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'portfolioName', label: '所属组合', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.portfolioName || ''; s.textContent = r.portfolioName || '—'; return s; }, total: () => '' },
+        { key: 'dailyBudget', label: '每日预算', width: 96, numeric: true, sort: 'dailyBudget', render: r => moneyFmt(r.dailyBudget), total: () => '' },
+        { key: 'biddingStrategy', label: '竞价策略', width: 136, render: r => STRATEGY_LABEL[r.biddingStrategy] ?? (r.biddingStrategy || '—'), total: () => '' },
+        { key: 'adGroupCount', label: '广告组数', width: 86, numeric: true, sort: 'adGroupCount', render: r => makeDrillButton(intFmt(r.adGroupCount), () => drillTo('ad-groups', { campaignId: r.campaignId, campaignName: r.name, adGroupId: null, adGroupName: '' })), total: () => '' },
+        ...metrics,
+      ];
+    }
+    if (tab === 'ad-groups') {
+      return [
+        { key: 'name', label: '广告组名称', width: 230, sort: 'name', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.name; s.textContent = r.name; return s; }, total: t => `合计（共 ${intFmt(t.total)} 个广告组）` },
+        { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'campaignName', label: '所属活动', width: 220, render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
+        { key: 'defaultBid', label: '默认竞价', width: 90, numeric: true, sort: 'defaultBid', render: r => moneyFmt(r.defaultBid), total: () => '' },
+        { key: 'asins', label: '推广 ASIN', width: 140, render: r => { const s = document.createElement('span'); s.className = 'st-asin-list am-ellipsis'; s.textContent = r.asins?.length ? r.asins.join(', ') : '—'; s.title = s.textContent; return s; }, total: () => '' },
+        { key: 'targetCount', label: '投放数', width: 80, numeric: true, sort: 'targetCount', render: r => makeDrillButton(intFmt(r.targetCount), () => drillTo('targets', { campaignId: r.campaignId, campaignName: r.campaignName, adGroupId: r.adGroupId, adGroupName: r.name })), total: () => '' },
+        ...metrics,
+      ];
+    }
+    if (tab === 'placements') {
+      return [
+        { key: 'campaignName', label: '活动名称', width: 240, sort: 'campaignName', render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: t => `合计（共 ${intFmt(t.total)} 行）` },
+        { key: 'placementCode', label: '广告位', width: 140, sort: 'placementCode', render: r => PLACEMENT_LABEL[r.placementCode] ?? r.placementCode, total: () => '' },
+        { key: 'percentage', label: '出价加成 / 同步', width: 145, numeric: true, sort: 'percentage', render: r => { const box = document.createElement('div'); box.className = 'am-cell-stack am-cell-right'; const v = document.createElement('strong'); v.textContent = `${Number(r.percentage ?? 0)}%`; box.append(v, makeSyncTag(r.syncedAt)); return box; }, total: () => '' },
+        { key: 'biddingStrategy', label: '竞价策略', width: 136, render: r => STRATEGY_LABEL[r.biddingStrategy] ?? (r.biddingStrategy || '—'), total: () => '' },
+        ...metrics,
+      ];
+    }
+    if (tab === 'targets') {
+      return [
+        { key: 'displayText', label: '投放词 / 定向', width: 230, sort: 'displayText', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.displayText; s.textContent = r.displayText; return s; }, total: t => `合计（共 ${intFmt(t.total)} 条投放）` },
+        { key: 'targetKind', label: '类型 / 匹配', width: 112, sort: 'targetKind', render: r => r.targetKind === 'keyword' ? `投放词 · ${MATCH_LABEL[r.matchType] ?? r.matchType}` : `定向 · ${r.expressionType || 'MANUAL'}`, total: () => '' },
+        { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'bid', label: '当前竞价', width: 105, numeric: true, sort: 'bid', render: r => { const box = document.createElement('div'); box.className = 'am-cell-stack am-cell-right'; const v = document.createElement('span'); v.textContent = moneyFmt(r.effectiveBid); box.append(v); if (r.bid == null && r.defaultBid != null) { const sub = document.createElement('span'); sub.className = 'am-sync-ts'; sub.textContent = '继承默认'; box.append(sub); } return box; }, total: () => '' },
+        { key: 'campaignName', label: '所属活动', width: 210, render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
+        { key: 'adGroupName', label: '所属广告组', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; }, total: () => '' },
+        ...metrics,
+      ];
+    }
+    if (tab === 'negatives') {
+      return [
+        { key: 'displayText', label: '否定词 / 否定 ASIN', width: 260, sort: 'displayText', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.displayText; s.textContent = r.displayText; return s; }, total: t => `合计（共 ${intFmt(t.total)} 条否定）` },
+        { key: 'level', label: '级别', width: 100, sort: 'level', render: r => r.level === 'campaign' ? '活动级' : '广告组级', total: () => '' },
+        { key: 'matchType', label: '类型 / 匹配', width: 120, sort: 'matchType', render: r => r.negativeType === 'keyword' ? (MATCH_LABEL[r.matchType] ?? r.matchType) : '否定 ASIN', total: () => '' },
+        { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'campaignName', label: '所属活动', width: 240, sort: 'campaignName', render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
+        { key: 'adGroupName', label: '所属广告组', width: 200, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; }, total: () => '' },
+      ];
+    }
+    // products
+    return [
+      { key: 'asin', label: '产品 ASIN / SKU', width: 240, sort: 'asin', render: r => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'st-expand-btn am-product-btn';
+        btn.dataset.amExpandAsin = r.asin;
+        const expanded = expandedProducts.has(r.asin);
+        const arrow = document.createElement('span');
+        arrow.className = 'st-arrow';
+        arrow.textContent = expanded ? '▾' : '▸';
+        const thumb = document.createElement('span');
+        thumb.className = 'am-asin-thumb';
+        thumb.setAttribute('aria-hidden', 'true');
+        thumb.textContent = r.asin.slice(-4);
+        const info = document.createElement('span');
+        info.className = 'am-cell-stack';
+        const code = document.createElement('strong');
+        code.className = 'st-asin-list';
+        code.textContent = r.asin;
+        const sub = document.createElement('span');
+        sub.className = 'am-sync-ts';
+        sub.textContent = `${r.skus?.length ?? 0} 个 SKU · ${syncFmt(r.syncedAt).text}`;
+        if (syncFmt(r.syncedAt).stale) sub.classList.add('am-sync-stale');
+        info.append(code, sub);
+        btn.append(arrow, thumb, info);
+        btn.addEventListener('click', () => toggleProductExpand(r.asin));
+        return btn;
+      }, total: t => `合计（共 ${intFmt(t.total)} 个产品）` },
+      { key: 'campaignCount', label: '投放活动数', width: 96, numeric: true, sort: 'campaignCount', render: r => intFmt(r.campaignCount), total: () => '' },
+      ...metrics,
+    ];
+  }
+
+  async function toggleProductExpand(asin) {
+    if (expandedProducts.has(asin)) {
+      expandedProducts.delete(asin);
+      if (lastData) renderTable(lastData);
+      return;
+    }
+    expandedProducts.set(asin, { loading: true, campaigns: [] });
+    if (lastData) renderTable(lastData);
+    try {
+      const storeId = getStoreId();
+      const qs = new URLSearchParams({
+        storeId,
+        countryCode: queryState.countryCode,
+        asin,
+        preset: queryState.preset,
+        ...(queryState.preset === 'custom' && queryState.startDate ? { startDate: queryState.startDate } : {}),
+        ...(queryState.preset === 'custom' && queryState.endDate ? { endDate: queryState.endDate } : {}),
+      });
+      const res = await call(`/ads-auth/manage/products/breakdown?${qs}`);
+      expandedProducts.set(asin, { loading: false, campaigns: res.campaigns ?? [] });
+    } catch (e) {
+      expandedProducts.set(asin, { loading: false, error: e.code || e.message || 'LOAD_FAILED', campaigns: [] });
+    }
+    if (lastData && activeSubTab === 'products') renderTable(lastData);
+  }
+
+  function renderTable(data) {
+    lastData = data;
+    const cols = columnsForTab(activeSubTab);
+    const colgroup = el('colgroup');
+    const thead = el('thead');
+    const tbody = el('tbody');
+    colgroup.replaceChildren();
+    thead.replaceChildren();
+    tbody.replaceChildren();
+
+    let totalWidth = 0;
+    const headTr = document.createElement('tr');
+    for (const col of cols) {
+      totalWidth += col.width;
+      const c = document.createElement('col');
+      c.style.width = `${col.width}px`;
+      colgroup.append(c);
+
+      const th = document.createElement('th');
+      if (col.numeric) th.className = 'ads-number';
+      if (col.sort) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `am-sort-btn${col.numeric ? ' am-sort-right' : ''}`;
+        const active = queryState.sortBy === col.sort;
+        btn.textContent = active ? `${col.label} ${queryState.sortDir === 'asc' ? '▲' : '▼'}` : col.label;
+        btn.addEventListener('click', () => {
+          if (queryState.sortBy === col.sort) {
+            queryState.sortDir = queryState.sortDir === 'desc' ? 'asc' : 'desc';
+          } else {
+            queryState.sortBy = col.sort;
+            queryState.sortDir = 'desc';
+          }
+          queryState.page = 1;
+          loadCurrentTab();
+        });
+        th.append(btn);
+      } else {
+        th.textContent = col.label;
+      }
+      headTr.append(th);
+    }
+    el('table').style.width = `${totalWidth}px`;
+    thead.append(headTr);
+
+    // Totals row fixed at the very top of tbody
+    const totalsCtx = { ...(data.totals ?? {}), total: data.pagination?.total ?? 0 };
+    const totTr = document.createElement('tr');
+    totTr.className = 'am-totals-row';
+    for (const col of cols) {
+      const td = document.createElement('td');
+      if (col.numeric) td.className = 'ads-number';
+      td.textContent = col.total ? col.total(totalsCtx) : '';
+      totTr.append(td);
+    }
+    tbody.append(totTr);
+
+    if (!data.rows?.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = cols.length;
+      td.className = 'am-empty';
+      td.textContent = '当前筛选条件下暂无数据。';
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      for (const row of data.rows) {
+        const tr = document.createElement('tr');
+        for (const col of cols) {
+          const td = document.createElement('td');
+          if (col.numeric) td.className = 'ads-number';
+          const out = col.render(row);
+          if (out instanceof Node) td.append(out);
+          else td.textContent = out ?? '—';
+          tr.append(td);
+        }
+        tbody.append(tr);
+
+        if (activeSubTab === 'products' && expandedProducts.has(row.asin)) {
+          const detailTr = document.createElement('tr');
+          detailTr.className = 'st-detail-row';
+          const detailTd = document.createElement('td');
+          detailTd.colSpan = cols.length;
+          const info = expandedProducts.get(row.asin);
+          if (info.loading) {
+            detailTd.textContent = `正在加载 ${row.asin} 在各活动中的表现…`;
+          } else if (info.error) {
+            detailTd.textContent = `加载活动明细失败（${info.error}）`;
+          } else if (!info.campaigns.length) {
+            detailTd.textContent = '暂无对应活动明细。';
+          } else {
+            const subTable = document.createElement('table');
+            subTable.className = 'am-subtable';
+            subTable.innerHTML = '<thead><tr><th>活动名称</th><th>状态</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">订单</th><th class="ads-number">销售额</th><th class="ads-number">ACoS</th><th class="ads-number">CPA</th></tr></thead>';
+            const subBody = document.createElement('tbody');
+            for (const c of info.campaigns) {
+              const ctr = document.createElement('tr');
+              const cells = [
+                makeCampaignNameNode(c.campaignId, c.campaignName),
+                makeStateBadge(c.campaignState),
+                intFmt(c.impressions),
+                intFmt(c.clicks),
+                moneyFmt(c.cost),
+                intFmt(c.purchases7d),
+                moneyFmt(c.sales7d),
+                pctFmt(c.acos),
+                moneyFmt(c.cpa),
+              ];
+              cells.forEach((v, idx) => {
+                const ctd = document.createElement('td');
+                if (idx >= 2) ctd.className = 'ads-number';
+                if (v instanceof Node) ctd.append(v);
+                else ctd.textContent = v;
+                ctr.append(ctd);
+              });
+              subBody.append(ctr);
+            }
+            subTable.append(subBody);
+            detailTd.append(subTable);
+          }
+          detailTr.append(detailTd);
+          tbody.append(detailTr);
+        }
+      }
+    }
+
+    // Pagination & metadata
+    const total = Number(data.pagination?.total ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / queryState.pageSize));
+    el('page-info').textContent = `共 ${intFmt(total)} 条 · 第 ${queryState.page} / ${totalPages} 页`;
+    el('prev').disabled = queryState.page <= 1;
+    el('next').disabled = queryState.page >= totalPages;
+
+    const dr = data.dateRange;
+    el('today-warn').hidden = !dr?.includesToday;
+    el('meta').textContent = dr ? `统计区间：${dr.startDate} 至 ${dr.endDate}（${data.marketplace?.timezone || '站点当地时间'} · ${data.marketplace?.currencyCode || 'USD'}）` : '';
+  }
+
+  async function loadFreshness() {
+    const storeId = getStoreId();
+    if (!storeId) return;
+    try {
+      const f = await call(`/ads-auth/manage/freshness?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(queryState.countryCode)}`);
+      const host = el('freshness');
+      host.classList.remove('am-freshness-error');
+      const latestDates = (f.reports ?? []).map(r => r.latestDataDate).filter(Boolean).sort();
+      const repLatest = latestDates.length ? latestDates[latestDates.length - 1] : '暂无';
+      const entSync = f.entities?.lastFullSyncAt ? syncFmt(f.entities.lastFullSyncAt).text : '尚未全量同步';
+      if (f.entities?.hasFailures) {
+        host.classList.add('am-freshness-error');
+        const failedNames = f.entities.failedTypes.map(t => ENTITY_CN[t] ?? t).join('、');
+        host.textContent = `⚠ 设置同步异常（失败：${failedNames}）｜ 报表更新至 ${repLatest}`;
+      } else {
+        host.textContent = `设置${entSync} ｜ 报表更新至 ${repLatest}`;
+      }
+    } catch {
+      el('freshness').textContent = '数据新鲜度暂不可用';
+    }
+  }
+
+  async function loadCurrentTab() {
+    const storeId = getStoreId();
+    if (!storeId) return;
+    renderChips();
+    if (activeSubTab === 'search-terms') {
+      if (!stEmbedded) {
+        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, onError });
+      }
+      await stEmbedded.reload();
+      return;
+    }
+
+    const seq = ++reqSeq;
+    const qs = new URLSearchParams({
+      storeId,
+      countryCode: queryState.countryCode,
+      preset: queryState.preset,
+      state: queryState.state,
+      sortBy: queryState.sortBy,
+      sortDir: queryState.sortDir,
+      page: String(queryState.page),
+      pageSize: String(queryState.pageSize),
+    });
+    if (queryState.preset === 'custom') {
+      if (queryState.startDate) qs.set('startDate', queryState.startDate);
+      if (queryState.endDate) qs.set('endDate', queryState.endDate);
+    }
+    if (queryState.q) qs.set('q', queryState.q);
+    if (queryState.portfolioId && activeSubTab === 'campaigns') qs.set('portfolioId', queryState.portfolioId);
+    if (queryState.campaignId && ['ad-groups', 'placements', 'targets', 'negatives'].includes(activeSubTab)) qs.set('campaignId', queryState.campaignId);
+    if (queryState.adGroupId && ['targets', 'negatives'].includes(activeSubTab)) qs.set('adGroupId', queryState.adGroupId);
+    if (activeSubTab === 'placements' && queryState.placementCode !== 'all') qs.set('placementCode', queryState.placementCode);
+    if (activeSubTab === 'targets' && queryState.targetKind !== 'all') qs.set('targetKind', queryState.targetKind);
+    if (activeSubTab === 'negatives') {
+      if (queryState.negLevel !== 'all') qs.set('level', queryState.negLevel);
+      if (queryState.negType !== 'all') qs.set('negativeType', queryState.negType);
+    }
+
+    el('meta').textContent = '正在加载数据…';
+    try {
+      const data = await call(`/ads-auth/manage/${activeSubTab}?${qs}`);
+      if (seq !== reqSeq) return;
+      renderTable(data);
+    } catch (e) {
+      if (seq !== reqSeq) return;
+      onError?.(e);
+    }
+  }
+
+  function setSubTab(tab, { keepDrill = false } = {}) {
+    activeSubTab = SUB_TABS.some(([k]) => k === tab) ? tab : 'campaigns';
+    if (!keepDrill) {
+      queryState.sortBy = defaultSortForTab(activeSubTab);
+      queryState.sortDir = 'desc';
+      queryState.page = 1;
+    }
+    for (const btn of subtabsEl.querySelectorAll('[data-am-tab]')) {
+      const active = btn.dataset.amTab === activeSubTab;
+      btn.setAttribute('aria-selected', String(active));
+      btn.classList.toggle('ads-tab-active', active);
+    }
+    const isSt = activeSubTab === 'search-terms';
+    el('main').hidden = isSt;
+    el('search-terms-host').hidden = !isSt;
+    updateExtraFilterVisibility();
+    syncFormFromState();
+    loadCurrentTab();
+  }
+
+  subtabsEl.addEventListener('click', e => {
+    const btn = e.target.closest('[data-am-tab]');
+    if (btn) setSubTab(btn.dataset.amTab);
+  });
+
+  el('preset').addEventListener('change', () => {
+    const isCustom = el('preset').value === 'custom';
+    el('custom-wrap').hidden = !isCustom;
+    el('custom-wrap2').hidden = !isCustom;
+  });
+
+  el('filters').addEventListener('submit', e => {
+    e.preventDefault();
+    readFormIntoState();
+    expandedProducts.clear();
+    loadCurrentTab();
+  });
+
+  el('reset').addEventListener('click', () => {
+    Object.assign(queryState, {
+      preset: '7d', startDate: '', endDate: '', state: 'all', q: '',
+      placementCode: 'all', targetKind: 'all', negLevel: 'all', negType: 'all',
+      portfolioId: null, portfolioName: '', campaignId: null, campaignName: '', adGroupId: null, adGroupName: '',
+      sortBy: defaultSortForTab(activeSubTab), sortDir: 'desc', page: 1,
+    });
+    expandedProducts.clear();
+    syncFormFromState();
+    loadCurrentTab();
+  });
+
+  el('pagesize').addEventListener('change', () => {
+    queryState.pageSize = Number(el('pagesize').value);
+    queryState.page = 1;
+    loadCurrentTab();
+  });
+
+  el('prev').addEventListener('click', () => {
+    if (queryState.page > 1) { queryState.page -= 1; loadCurrentTab(); }
+  });
+
+  el('next').addEventListener('click', () => {
+    const total = Number(lastData?.pagination?.total ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / queryState.pageSize));
+    if (queryState.page < totalPages) { queryState.page += 1; loadCurrentTab(); }
+  });
+
+  return {
+    reload() {
+      loadFreshness();
+      return loadCurrentTab();
+    },
+    resetForStore() {
+      expandedProducts.clear();
+      queryState.portfolioId = null;
+      queryState.campaignId = null;
+      queryState.adGroupId = null;
+      queryState.page = 1;
+      stEmbedded?.resetForStore();
+    },
+    setSubTab,
+  };
+}

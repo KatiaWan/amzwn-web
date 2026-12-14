@@ -11,7 +11,7 @@
 #ads-workbench p{margin:8px 0;color:var(--body,#3a3a3a)}
 #ads-workbench button,#ads-workbench select,#ads-workbench textarea,#ads-workbench input{font:inherit}
 #ads-workbench .ads-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-#ads-workbench .ads-view-stack{display:grid;gap:22px;min-width:0}
+#ads-workbench .ads-view-stack{display:grid;grid-template-columns:minmax(0,1fr);gap:22px;min-width:0}
 /* Branded pill tabs, matching .auth-tabs on the live site */
 #ads-workbench .ads-tabs{display:inline-flex;flex-wrap:wrap;max-width:100%;gap:3px;padding:4px;background:var(--surface,#f7f0df);border-radius:999px;box-sizing:border-box}
 #ads-workbench .ads-tab{min-height:38px;padding:8px 18px;border:0;border-radius:999px;background:transparent;color:var(--muted,#6a6a6a);cursor:pointer;font-weight:650}
@@ -78,6 +78,53 @@
 #ads-workbench .st-asin-list{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
 #ads-workbench .st-detail-row td{background:rgba(247,240,223,.55);padding:16px 18px}
 #ads-workbench .st-breakdown{display:grid;gap:12px}
+/* Episode 21: Ads Management (8-tab read-only workbench) */
+#ads-workbench .am-shell{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+#ads-workbench .am-shell>*{min-width:0;max-width:100%}
+#ads-workbench [data-am-main]{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+#ads-workbench .am-header-row{justify-content:space-between;align-items:flex-start;gap:14px}
+#ads-workbench .am-header-row h2{display:flex;align-items:center;gap:11px;margin:0}
+#ads-workbench .am-header-row h2::before{content:"";flex:0 0 auto;width:24px;height:24px;border-radius:8px;background:var(--teal,#173a39);box-shadow:5px 5px 0 -1px var(--peach,#ffb084);transform:rotate(-5deg)}
+#ads-workbench .am-subtitle{margin:4px 0 0;font-size:13px}
+#ads-workbench .am-freshness{font-size:12.5px;font-weight:600;padding:8px 14px;border-radius:999px;background:var(--surface,#f7f0df);color:var(--body,#3a3a3a);max-width:100%}
+#ads-workbench .am-freshness-error{background:rgba(255,77,139,.14);color:#9f1d48;border:1px solid rgba(255,77,139,.4)}
+#ads-workbench .am-subtabs{width:fit-content}
+#ads-workbench .am-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;align-items:end}
+#ads-workbench .am-field-search{grid-column:span 2}
+#ads-workbench .am-filter-btns{align-items:center}
+#ads-workbench .am-chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#ads-workbench .am-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;background:rgba(23,58,57,.1);color:var(--teal,#173a39);font-size:13px;font-weight:650}
+#ads-workbench .am-chip-x{border:0;background:transparent;color:inherit;cursor:pointer;font-weight:700;padding:0 2px;line-height:1}
+#ads-workbench .am-today-warn{margin:0;padding:10px 14px;border-left:4px solid var(--ochre,#e8b94a);background:rgba(232,185,74,.18);border-radius:10px;color:#7a4b00;font-size:13px;font-weight:600}
+#ads-workbench .am-meta-line{margin:0;font-size:12.5px}
+#ads-workbench .am-table-wrap{overflow-x:auto;max-width:100%}
+#ads-workbench .am-table{table-layout:fixed;border-collapse:collapse;font-size:13.5px;min-width:100%}
+#ads-workbench .am-table th,#ads-workbench .am-table td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:10px 10px}
+#ads-workbench .am-totals-row td{background:rgba(247,240,223,.75);font-weight:750;border-bottom:2px solid rgba(23,58,57,.18)}
+#ads-workbench .am-sort-btn{border:0;background:transparent;color:inherit;font:inherit;font-weight:700;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:4px;max-width:100%}
+#ads-workbench .am-sort-btn:hover{color:var(--teal,#173a39);text-decoration:underline}
+#ads-workbench .am-sort-right{justify-content:flex-end;width:100%}
+#ads-workbench .am-cell-stack{display:flex;flex-direction:column;gap:2px;min-width:0}
+#ads-workbench .am-cell-right{align-items:flex-end}
+#ads-workbench .am-ellipsis{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+#ads-workbench .am-state{display:inline-block;width:fit-content;font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px}
+#ads-workbench .am-state-on{background:rgba(164,212,197,.45);color:#146942}
+#ads-workbench .am-state-paused{background:rgba(232,185,74,.28);color:#8a4500}
+#ads-workbench .am-state-arch{background:rgba(10,10,10,.08);color:#555}
+#ads-workbench .am-sync-ts{font-size:11px;color:var(--muted,#6a6a6a);white-space:nowrap}
+#ads-workbench .am-sync-stale{color:#c25900;font-weight:700}
+#ads-workbench .am-link-btn{border:0;background:transparent;color:var(--teal,#173a39);font:inherit;font-weight:650;cursor:pointer;padding:0;text-align:left;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:underline;text-underline-offset:2px}
+#ads-workbench .am-link-btn:hover{color:var(--pink,#ff4d8b)}
+#ads-workbench .am-product-btn{align-items:center;gap:8px;max-width:100%}
+#ads-workbench .am-asin-thumb{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:var(--surface,#f7f0df);border:1px solid var(--hairline,#e5e0d5);font-family:ui-monospace,Consolas,monospace;font-size:10px;font-weight:700;color:var(--teal,#173a39);flex-shrink:0}
+#ads-workbench .am-subtable{width:100%;min-width:680px;background:#fff;border-radius:12px;overflow:hidden;font-size:13px}
+#ads-workbench .am-empty{text-align:center;color:var(--muted,#6a6a6a);padding:28px 12px}
+#ads-workbench .am-pager{justify-content:space-between;align-items:center;gap:10px}
+#ads-workbench .am-pagesize-label{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted,#6a6a6a)}
+@media (max-width:640px){
+  #ads-workbench .am-field-search{grid-column:span 1}
+  #ads-workbench .am-filters{grid-template-columns:1fr}
+}
 #ads-workbench .st-sub-table{min-width:760px;font-size:13px;background:#fff}
 #ads-workbench .st-mini-table{min-width:680px;font-size:13px}
 #ads-workbench .st-pager{justify-content:flex-end;margin-top:16px}

@@ -1,4 +1,5 @@
 import { mountSearchTermDashboard } from './search-terms.mjs';
+import { mountAdsManage } from './ads-manage.mjs';
 
 const messages={
   UNAUTHENTICATED:'请先登录工作台，再打开店铺广告接入。',IDENTITY_NETWORK_DISABLED:'接入服务尚未启用，请等待上线确认。',
@@ -16,13 +17,17 @@ const messages={
   REPORT_ACCESS_DENIED:'广告数据访问被拒绝，请核对广告权限。',REPORT_GENERATION_FAILED:'亚马逊报表生成失败，已保留上次有效数据。',
   REPORT_DEADLINE:'报表长时间未完成，已保留上次有效数据。',REPORT_BINDING_UNAVAILABLE:'账户或操作人的权限已变化，更新已暂停。',
   REPORT_PROVIDER_UNAVAILABLE:'亚马逊服务暂时不可用，系统将自动重试。',COPY_FAILED:'浏览器未允许自动复制，请选中下方链接手动复制。',
-  INVALID_DATE_RANGE:'结束日期不能早于开始日期。'
+  INVALID_DATE_RANGE:'结束日期不能早于开始日期。',
+  FORBIDDEN:'没有该店铺的访问权限。',INVALID_SORT_FIELD:'排序字段无效，请重新选择。',
+  REFRESH_RATE_LIMITED:'刷新过于频繁，请 1 分钟后再试。',CAMPAIGN_NOT_FOUND:'未找到该广告活动。',
+  DATE_RANGE_REQUIRED:'自定义日期需要同时选择开始和结束日期。',DATE_RANGE_TOO_WIDE:'单次查询日期跨度不能超过 366 天。',
+  INVALID_DATE_PRESET:'日期预设无效，请重新选择。',ENTITY_SYNC_UNAVAILABLE:'即时刷新服务暂未开启，请等待每日自动同步。'
 };
 const message=code=>messages[code]??'操作未完成，请稍后刷新状态；上次有效数据会保留。';
 const dt=v=>v?new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Shanghai'}).format(new Date(v)):'—';
 const count=v=>v==null?'—':BigInt(v).toLocaleString('zh-CN');
 const money=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
-export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,clipboard=globalThis.navigator?.clipboard,pollMs=10000,demo=false,initialTab='overview'}){
+export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null,onUnauthenticated=null,transport=fetch,clipboard=globalThis.navigator?.clipboard,pollMs=10000,demo=false,initialTab='overview'}){
   let storeId='',stores=[],requestId=null,authorizationUrl='',expiresAt=0,profiles=[],selected=null,busy=false,disposed=false,revision=0,timer,activeTab=initialTab;
   const lifecycle=new AbortController();
   const origin=new URL(apiOrigin).origin;
@@ -34,6 +39,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
       <button class="ads-button" data-refresh>刷新状态</button>
       <nav class="ads-tabs" role="tablist" aria-label="视图切换">
         <button type="button" role="tab" class="ads-tab" data-tab="overview" aria-selected="true">授权与活动日报</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="ads-manage" aria-selected="false">广告管理</button>
         <button type="button" role="tab" class="ads-tab" data-tab="search-terms" aria-selected="false">搜索词分析看板</button>
       </nav>
     </div>
@@ -51,25 +57,40 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
       <div class="ads-table-wrap"><table><thead><tr><th>日期</th><th class="ads-number">活动数</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">广告销售额 USD</th><th class="ads-number">广告订单</th></tr></thead><tbody data-daily></tbody></table></div>
       <details><summary>数据状态</summary><div data-details></div></details><button class="ads-button" data-disable hidden>停用此店铺的 Ads 接入</button></section>
     </div>
+    <div data-view-ads-manage class="ads-view-stack" hidden></div>
     <div data-view-search-terms class="ads-view-stack" hidden></div>`;
   const el=k=>root.querySelector(`[data-${k}]`),say=t=>{if(!disposed)el('status').textContent=t;},error=e=>{if(disposed)return;el('error').hidden=!e;el('error').textContent=e?message(e.code??e.message):'';};
   el('demo').hidden=!demo;
   const controls=()=>{if(disposed)return;const canManage=stores.find(s=>s.id===storeId)?.can_manage;for(const key of ['generate','confirm','disable'])el(key).disabled=busy||!canManage;
     el('store').disabled=busy;el('copy').disabled=!authorizationUrl||Date.now()>=expiresAt;};
   const callRaw=async(path,{method='GET',body}={})=>{
-    const session=await getSession();if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});if(!session?.access_token)throw Object.assign(new Error('UNAUTHENTICATED'),{code:'UNAUTHENTICATED'});
-    const r=await transport(origin+path,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.any([lifecycle.signal,AbortSignal.timeout(15000)]),
-      headers:{authorization:`Bearer ${session.access_token}`,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+    const doFetch=async token=>transport(origin+path,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.any([lifecycle.signal,AbortSignal.timeout(15000)]),
+      headers:{authorization:`Bearer ${token}`,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+    const session=await getSession();
     if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
+    if(!session?.access_token){onUnauthenticated?.();throw Object.assign(new Error('UNAUTHENTICATED'),{code:'UNAUTHENTICATED'});}
+    let r=await doFetch(session.access_token);
+    if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
+    if(r.status===401&&typeof refreshSession==='function'){
+      const refreshed=await refreshSession().catch(()=>null);
+      if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
+      if(refreshed?.access_token){
+        r=await doFetch(refreshed.access_token);
+        if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
+      }
+    }
+    if(r.status===401){onUnauthenticated?.();throw Object.assign(new Error('UNAUTHENTICATED'),{code:'UNAUTHENTICATED'});}
     if(!r.ok){let err='REQUEST_FAILED';try{err=(await r.json()).error||err;}catch{}throw Object.assign(new Error(err),{code:err});}
     return r;
   };
   const call=async(path,opts={})=>(await callRaw(path,opts)).json();
-  let stView=null;
+  let stView=null,amView=null;
   const ensureStView=()=>{if(!stView)stView=mountSearchTermDashboard(el('view-search-terms'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e)});return stView;};
+  const ensureAmView=()=>{if(!amView)amView=mountAdsManage(el('view-ads-manage'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e)});return amView;};
   function setTab(tab){
-    activeTab=tab==='search-terms'?'search-terms':'overview';
+    activeTab=(tab==='search-terms'||tab==='ads-manage')?tab:'overview';
     el('view-overview').hidden=activeTab!=='overview';
+    el('view-ads-manage').hidden=activeTab!=='ads-manage';
     el('view-search-terms').hidden=activeTab!=='search-terms';
     for(const btn of root.querySelectorAll('[data-tab]')){
       const active=btn.dataset.tab===activeTab;
@@ -77,6 +98,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
       btn.classList.toggle('ads-tab-active',active);
     }
     if(activeTab==='search-terms'){const view=ensureStView();if(storeId)view.reload();}
+    if(activeTab==='ads-manage'){const view=ensureAmView();if(storeId)view.reload();}
   }
   for(const btn of root.querySelectorAll('[data-tab]'))btn.addEventListener('click',()=>setTab(btn.dataset.tab));
   setTab(activeTab);
@@ -111,6 +133,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
         else if(['failed','uncertain','cancelled','expired'].includes(r.status)){clearLink();requestId=null;say(r.status==='expired'?'授权链接已过期，请重新生成。':message(r.resultCode));}
       }
       if(activeTab==='search-terms'&&stView)await stView.reload();
+      if(activeTab==='ads-manage'&&amView)await amView.reload();
       controls();
     }catch(e){if(at===revision&&!disposed)error(e);}
   }
@@ -133,9 +156,9 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,transport=fetch,cli
   }));
   el('refresh').addEventListener('click',()=>{error(null);refresh();});
   for(const key of ['ownership','auto'])el(key).addEventListener('change',()=>error(null));
-  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();error(null);refresh();});
+  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();amView?.resetForStore();error(null);refresh();});
   async function init(){try{stores=(await call('/ads-auth/stores')).stores;if(disposed)return;el('store').replaceChildren();for(const s of stores){const o=document.createElement('option');o.value=s.id;o.textContent=s.name;el('store').append(o);}
-    storeId=stores[0]?.id??'';controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权；已绑定的店铺可直接切到「搜索词分析看板」。':'尚未登记可访问的试点店铺，请联系工作台管理员。');await refresh();
+    storeId=stores[0]?.id??'';controls();say(storeId?'先生成链接，再到对应店铺的紫鸟完成授权；已绑定的店铺可直接切到「广告管理」或「搜索词分析看板」。':'尚未登记可访问的试点店铺，请联系工作台管理员。');await refresh();
   }catch(e){if(disposed)return;error(e);say('暂时无法读取接入状态。');controls();}}
   init();timer=setInterval(()=>{if(authorizationUrl&&Date.now()>=expiresAt){clearLink();say('链接已过期，请重新生成。');}if(!busy&&activeTab==='overview')refresh();},pollMs);
   return {refresh,setTab,destroy(){disposed=true;clearInterval(timer);lifecycle.abort();clearLink();root.replaceChildren();}};
