@@ -1,11 +1,12 @@
 /* ============================================================================
-   AMZWN 万能工作台 · 第 1 步共享壳层增强脚本（零外部依赖、零破坏既有 DOM/事件）
+   AMZWN 万能工作台 · 共享壳层增强脚本（Stage 2 同步：支持 /tool/ 任务中心与向导无刷新切换）
    挂载范围：/tool/、/ads-auth/、/report/
    核心能力：
    1. 将现有页面平滑包入「可折叠左侧 3 组导航 + 54px 超薄顶栏」；
    2. 原样移动（不克隆）既有账号、退出、报告下载/刷新控件，100% 保留原有事件绑定；
    3. 在 /ads-auth/ 页内点击广告侧栏项直接无刷新切换既有 [data-tab] 页签并监听高亮同步；
-   4. 提供侧栏一键收起（62px 细图标栏）、紧凑视图切换与 Ctrl+K 全站快跳。
+   4. 在 /tool/ 页内点击「任务中心 / M3·M4 诊断向导」直接无刷新切换视图并同步高亮与面包屑；
+   5. 提供侧栏一键收起（62px 细图标栏）、紧凑视图切换与 Ctrl+K 全站快跳。
    ============================================================================ */
 
 (function () {
@@ -26,8 +27,8 @@
     {
       title: "关键词与诊断",
       items: [
-        { key: "tasks", label: "任务中心", href: isTool ? "#history-title" : "../tool/#history-title", icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6M7 17h4"/>' },
-        { key: "tool-new", label: "新建与 M3·M4", href: isTool ? "#submit-title" : "../tool/", icon: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>' }
+        { key: "tasks", label: "任务中心", toolAction: "tasks", href: isTool ? "#tasks" : "../tool/", icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6M7 17h4"/>' },
+        { key: "tool-wizard", label: "M3·M4 诊断向导", toolAction: "wizard", href: isTool ? "#wizard" : "../tool/#wizard", icon: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>' }
       ]
     },
     {
@@ -69,7 +70,7 @@
   sidebar.className = "amz-sidebar";
   sidebar.setAttribute("aria-label", "工作台主导航");
   sidebar.innerHTML = `
-    <a class="amz-brand" href="../tool/">
+    <a class="amz-brand" href="${isTool ? "#tasks" : "../tool/"}">
       <span class="wordmark__spark" aria-hidden="true"><i></i><i></i><i></i></span>
       <span class="amz-brand-copy"><strong>AMZWN</strong><span>亚马逊万能工作台</span></span>
     </a>
@@ -79,7 +80,7 @@
         <ul class="amz-nav-list">
           ${g.items.map((it) => `
             <li>
-              <a class="amz-nav-a" href="${it.href}" data-amz-key="${it.key}" ${it.tab ? `data-amz-tab="${it.tab}"` : ""} title="${it.label}">
+              <a class="amz-nav-a" href="${it.href}" data-amz-key="${it.key}" ${it.tab ? `data-amz-tab="${it.tab}"` : ""} ${it.toolAction ? `data-amz-tool-action="${it.toolAction}"` : ""} title="${it.label}">
                 <svg viewBox="0 0 24 24" aria-hidden="true">${it.icon}</svg>
                 <span>${it.label}</span>
                 ${it.tag ? `<span class="amz-nav-tag">${it.tag}</span>` : ""}
@@ -114,7 +115,6 @@
   const topRight = topbar.querySelector("#amz-top-right");
   const legacyActions = document.querySelector(".site-header .account-actions, .site-header .report-toolbar");
   if (legacyActions) {
-    // 隐藏原孤立「店铺广告接入」链接，已升级至左侧主导航
     legacyActions.querySelectorAll('a[href*="ads-auth"]').forEach((a) => { a.hidden = true; });
     topRight.append(legacyActions);
   }
@@ -129,7 +129,7 @@
   document.body.append(scrim);
   document.body.classList.add("amz-has-shell");
 
-  /* 4. 导航高亮同步 & /ads-auth/ 页内无刷新切 Tab */
+  /* 4. 导航高亮同步 & /ads-auth/ + /tool/ 页内无刷新切换 */
   const crumbEl = topbar.querySelector("#amz-crumb");
   const navLinks = Array.from(sidebar.querySelectorAll(".amz-nav-a"));
 
@@ -164,12 +164,33 @@
     setCrumb(pair[0], pair[1]);
   }
 
+  function syncToolHighlight(view, stage) {
+    if (!isTool) return;
+    if (view === "wizard") {
+      highlightKey("tool-wizard");
+      setCrumb("关键词与诊断", stage === "m4" ? "M4 图片与卖点诊断向导" : "M3 竞品与媒体清单向导");
+    } else {
+      highlightKey("tasks");
+      setCrumb("关键词与诊断", "任务中心");
+    }
+  }
+
   if (isReport) {
     highlightKey("tasks");
     setCrumb("关键词与诊断", "商品分析报告 01–06");
   } else if (isTool) {
-    highlightKey("tool-new");
-    setCrumb("关键词与诊断", "任务中心与深度诊断");
+    const initHash = (window.location.hash || "").toLowerCase();
+    const hasM4Param = Boolean(new URLSearchParams(window.location.search).get("module4Task"));
+    if (hasM4Param || initHash === "#m4" || initHash === "#module4") {
+      syncToolHighlight("wizard", "m4");
+    } else if (initHash === "#wizard" || initHash === "#m3") {
+      syncToolHighlight("wizard", "m3");
+    } else {
+      syncToolHighlight("tasks", "m3");
+    }
+    window.addEventListener("amzwn:tool-view-changed", (e) => {
+      syncToolHighlight(e.detail?.view, e.detail?.stage);
+    });
   } else if (isAds) {
     syncAdsHighlight();
     const adsRoot = document.getElementById("ads-workbench");
@@ -177,6 +198,14 @@
       const obs = new MutationObserver(() => syncAdsHighlight());
       obs.observe(adsRoot, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
     }
+  }
+
+  const brandLink = sidebar.querySelector(".amz-brand");
+  if (brandLink && isTool) {
+    brandLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      window.dispatchEvent(new CustomEvent("amzwn:tool-navigate", { detail: { action: "tasks" } }));
+    });
   }
 
   navLinks.forEach((a) => {
@@ -190,6 +219,9 @@
           btn.click();
           syncAdsHighlight();
         }
+      } else if (isTool && a.dataset.amzToolAction) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("amzwn:tool-navigate", { detail: { action: a.dataset.amzToolAction } }));
       }
     });
   });
@@ -231,14 +263,17 @@
         <button type="button" class="amz-util-btn" id="amz-cmd-close">关闭 (Esc)</button>
       </div>
       <div class="amz-cmd-body">
-        <input type="search" class="amz-cmd-input" id="amz-cmd-q" placeholder="输入模块名（如 广告管理 / 知识库 / 搜索词 / 阈值 / 任务）…">
+        <input type="search" class="amz-cmd-input" id="amz-cmd-q" placeholder="输入模块名（如 任务中心 / 新建任务 / M4 / 广告管理 / 知识库 / 搜索词）…">
         <div class="amz-cmd-list" id="amz-cmd-list"></div>
       </div>
     </div>
   `;
   document.body.append(cmdBg);
 
-  const flatNav = NAV_GROUPS.flatMap((g) => g.items.map((it) => ({ ...it, group: g.title })));
+  const flatNav = [
+    ...NAV_GROUPS.flatMap((g) => g.items.map((it) => ({ ...it, group: g.title }))),
+    { key: "tool-new", label: "＋ 新建关键词分析任务（抽屉）", toolAction: "new", href: isTool ? "#new" : "../tool/#new", group: "关键词与诊断" }
+  ];
   const cmdQ = cmdBg.querySelector("#amz-cmd-q");
   const cmdList = cmdBg.querySelector("#amz-cmd-list");
 
@@ -260,6 +295,9 @@
           if (isAds && it.tab) {
             const btn = document.querySelector(`#ads-workbench [data-tab="${it.tab}"]`);
             if (btn) { e.preventDefault(); btn.click(); syncAdsHighlight(); }
+          } else if (isTool && it.toolAction) {
+            e.preventDefault();
+            window.dispatchEvent(new CustomEvent("amzwn:tool-navigate", { detail: { action: it.toolAction } }));
           }
         });
         cmdList.append(a);
