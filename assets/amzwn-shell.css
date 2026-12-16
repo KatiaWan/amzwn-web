@@ -847,3 +847,222 @@ html.amz-collapsed .amz-health { justify-content: center; padding: 8px 0; }
   .amz-shell { display: block !important; }
   .tool-shell, #ads-workbench, .report-shell { width: 100% !important; max-width: none !important; padding: 0 !important; }
 }
+
+/* ============================================================================
+   6. 方案 B：搜索词右侧宽抽屉 + 全站主表/其余行内子表吸顶与去奶油底修复
+   ============================================================================ */
+#ads-workbench .st-main-wrap {
+  max-height: 70vh;
+  overflow: auto;
+}
+#ads-workbench .st-main-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--amz-panel-2) !important;
+  box-shadow: 0 1px 0 var(--amz-line-2);
+}
+#ads-workbench .st-main-table tbody tr.st-term-row:hover td {
+  background: #fafbf9 !important;
+}
+#ads-workbench .st-main-table tbody tr.st-term-row.is-drawer-active td {
+  background: var(--amz-brand-soft) !important;
+}
+
+/* 其余仍使用行内展开的子表（如广告管理产品下钻、知识库查活动）：去奶油黄 + 框内限高吸顶 */
+#ads-workbench .st-detail-row td,
+#ads-workbench .kb-camp-subrow > td {
+  background: var(--amz-panel-2) !important;
+}
+#ads-workbench .st-detail-row .ads-table-wrap,
+#ads-workbench .kb-camp-subrow .ads-table-wrap {
+  max-height: 340px;
+  overflow: auto;
+}
+#ads-workbench .st-detail-row table thead th,
+#ads-workbench .kb-camp-subrow table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--amz-panel-2) !important;
+  box-shadow: 0 1px 0 var(--amz-line-2);
+}
+
+/* 方案 B 右侧 860px 宽抽屉 */
+#ads-workbench .st-drawer-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 88;
+  background: rgba(20, 26, 24, 0.42);
+  backdrop-filter: blur(1px);
+}
+#ads-workbench .st-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 92;
+  width: min(860px, 96vw);
+  background: var(--amz-panel);
+  border-left: 1px solid var(--amz-line);
+  box-shadow: -14px 0 42px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#ads-workbench .st-drawer-top {
+  flex: 0 0 auto;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid var(--amz-line);
+  background: var(--amz-panel);
+  display: grid;
+  gap: 10px;
+}
+#ads-workbench .st-drawer-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+#ads-workbench .st-drawer-heading { min-width: 0; flex: 1; }
+#ads-workbench .st-drawer-heading h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 750;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--amz-ink);
+}
+#ads-workbench .st-drawer-sub {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--amz-sub);
+}
+#ads-workbench .st-drawer-nav { gap: 6px; flex-shrink: 0; }
+#ads-workbench .st-drawer-nav .ads-button { min-height: 30px !important; padding: 0 10px !important; font-size: 12px !important; }
+
+/* 顶部永久固定的父词 6 项指标条（1px 细线拼合） */
+#ads-workbench .st-drawer-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--amz-line);
+  border: 1px solid var(--amz-line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+#ads-workbench .st-drawer-kpi {
+  background: var(--amz-panel-2);
+  padding: 8px 10px;
+  min-width: 0;
+}
+#ads-workbench .st-drawer-kpi span {
+  display: block;
+  font-size: 11px;
+  color: var(--amz-sub);
+}
+#ads-workbench .st-drawer-kpi strong {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--amz-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14.5px;
+  font-weight: 750;
+  color: var(--amz-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ads-workbench .st-drawer-kpi strong.is-attn { color: var(--amz-attn); }
+#ads-workbench .st-drawer-kpi strong.is-ok { color: var(--amz-ok); }
+
+#ads-workbench .st-drawer-tabs-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--amz-line);
+  background: var(--amz-panel);
+}
+#ads-workbench .st-drawer-tabs { display: flex; gap: 4px; }
+#ads-workbench .st-dtab {
+  border: 0;
+  background: transparent;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--amz-sub);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+}
+#ads-workbench .st-dtab:hover { color: var(--amz-ink); }
+#ads-workbench .st-dtab[aria-selected="true"] {
+  color: var(--amz-brand);
+  border-bottom-color: var(--amz-brand);
+}
+#ads-workbench .st-drawer-filters { padding: 6px 0; gap: 6px; }
+#ads-workbench .st-drawer-filters input,
+#ads-workbench .st-drawer-filters select {
+  min-height: 29px !important;
+  height: 29px;
+  padding: 0 9px !important;
+  font-size: 12px !important;
+}
+
+#ads-workbench .st-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px 16px 16px;
+  background: var(--amz-panel-2);
+  display: flex;
+  flex-direction: column;
+}
+#ads-workbench .st-drawer-table-box {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--amz-panel);
+  border: 1px solid var(--amz-line);
+  border-radius: 10px;
+}
+#ads-workbench .st-drawer-table {
+  min-width: 820px;
+  font-size: 12.5px;
+}
+#ads-workbench .st-drawer-daily { min-width: 580px; }
+#ads-workbench .st-drawer-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--amz-panel-2) !important;
+  box-shadow: 0 1px 0 var(--amz-line-2);
+}
+#ads-workbench .st-drawer-table th,
+#ads-workbench .st-drawer-table td {
+  padding: 7px 9px !important;
+}
+#ads-workbench .st-drawer-msg {
+  margin: 0;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--amz-sub);
+  font-size: 13px;
+}
+
+@media (max-width: 760px) {
+  #ads-workbench .st-drawer { width: 100vw; }
+  #ads-workbench .st-drawer-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media print {
+  #ads-workbench .st-drawer-scrim,
+  #ads-workbench .st-drawer { display: none !important; }
+}

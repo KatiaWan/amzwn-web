@@ -37,10 +37,16 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     sortDir: 'desc',
     limit: 50,
     offset: 0,
-    expanded: new Set(),
+    terms: [],
+    activeTermNorm: null,
+    drawerTab: 'placements',
+    drawerQuery: '',
+    drawerStatus: 'all',
+    drawerTrigger: null,
     breakdownCache: new Map(),
     lastMeta: null,
     revision: 0,
+    drawerRev: 0,
   };
 
   container.innerHTML = `
@@ -152,11 +158,11 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         </div>
       </div>
 
-      <div class="ads-table-wrap">
+      <div class="ads-table-wrap st-main-wrap">
         <table class="st-main-table">
           <thead>
             <tr>
-              <th>搜索词（点击展开投放落点）</th>
+              <th>搜索词（点击右侧抽屉查看落点）</th>
               <th>推广 ASIN（组级）</th>
               <th>匹配 / 投放数</th>
               <th class="ads-number">曝光</th>
@@ -179,6 +185,41 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         <button class="ads-button" type="button" data-st-next disabled>下一页</button>
       </div>
     </section>
+
+    <div class="st-drawer-scrim" data-st-scrim hidden></div>
+    <aside class="st-drawer" data-st-drawer hidden role="dialog" aria-modal="true" aria-label="搜索词投放落点与逐日明细">
+      <div class="st-drawer-top">
+        <div class="st-drawer-title-row">
+          <div class="st-drawer-heading">
+            <h3 data-st-drawer-title>—</h3>
+            <span class="ads-subtle st-drawer-sub" data-st-drawer-sub></span>
+          </div>
+          <div class="ads-row st-drawer-nav">
+            <button class="ads-button" type="button" data-st-drawer-prev>← 上一个词</button>
+            <button class="ads-button" type="button" data-st-drawer-next>下一个词 →</button>
+            <button class="ads-button" type="button" data-st-drawer-close>关闭 (Esc)</button>
+          </div>
+        </div>
+        <div class="st-drawer-kpis" data-st-drawer-kpis></div>
+      </div>
+      <div class="st-drawer-tabs-bar">
+        <div class="st-drawer-tabs" role="tablist" aria-label="明细切换">
+          <button type="button" role="tab" class="st-dtab" data-st-dtab="placements" aria-selected="true">投放落点明细</button>
+          <button type="button" role="tab" class="st-dtab" data-st-dtab="daily" aria-selected="false">逐日趋势</button>
+        </div>
+        <div class="ads-row st-drawer-filters" data-st-drawer-filters>
+          <input type="search" data-st-drawer-q placeholder="抽屉内筛活动 / 广告组 / ASIN…">
+          <select data-st-drawer-status aria-label="按活动状态筛选">
+            <option value="all">全部状态</option>
+            <option value="ENABLED">仅投放中</option>
+            <option value="PAUSED">仅已暂停</option>
+          </select>
+        </div>
+      </div>
+      <div class="st-drawer-body">
+        <div class="st-drawer-table-box" data-st-drawer-body></div>
+      </div>
+    </aside>
   `;
 
   const el = k => container.querySelector(`[data-st-${k}]`);
@@ -278,123 +319,233 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     }
   }
 
-  function renderBreakdownContent(cell, data) {
-    cell.replaceChildren();
-    const wrap = document.createElement('div');
-    wrap.className = 'st-breakdown';
-
-    const h1 = document.createElement('h3');
-    h1.textContent = `投放落点明细（共 ${data.placements.length} 条投放 · ${data.dateRange.startDate} 至 ${data.dateRange.endDate}）`;
-    wrap.append(h1);
-
-    const pWrap = document.createElement('div');
-    pWrap.className = 'ads-table-wrap';
-    const pTable = document.createElement('table');
-    pTable.className = 'st-sub-table';
-    pTable.innerHTML = `<thead><tr><th>广告活动</th><th>广告组</th><th>投放 / 匹配</th><th>组级推广 ASIN</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">7天销售</th><th class="ads-number">订单</th><th class="ads-number">ACOS</th></tr></thead>`;
-    const pBody = document.createElement('tbody');
-    for (const p of data.placements) {
-      const tr = document.createElement('tr');
-      const asinText = p.adGroupAsins.length
-        ? p.adGroupAsins.join(', ') + (p.isMultiAsinAdGroup ? ' [多商品组级对照]' : '')
-        : '— 未匹配';
-      const campCell = document.createElement('span');
-      campCell.className = 'st-camp-cell';
-      campCell.append(
-        createCampaignLink({
-          campaignId: p.campaignId,
-          campaignName: p.campaignName,
-          storeId: getStoreId(),
-          onOpenCampaign,
-        }),
-        document.createTextNode(` (${p.campaignStatus})`),
-      );
-      const cells = [
-        campCell,
-        p.adGroupName,
-        `${p.targeting || p.keyword} · ${matchLabel(p.matchType)}`,
-        asinText,
-        fmtInt(p.impressions),
-        fmtInt(p.clicks),
-        fmtMoney(p.cost),
-        fmtMoney(p.sales7d),
-        fmtInt(p.purchases7d),
-        fmtPct(p.acos),
-      ];
-      cells.forEach((v, i) => {
-        const td = document.createElement('td');
-        if (v instanceof Node) td.append(v);
-        else td.textContent = v;
-        if (i >= 4) td.className = 'ads-number';
-        tr.append(td);
-      });
-      pBody.append(tr);
+  function syncActiveRowHighlight() {
+    for (const row of container.querySelectorAll('.st-term-row')) {
+      row.classList.toggle('is-drawer-active', row.dataset.termNorm === state.activeTermNorm);
     }
-    pTable.append(pBody);
-    pWrap.append(pTable);
-    wrap.append(pWrap);
-
-    const h2 = document.createElement('h3');
-    h2.textContent = `逐日趋势（${data.daily.length} 天有点击）`;
-    wrap.append(h2);
-
-    const dWrap = document.createElement('div');
-    dWrap.className = 'ads-table-wrap';
-    const dTable = document.createElement('table');
-    dTable.className = 'st-sub-table';
-    dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">7天销售 USD</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
-    const dBody = document.createElement('tbody');
-    for (const d of data.daily) {
-      const tr = document.createElement('tr');
-      [d.date, fmtInt(d.impressions), fmtInt(d.clicks), fmtMoney(d.cost), fmtMoney(d.sales7d), fmtInt(d.purchases7d), fmtMoney(d.cpc)].forEach((v, i) => {
-        const td = document.createElement('td');
-        td.textContent = v;
-        if (i > 0) td.className = 'ads-number';
-        tr.append(td);
-      });
-      dBody.append(tr);
-    }
-    dTable.append(dBody);
-    dWrap.append(dTable);
-    wrap.append(dWrap);
-
-    cell.append(wrap);
   }
 
-  async function toggleExpand(termNorm, detailRow, detailCell, arrowEl) {
-    if (state.expanded.has(termNorm)) {
-      state.expanded.delete(termNorm);
-      detailRow.hidden = true;
-      arrowEl.textContent = '▸';
-      return;
+  function renderDrawerHeader(termObj, breakdown) {
+    const titleEl = el('drawer-title');
+    titleEl.replaceChildren();
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = termObj.searchTerm;
+    const tag = document.createElement('span');
+    tag.className = `st-badge st-badge-${termObj.trafficType}`;
+    tag.textContent = termObj.trafficType === 'asin' ? 'ASIN' : '词';
+    titleEl.append(nameSpan, tag);
+    if (termObj.hasMultiAsinAdGroup) {
+      const warn = document.createElement('span');
+      warn.className = 'st-badge st-badge-warn';
+      warn.textContent = '多商品组';
+      titleEl.append(warn);
     }
-    state.expanded.add(termNorm);
-    detailRow.hidden = false;
-    arrowEl.textContent = '▾';
-    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${termNorm}`;
+
+    const subParts = [];
+    if (breakdown?.dateRange) subParts.push(`${breakdown.dateRange.startDate} 至 ${breakdown.dateRange.endDate}`);
+    subParts.push(`${termObj.campaignCount} 活动 · ${termObj.targetingCount} 投放`);
+    if (termObj.asins?.length) subParts.push(`推广 ASIN: ${termObj.asins.slice(0, 3).join(', ')}${termObj.asins.length > 3 ? ` +${termObj.asins.length - 3}` : ''}`);
+    el('drawer-sub').textContent = subParts.join(' · ');
+
+    const kpis = el('drawer-kpis');
+    kpis.replaceChildren();
+    const zeroOrder = Number(termObj.purchases7d || 0) === 0 && Number(termObj.cost || 0) > 0;
+    const metrics = [
+      ['曝光', fmtInt(termObj.impressions), ''],
+      ['点击 / CTR', `${fmtInt(termObj.clicks)} (${fmtPct(termObj.ctr)})`, ''],
+      ['花费 USD', `$${fmtMoney(termObj.cost)}`, ''],
+      ['7天销售 USD', `$${fmtMoney(termObj.sales7d)}`, ''],
+      ['7天订单', fmtInt(termObj.purchases7d), zeroOrder ? 'is-attn' : ''],
+      ['ACOS', fmtPct(termObj.acos), zeroOrder ? 'is-attn' : (termObj.acos != null && Number(termObj.acos) <= 0.25 ? 'is-ok' : '')],
+    ];
+    for (const [label, val, tone] of metrics) {
+      const box = document.createElement('div');
+      box.className = 'st-drawer-kpi';
+      const s = document.createElement('span'); s.textContent = label;
+      const b = document.createElement('strong'); b.textContent = val;
+      if (tone) b.classList.add(tone);
+      box.append(s, b);
+      kpis.append(box);
+    }
+
+    const idx = state.terms.findIndex(x => x.searchTermNorm === termObj.searchTermNorm);
+    el('drawer-prev').disabled = idx <= 0;
+    el('drawer-next').disabled = idx < 0 || idx >= state.terms.length - 1;
+  }
+
+  function renderDrawerBody(breakdown) {
+    const body = el('drawer-body');
+    body.replaceChildren();
+    const pTab = container.querySelector('[data-st-dtab="placements"]');
+    const dTab = container.querySelector('[data-st-dtab="daily"]');
+    pTab.textContent = `投放落点明细 (${breakdown.placements.length})`;
+    dTab.textContent = `逐日趋势 (${breakdown.daily.length}天)`;
+    pTab.setAttribute('aria-selected', String(state.drawerTab === 'placements'));
+    dTab.setAttribute('aria-selected', String(state.drawerTab === 'daily'));
+    el('drawer-filters').hidden = state.drawerTab !== 'placements';
+
+    if (state.drawerTab === 'placements') {
+      const q = state.drawerQuery.trim().toLowerCase();
+      const filtered = breakdown.placements.filter(p => {
+        if (state.drawerStatus !== 'all' && p.campaignStatus !== state.drawerStatus) return false;
+        if (!q) return true;
+        const hay = `${p.campaignName || ''} ${p.adGroupName || ''} ${p.targeting || p.keyword || ''} ${(p.adGroupAsins || []).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      const pTable = document.createElement('table');
+      pTable.className = 'st-sub-table st-drawer-table';
+      pTable.innerHTML = `<thead><tr><th>广告活动</th><th>广告组</th><th>投放 / 匹配</th><th>组级推广 ASIN</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">7天销售</th><th class="ads-number">订单</th><th class="ads-number">ACOS</th></tr></thead>`;
+      const pBody = document.createElement('tbody');
+      if (!filtered.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 10;
+        td.textContent = '抽屉内当前筛选条件下无匹配投放记录。';
+        tr.append(td);
+        pBody.append(tr);
+      } else {
+        for (const p of filtered) {
+          const tr = document.createElement('tr');
+          const asinText = p.adGroupAsins.length
+            ? p.adGroupAsins.join(', ') + (p.isMultiAsinAdGroup ? ' [多商品组级对照]' : '')
+            : '— 未匹配';
+          const campCell = document.createElement('span');
+          campCell.className = 'st-camp-cell';
+          campCell.append(
+            createCampaignLink({
+              campaignId: p.campaignId,
+              campaignName: p.campaignName,
+              storeId: getStoreId(),
+              onOpenCampaign,
+            }),
+            document.createTextNode(` (${p.campaignStatus})`),
+          );
+          const cells = [
+            campCell,
+            p.adGroupName,
+            `${p.targeting || p.keyword} · ${matchLabel(p.matchType)}`,
+            asinText,
+            fmtInt(p.impressions),
+            fmtInt(p.clicks),
+            fmtMoney(p.cost),
+            fmtMoney(p.sales7d),
+            fmtInt(p.purchases7d),
+            fmtPct(p.acos),
+          ];
+          cells.forEach((v, i) => {
+            const td = document.createElement('td');
+            if (v instanceof Node) td.append(v);
+            else td.textContent = v;
+            if (i >= 4) td.className = 'ads-number';
+            tr.append(td);
+          });
+          pBody.append(tr);
+        }
+      }
+      pTable.append(pBody);
+      body.append(pTable);
+    } else {
+      const dTable = document.createElement('table');
+      dTable.className = 'st-sub-table st-drawer-table st-drawer-daily';
+      dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">7天销售 USD</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
+      const dBody = document.createElement('tbody');
+      if (!breakdown.daily.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 7;
+        td.textContent = '当前区间暂无逐日点击记录。';
+        tr.append(td);
+        dBody.append(tr);
+      } else {
+        for (const d of breakdown.daily) {
+          const tr = document.createElement('tr');
+          [d.date, fmtInt(d.impressions), fmtInt(d.clicks), fmtMoney(d.cost), fmtMoney(d.sales7d), fmtInt(d.purchases7d), fmtMoney(d.cpc)].forEach((v, i) => {
+            const td = document.createElement('td');
+            td.textContent = v;
+            if (i > 0) td.className = 'ads-number';
+            tr.append(td);
+          });
+          dBody.append(tr);
+        }
+      }
+      dTable.append(dBody);
+      body.append(dTable);
+    }
+  }
+
+  function closeDrawer({ restoreFocus = true } = {}) {
+    state.activeTermNorm = null;
+    el('scrim').hidden = true;
+    el('drawer').hidden = true;
+    syncActiveRowHighlight();
+    if (restoreFocus && state.drawerTrigger && state.drawerTrigger.isConnected) {
+      state.drawerTrigger.focus({ preventScroll: true });
+    }
+    state.drawerTrigger = null;
+  }
+
+  async function openDrawerForTerm(termObj, triggerEl = null) {
+    if (!termObj) return;
+    const rev = ++state.drawerRev;
+    state.activeTermNorm = termObj.searchTermNorm;
+    if (triggerEl) state.drawerTrigger = triggerEl;
+    state.drawerTab = 'placements';
+    state.drawerQuery = '';
+    state.drawerStatus = 'all';
+    el('drawer-q').value = '';
+    el('drawer-status').value = 'all';
+
+    el('scrim').hidden = false;
+    el('drawer').hidden = false;
+    syncActiveRowHighlight();
+
+    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${termObj.searchTermNorm}`;
     if (state.breakdownCache.has(cacheKey)) {
-      renderBreakdownContent(detailCell, state.breakdownCache.get(cacheKey));
+      const cached = state.breakdownCache.get(cacheKey);
+      renderDrawerHeader(termObj, cached);
+      renderDrawerBody(cached);
       return;
     }
-    detailCell.textContent = '正在加载投放落点与逐日明细…';
+
+    renderDrawerHeader(termObj, null);
+    const body = el('drawer-body');
+    body.replaceChildren();
+    const loading = document.createElement('p');
+    loading.className = 'st-drawer-msg';
+    loading.textContent = '正在加载投放落点与逐日明细…';
+    body.append(loading);
+
     try {
-      const p = new URLSearchParams({ storeId: getStoreId(), termNorm });
+      const p = new URLSearchParams({ storeId: getStoreId(), termNorm: termObj.searchTermNorm });
       if (state.startDate) p.set('startDate', state.startDate);
       if (state.endDate) p.set('endDate', state.endDate);
       const data = await call(`/ads-auth/search-terms/breakdown?${p.toString()}`);
       state.breakdownCache.set(cacheKey, data);
-      if (state.expanded.has(termNorm)) renderBreakdownContent(detailCell, data);
+      if (rev !== state.drawerRev || state.activeTermNorm !== termObj.searchTermNorm) return;
+      renderDrawerHeader(termObj, data);
+      renderDrawerBody(data);
     } catch (e) {
-      detailCell.textContent = '加载明细失败，请重试。';
+      if (rev !== state.drawerRev) return;
+      body.replaceChildren();
+      const errP = document.createElement('p');
+      errP.className = 'st-drawer-msg';
+      errP.textContent = '加载明细失败，请关闭后重试。';
+      body.append(errP);
       onError?.(e);
     }
   }
 
   function renderTable(terms) {
+    state.terms = Array.isArray(terms) ? terms : [];
     const tbody = el('tbody');
     tbody.replaceChildren();
-    state.expanded.clear();
-    if (!terms.length) {
+
+    if (state.activeTermNorm && !state.terms.some(t => t.searchTermNorm === state.activeTermNorm)) {
+      closeDrawer({ restoreFocus: false });
+    }
+
+    if (!state.terms.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = 11;
@@ -404,9 +555,10 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       return;
     }
 
-    for (const t of terms) {
+    for (const t of state.terms) {
       const tr = document.createElement('tr');
       tr.className = 'st-term-row';
+      tr.dataset.termNorm = t.searchTermNorm;
 
       const termTd = document.createElement('td');
       const btn = document.createElement('button');
@@ -414,7 +566,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       btn.className = 'st-expand-btn';
       const arrow = document.createElement('span');
       arrow.className = 'st-arrow';
-      arrow.textContent = '▸';
+      arrow.textContent = '↗';
       const txt = document.createElement('span');
       txt.className = 'st-term-text';
       txt.textContent = t.searchTerm;
@@ -464,16 +616,10 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         tr.append(td);
       }
 
-      const detailRow = document.createElement('tr');
-      detailRow.className = 'st-detail-row';
-      detailRow.hidden = true;
-      const detailCell = document.createElement('td');
-      detailCell.colSpan = 11;
-      detailRow.append(detailCell);
-
-      btn.addEventListener('click', () => toggleExpand(t.searchTermNorm, detailRow, detailCell, arrow));
-      tbody.append(tr, detailRow);
+      btn.addEventListener('click', () => openDrawerForTerm(t, btn));
+      tbody.append(tr);
     }
+    syncActiveRowHighlight();
   }
 
   async function load() {
@@ -531,6 +677,40 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     state.offset = 0;
   }
 
+  /* 抽屉内交互绑定 */
+  el('scrim').addEventListener('click', () => closeDrawer());
+  el('drawer-close').addEventListener('click', () => closeDrawer());
+  el('drawer-prev').addEventListener('click', () => {
+    const idx = state.terms.findIndex(x => x.searchTermNorm === state.activeTermNorm);
+    if (idx > 0) openDrawerForTerm(state.terms[idx - 1]);
+  });
+  el('drawer-next').addEventListener('click', () => {
+    const idx = state.terms.findIndex(x => x.searchTermNorm === state.activeTermNorm);
+    if (idx >= 0 && idx < state.terms.length - 1) openDrawerForTerm(state.terms[idx + 1]);
+  });
+  for (const tabBtn of container.querySelectorAll('[data-st-dtab]')) {
+    tabBtn.addEventListener('click', () => {
+      state.drawerTab = tabBtn.dataset.stDtab;
+      const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+      if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
+    });
+  }
+  el('drawer-q').addEventListener('input', e => {
+    state.drawerQuery = e.target.value;
+    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
+  });
+  el('drawer-status').addEventListener('change', e => {
+    state.drawerStatus = e.target.value;
+    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !el('drawer').hidden && !container.closest('[hidden]')) {
+      closeDrawer();
+    }
+  });
+
   el('apply').addEventListener('click', () => { syncFiltersFromDom(); load(); });
   el('q').addEventListener('keydown', e => { if (e.key === 'Enter') { syncFiltersFromDom(); load(); } });
   for (const key of ['traffic', 'match', 'asin', 'sort', 'zero-orders']) {
@@ -576,6 +756,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     resetForStore() {
       state.startDate = ''; state.endDate = ''; state.offset = 0;
       state.breakdownCache.clear();
+      closeDrawer({ restoreFocus: false });
       el('start').value = ''; el('end').value = '';
     },
   };
