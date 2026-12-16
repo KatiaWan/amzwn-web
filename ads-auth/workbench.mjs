@@ -2,6 +2,7 @@ import { mountSearchTermDashboard } from './search-terms.mjs';
 import { mountAdsManage } from './ads-manage.mjs';
 import { mountCampaignDetail } from './campaign-detail.mjs';
 import { mountKnowledgeBase } from './knowledge-base.mjs';
+import { mountKbThresholds } from './kb-thresholds.mjs';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 
 const messages={
@@ -45,6 +46,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
         <button type="button" role="tab" class="ads-tab" data-tab="ads-manage" aria-selected="false">广告管理</button>
         <button type="button" role="tab" class="ads-tab" data-tab="search-terms" aria-selected="false">搜索词分析看板</button>
         <button type="button" role="tab" class="ads-tab" data-tab="knowledge-base" aria-selected="false">AI 广告知识库</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="kb-thresholds" aria-selected="false">阈值设置</button>
       </nav>
     </div>
     <p data-status role="status" aria-live="polite">正在检查工作台登录状态…</p><p class="ads-error" data-error role="alert" hidden></p>
@@ -64,13 +66,14 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
     <div data-view-ads-manage class="ads-view-stack" hidden></div>
     <div data-view-campaign-detail class="ads-view-stack" hidden></div>
     <div data-view-search-terms class="ads-view-stack" hidden></div>
-    <div data-view-knowledge-base class="ads-view-stack" hidden></div>`;
+    <div data-view-knowledge-base class="ads-view-stack" hidden></div>
+    <div data-view-kb-thresholds class="ads-view-stack" hidden></div>`;
   const el=k=>root.querySelector(`[data-${k}]`),say=t=>{if(!disposed)el('status').textContent=t;},error=e=>{if(disposed)return;el('error').hidden=!e;el('error').textContent=e?message(e.code??e.message):'';};
   el('demo').hidden=!demo;
   const controls=()=>{if(disposed)return;const canManage=stores.find(s=>s.id===storeId)?.can_manage;for(const key of ['generate','confirm','disable'])el(key).disabled=busy||!canManage;
     el('store').disabled=busy;el('copy').disabled=!authorizationUrl||Date.now()>=expiresAt;};
-  const callRaw=async(path,{method='GET',body}={})=>{
-    const doFetch=async token=>transport(origin+path,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.any([lifecycle.signal,AbortSignal.timeout(15000)]),
+  const callRaw=async(path,{method='GET',body,timeoutMs=15000}={})=>{
+    const doFetch=async token=>transport(origin+path,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.any([lifecycle.signal,AbortSignal.timeout(timeoutMs)]),
       headers:{authorization:`Bearer ${token}`,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
     const session=await getSession();
     if(disposed)throw Object.assign(new Error(),{code:'UNAUTHENTICATED'});
@@ -90,11 +93,12 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
     return r;
   };
   const call=async(path,opts={})=>(await callRaw(path,opts)).json();
-  let stView=null,amView=null,cdView=null,kbView=null,detailOpen=false,returnSnapshot=null;
+  let stView=null,amView=null,cdView=null,kbView=null,thView=null,detailOpen=false,returnSnapshot=null;
   const ensureStView=()=>{if(!stView)stView=mountSearchTermDashboard(el('view-search-terms'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e),onOpenCampaign:(id,name)=>openCampaign(id,name)});return stView;};
   const ensureAmView=()=>{if(!amView)amView=mountAdsManage(el('view-ads-manage'),{call,callRaw,getStoreId:()=>storeId,onError:e=>error(e),onOpenCampaign:(id,name)=>openCampaign(id,name)});return amView;};
   const ensureCdView=()=>{if(!cdView)cdView=mountCampaignDetail(el('view-campaign-detail'),{call,getStoreId:()=>storeId,onBack:()=>closeCampaign(),onError:e=>error(e)});return cdView;};
   const ensureKbView=()=>{if(!kbView)kbView=mountKnowledgeBase(el('view-knowledge-base'),{call,getStoreId:()=>storeId,onError:e=>error(e),onOpenCampaign:(id,name)=>openCampaign(id,name)});return kbView;};
+  const ensureThView=()=>{if(!thView)thView=mountKbThresholds(el('view-kb-thresholds'),{call,getStoreId:()=>storeId,onError:e=>error(e)});return thView;};
   function syncNavHighlight(highlightTab){
     for(const btn of root.querySelectorAll('[data-tab]')){
       const active=btn.dataset.tab===highlightTab;
@@ -104,18 +108,20 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
   }
   function setTab(tab,{reloadView=true,clearCampaignUrl=true}={}){
     detailOpen=false;
-    activeTab=(tab==='search-terms'||tab==='ads-manage'||tab==='knowledge-base')?tab:'overview';
+    activeTab=(tab==='search-terms'||tab==='ads-manage'||tab==='knowledge-base'||tab==='kb-thresholds')?tab:'overview';
     el('view-overview').hidden=activeTab!=='overview';
     el('view-ads-manage').hidden=activeTab!=='ads-manage';
     el('view-campaign-detail').hidden=true;
     el('view-search-terms').hidden=activeTab!=='search-terms';
     el('view-knowledge-base').hidden=activeTab!=='knowledge-base';
+    el('view-kb-thresholds').hidden=activeTab!=='kb-thresholds';
     syncNavHighlight(activeTab);
     if(clearCampaignUrl)syncCampaignUrl(null,{replace:true});
     if(reloadView){
       if(activeTab==='search-terms'){const view=ensureStView();if(storeId)view.reload();}
       if(activeTab==='ads-manage'){const view=ensureAmView();if(storeId)view.reload();}
       if(activeTab==='knowledge-base'){const view=ensureKbView();if(storeId)view.reload();}
+      if(activeTab==='kb-thresholds'){const view=ensureThView();if(storeId)view.reload();}
     }
   }
   function openCampaign(campaignId,campaignName='',{pushUrl=true,countryCode='US'}={}){
@@ -128,6 +134,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
     el('view-ads-manage').hidden=true;
     el('view-search-terms').hidden=true;
     el('view-knowledge-base').hidden=true;
+    el('view-kb-thresholds').hidden=true;
     el('view-campaign-detail').hidden=false;
     // Highlight top-level 广告管理 tab while viewing campaign detail (full-site convention)
     syncNavHighlight('ads-manage');
@@ -139,9 +146,9 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
   function closeCampaign({restoreScroll=true,syncUrl=true}={}){
     const snap=returnSnapshot;
     returnSnapshot=null;
-    const targetTab=snap?.fromTab&&['overview','ads-manage','search-terms','knowledge-base'].includes(snap.fromTab)?snap.fromTab:'ads-manage';
+    const targetTab=snap?.fromTab&&['overview','ads-manage','search-terms','knowledge-base','kb-thresholds'].includes(snap.fromTab)?snap.fromTab:'ads-manage';
     // Restore previous view WITHOUT reloading so expanded search terms & filters stay intact!
-    const hasMountedTarget=(targetTab==='search-terms'&&!!stView)||(targetTab==='ads-manage'&&!!amView)||(targetTab==='knowledge-base'&&!!kbView)||(targetTab==='overview');
+    const hasMountedTarget=(targetTab==='search-terms'&&!!stView)||(targetTab==='ads-manage'&&!!amView)||(targetTab==='knowledge-base'&&!!kbView)||(targetTab==='kb-thresholds'&&!!thView)||(targetTab==='overview');
     setTab(targetTab,{reloadView:!hasMountedTarget,clearCampaignUrl:syncUrl});
     if(restoreScroll&&snap&&typeof globalThis.scrollTo==='function'){
       const y=snap.scrollY??0;
@@ -193,6 +200,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
         else if(activeTab==='search-terms')await ensureStView().reload();
         else if(activeTab==='ads-manage')await ensureAmView().reload();
         else if(activeTab==='knowledge-base')await ensureKbView().reload();
+        else if(activeTab==='kb-thresholds')await ensureThView().reload();
       }
       controls();
     }catch(e){if(at===revision&&!disposed)error(e);}
@@ -216,7 +224,7 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
   }));
   el('refresh').addEventListener('click',()=>{error(null);refresh();});
   for(const key of ['ownership','auto'])el(key).addEventListener('change',()=>error(null));
-  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();amView?.resetForStore();cdView?.resetForStore();kbView?.resetForStore();if(detailOpen)setTab('ads-manage',{reloadView:false});error(null);refresh();});
+  el('store').addEventListener('change',()=>{revision++;storeId=el('store').value;requestId=null;clearLink();profiles=[];selected=null;el('profiles').dataset.signature='';el('confirm-panel').hidden=true;stView?.resetForStore();amView?.resetForStore();cdView?.resetForStore();kbView?.resetForStore();thView?.resetForStore();if(detailOpen)setTab('ads-manage',{reloadView:false});error(null);refresh();});
   async function init(){try{stores=(await call('/ads-auth/stores')).stores;if(disposed)return;el('store').replaceChildren();for(const s of stores){const o=document.createElement('option');o.value=s.id;o.textContent=s.name;el('store').append(o);}
     const urlTarget=parseCampaignFromUrl();
     if(urlTarget?.storeId&&stores.some(s=>s.id===urlTarget.storeId)){storeId=urlTarget.storeId;el('store').value=storeId;}

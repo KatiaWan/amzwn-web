@@ -1,0 +1,222 @@
+function fmtDateTime(iso) {
+  if (!iso) return '默认值（未修改）';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatThresholdError(err) {
+  const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
+  const d = err?.details ?? null;
+  if (code === 'THRESHOLD_OUT_OF_RANGE') {
+    return `阈值「${d?.key ?? ''}」超出允许范围（${d?.min ?? ''} ~ ${d?.max ?? ''}）。`;
+  }
+  if (code === 'THRESHOLD_MUST_BE_INTEGER') {
+    return `阈值「${d?.key ?? ''}」必须填整数。`;
+  }
+  if (code === 'INVALID_THRESHOLD_VALUE') {
+    return `阈值「${d?.key ?? ''}」格式无效，请填写数字。`;
+  }
+  return `保存未完成（${code}），请稍后重试。`;
+}
+
+/**
+ * Dedicated top-level 「阈值设置」 tab: edits store-wide default thresholds.
+ * Renders purely from backend `definitions` so adding a threshold in src/kb/thresholds.mjs
+ * automatically shows up here with zero frontend changes.
+ */
+export function mountKbThresholds(root, { call, getStoreId, onError }) {
+  let disposed = false;
+  let countryCode = 'US';
+  let data = null;
+  let saving = false;
+
+  root.innerHTML = `
+    <section class="ads-panel kb-global-panel" data-kb-global-panel>
+      <div class="kb-card-head">
+        <div>
+          <h2>⚙️ 全站判断阈值设置</h2>
+          <p class="ads-subtle">所有未单独改写的知识库都会跟随这里的全站值；单独在某个知识库里改过的值会优先于全站值生效。所有登录成员均可修改并记录操作人与时间。</p>
+        </div>
+        <div class="kb-card-actions">
+          <button type="button" class="ads-button" data-gth-reload>刷新</button>
+          <button type="button" class="ads-button ads-primary" data-gth-save>保存全站阈值</button>
+        </div>
+      </div>
+      <p class="ads-subtle" data-gth-status></p>
+      <p class="ads-error" data-gth-error role="alert" hidden></p>
+      <div data-gth-groups></div>
+    </section>
+  `;
+
+  const el = k => root.querySelector(`[data-gth-${k}]`);
+
+  function render() {
+    const groupsWrap = el('groups');
+    groupsWrap.replaceChildren();
+    if (!data) {
+      el('status').textContent = '正在加载全站阈值…';
+      return;
+    }
+
+    const defs = data.definitions || [];
+    const byGroup = new Map();
+    for (const def of defs) {
+      if (!byGroup.has(def.group)) byGroup.set(def.group, []);
+      byGroup.get(def.group).push(def);
+    }
+
+    for (const [groupName, list] of byGroup.entries()) {
+      const block = document.createElement('div');
+      block.className = 'kb-gth-group';
+
+      const h3 = document.createElement('h3');
+      h3.className = 'kb-gth-group-title';
+      h3.textContent = groupName;
+      block.append(h3);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'ads-table-wrap';
+      const table = document.createElement('table');
+      table.className = 'kb-threshold-table';
+      table.innerHTML = `
+        <thead>
+          <tr>
+            <th style="width:170px">阈值名称</th>
+            <th style="width:140px">全站当前值</th>
+            <th style="width:260px">说明</th>
+            <th style="width:280px">例子</th>
+            <th style="width:170px">最近修改</th>
+          </tr>
+        </thead>
+      `;
+      const tbody = document.createElement('tbody');
+      for (const def of list) {
+        const meta = data.globalMeta?.[def.key] || {};
+        const val = data.globalValues?.[def.key] ?? def.defaultValue;
+        const tr = document.createElement('tr');
+        tr.dataset.gthRow = def.key;
+
+        const tdName = document.createElement('td');
+        const strong = document.createElement('strong');
+        strong.textContent = def.label;
+        const defHint = document.createElement('div');
+        defHint.className = 'ads-subtle kb-kw-zh';
+        defHint.textContent = `默认：${def.defaultValue} ${def.unit}`;
+        tdName.append(strong, defHint);
+
+        const tdVal = document.createElement('td');
+        const valWrap = document.createElement('div');
+        valWrap.className = 'kb-unit-input';
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.className = 'kb-input kb-num-input';
+        input.min = String(def.min);
+        input.max = String(def.max);
+        input.step = String(def.step ?? (def.integer ? 1 : 0.5));
+        input.value = String(val);
+        input.dataset.gthInput = def.key;
+        input.setAttribute('aria-label', `${def.label}（全站值）`);
+        const unit = document.createElement('span');
+        unit.className = 'ads-subtle';
+        unit.textContent = def.unit;
+        valWrap.append(input, unit);
+        tdVal.append(valWrap);
+
+        const tdDesc = document.createElement('td');
+        tdDesc.textContent = def.description;
+
+        const tdEx = document.createElement('td');
+        tdEx.className = 'ads-subtle';
+        tdEx.textContent = def.example;
+
+        const tdAudit = document.createElement('td');
+        tdAudit.className = 'ads-subtle';
+        if (meta.isCustomized) {
+          const line1 = document.createElement('div');
+          line1.textContent = fmtDateTime(meta.updatedAt);
+          const line2 = document.createElement('div');
+          line2.className = 'kb-kw-zh kb-mono';
+          line2.textContent = meta.updatedBy ? `操作人 ${String(meta.updatedBy).slice(0, 8)}…` : '';
+          tdAudit.append(line1, line2);
+        } else {
+          tdAudit.textContent = '系统默认（未修改）';
+        }
+
+        tr.append(tdName, tdVal, tdDesc, tdEx, tdAudit);
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      wrap.append(table);
+      block.append(wrap);
+      groupsWrap.append(block);
+    }
+  }
+
+  async function reload() {
+    const storeId = getStoreId();
+    if (!storeId || disposed) return;
+    el('error').hidden = true;
+    try {
+      const res = await call(`/ads-auth/kb/thresholds/global?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed) return;
+      data = res;
+      el('status').textContent = `美国站 ${countryCode} · 共 ${(res.definitions || []).length} 项全站判断阈值`;
+      render();
+    } catch (e) {
+      if (!disposed) {
+        el('error').hidden = false;
+        el('error').textContent = formatThresholdError(e);
+        onError?.(e);
+      }
+    }
+  }
+
+  el('reload').addEventListener('click', () => reload());
+  el('save').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    if (!storeId || !data || saving) return;
+    const values = {};
+    for (const def of data.definitions || []) {
+      const input = root.querySelector(`[data-gth-input="${def.key}"]`);
+      if (!input) continue;
+      values[def.key] = Number(input.value);
+    }
+    saving = true;
+    el('save').disabled = true;
+    el('error').hidden = true;
+    el('status').textContent = '正在保存全站阈值并同步重算本周作战总表…';
+    try {
+      const res = await call('/ads-auth/kb/thresholds/global', {
+        method: 'POST',
+        body: { storeId, countryCode, values },
+      });
+      if (disposed) return;
+      data = res;
+      render();
+      el('status').textContent = `已保存全站阈值${res.rebuiltKbs ? `（已按新阈值重算 ${res.rebuiltKbs} 份本周作战总表）` : ''}`;
+    } catch (e) {
+      if (!disposed) {
+        el('error').hidden = false;
+        el('error').textContent = formatThresholdError(e);
+        el('status').textContent = '';
+      }
+    } finally {
+      saving = false;
+      if (!disposed) el('save').disabled = false;
+    }
+  });
+
+  return {
+    reload,
+    resetForStore() {
+      data = null;
+      if (!disposed) render();
+    },
+    destroy() {
+      disposed = true;
+      root.replaceChildren();
+    },
+  };
+}

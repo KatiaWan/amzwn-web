@@ -42,6 +42,11 @@ function formatKbError(err) {
     XIYOU_NETWORK_DISABLED: '当前环境未启用西柚反查网络或缺少令牌，请联系管理员检查配置。',
     XIYOU_RATE_LIMITED: '西柚接口触发限流，请稍后再试。',
     XIYOU_AUTH_FAILED: '西柚令牌鉴权失败，请检查服务器配置。',
+    THRESHOLD_OUT_OF_RANGE: `阈值「${d?.key ?? ''}」超出允许范围（${d?.min ?? ''} ~ ${d?.max ?? ''}）。`,
+    THRESHOLD_MUST_BE_INTEGER: `阈值「${d?.key ?? ''}」必须填写整数。`,
+    INVALID_THRESHOLD_VALUE: `阈值「${d?.key ?? ''}」格式无效，请填写数字。`,
+    KEYWORD_TOO_LONG: `关键词长度不能超过 80 个字符（${d?.keyword ?? ''}）。`,
+    KEYWORD_CANNOT_BE_ASIN: `名单中不能填写 ASIN（${d?.keyword ?? ''}）。`,
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -199,8 +204,51 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
             </div>
           </section>
 
+          <section class="kb-card" data-kb-settings-card>
+            <div class="kb-card-head">
+              <div>
+                <h3 class="kb-card-title">⚙️ 判断阈值与两份名单</h3>
+                <p class="ads-subtle kb-card-meta" data-kb-settings-meta>留空 = 跟随全站默认值；本知识库单独改过的值高亮显示，可一键恢复跟随全站。</p>
+              </div>
+              <div class="kb-card-actions">
+                <button type="button" class="ads-button ads-primary" data-kb-thresholds-save>保存阈值并重算</button>
+              </div>
+            </div>
+            <p class="ads-subtle" data-kb-settings-status></p>
+            <p class="ads-error" data-kb-settings-error role="alert" hidden></p>
+            <div class="ads-table-wrap">
+              <table class="kb-threshold-table" data-kb-thresholds-table>
+                <thead>
+                  <tr>
+                    <th style="width:165px">阈值名称</th>
+                    <th class="ads-number" style="width:105px">全站值</th>
+                    <th style="width:170px">本知识库值（留空=跟随）</th>
+                    <th style="width:270px">说明</th>
+                    <th style="width:128px">操作</th>
+                  </tr>
+                </thead>
+                <tbody data-kb-thresholds-tbody></tbody>
+              </table>
+            </div>
+
+            <div class="kb-lists-grid">
+              <div class="kb-list-box">
+                <label for="kb-manual-core-input"><strong>手动核心词</strong> <span class="ads-subtle">（一行一个词，自动小写去重；并入核心词并标「核心词（手动）」）</span></label>
+                <textarea id="kb-manual-core-input" class="kb-textarea" rows="5" placeholder="每行输入一个关键词，例如：&#10;ai mini pc&#10;gaming mini pc" data-kb-manual-core></textarea>
+              </div>
+              <div class="kb-list-box">
+                <label for="kb-allowlist-input"><strong>关联词放行名单</strong> <span class="ads-subtle">（一行一个词；作战总表标「放行」，后续否词功能永不建议否定）</span></label>
+                <textarea id="kb-allowlist-input" class="kb-textarea" rows="5" placeholder="每行输入一个看似不相关但实际能出单的词" data-kb-allowlist></textarea>
+              </div>
+            </div>
+            <div class="kb-lists-foot">
+              <button type="button" class="ads-button ads-primary" data-kb-lists-save>保存两份名单并重算</button>
+              <span class="ads-subtle" data-kb-lists-status></span>
+            </div>
+          </section>
+
           <div class="kb-stage-notice">
-            <p><strong>下一步预告</strong>：⚙️ 判断阈值与两份名单（第 6 段）→ 🤖 周更工人与 AI 建议（第 7 段）→ 📊 一屏整合与零转化烧钱词（第 8 段）。</p>
+            <p><strong>下一步预告</strong>：🤖 周更工人 <code>kb-worker</code> 与 AI 每词一句建议（第 7 段）→ 📊 一屏整合与零转化烧钱词（第 8 段）。</p>
           </div>
         </div>
       </section>
@@ -699,7 +747,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
   }
 
   function filterBattleKeywords(list, filterKey) {
-    if (filterKey === 'core') return list.filter(k => (k.tags || []).includes('核心词'));
+    if (filterKey === 'core') return list.filter(k => (k.tags || []).includes('核心词') || (k.tags || []).includes('核心词（手动）'));
     if (filterKey === 'dropped') return list.filter(k => k.trendFlag === 'dropped');
     if (filterKey === 'chase') return list.filter(k => k.trendFlag === 'chase');
     if (filterKey === 'stable') return list.filter(k => k.trendFlag === 'stable');
@@ -842,12 +890,24 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
         }
 
         const tdTags = document.createElement('td');
-        if (kw.tags?.length) {
-          for (const t of kw.tags) {
+        const hasAnyBadge = Boolean((kw.tags && kw.tags.length) || kw.isAllowlisted);
+        if (hasAnyBadge) {
+          for (const t of kw.tags || []) {
             const sp = document.createElement('span');
-            const cls = t === '出单词' ? 'kb-tag-order' : (t === '核心词' ? 'kb-tag-core' : 'kb-tag-broad');
+            const cls = t === '出单词'
+              ? 'kb-tag-order'
+              : (t === '核心词（手动）'
+                ? 'kb-tag-manual-core'
+                : (t === '核心词' ? 'kb-tag-core' : 'kb-tag-broad'));
             sp.className = `kb-mini-tag ${cls}`;
             sp.textContent = t;
+            tdTags.append(sp, ' ');
+          }
+          if (kw.isAllowlisted) {
+            const sp = document.createElement('span');
+            sp.className = 'kb-mini-tag kb-tag-allowlist';
+            sp.textContent = '放行';
+            sp.title = '在关联词放行名单内：后续否词功能永不建议否定';
             tdTags.append(sp, ' ');
           }
         } else {
@@ -1014,6 +1074,132 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     }
   }
 
+  let settingsData = null;
+
+  function renderSettings() {
+    const tbody = el('thresholds-tbody');
+    tbody.replaceChildren();
+    if (!settingsData) return;
+
+    const defs = settingsData.definitions || [];
+    const globalVals = settingsData.globalValues || {};
+    const overrides = settingsData.overrides || {};
+
+    for (const def of defs) {
+      const hasOverride = Object.hasOwn(overrides, def.key) && overrides[def.key] !== null && overrides[def.key] !== '';
+      const tr = document.createElement('tr');
+      tr.dataset.kbThresholdRow = def.key;
+      if (hasOverride) tr.className = 'kb-threshold-overridden';
+
+      const tdName = document.createElement('td');
+      const strong = document.createElement('strong');
+      strong.textContent = def.label;
+      tdName.append(strong);
+      if (hasOverride) {
+        const badge = document.createElement('span');
+        badge.className = 'kb-mini-tag kb-tag-core';
+        badge.textContent = '已单独设置';
+        tdName.append(' ', badge);
+      }
+
+      const tdGlobal = document.createElement('td');
+      tdGlobal.className = 'ads-number';
+      tdGlobal.textContent = `${globalVals[def.key] ?? def.defaultValue} ${def.unit}`;
+
+      const tdOverride = document.createElement('td');
+      const wrap = document.createElement('div');
+      wrap.className = 'kb-unit-input';
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.className = 'kb-input kb-num-input';
+      input.min = String(def.min);
+      input.max = String(def.max);
+      input.step = String(def.step ?? (def.integer ? 1 : 0.5));
+      input.placeholder = `跟随 (${globalVals[def.key] ?? def.defaultValue})`;
+      input.value = hasOverride ? String(overrides[def.key]) : '';
+      input.dataset.kbThresholdInput = def.key;
+      input.setAttribute('aria-label', `${def.label}（本知识库覆写值）`);
+      const unit = document.createElement('span');
+      unit.className = 'ads-subtle';
+      unit.textContent = def.unit;
+      wrap.append(input, unit);
+      tdOverride.append(wrap);
+
+      const tdDesc = document.createElement('td');
+      tdDesc.className = 'ads-subtle';
+      tdDesc.textContent = def.description;
+
+      const tdAct = document.createElement('td');
+      if (hasOverride) {
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'ads-button kb-btn-xs';
+        resetBtn.dataset.kbThresholdReset = def.key;
+        resetBtn.textContent = '恢复跟随全站';
+        resetBtn.addEventListener('click', () => saveKbThresholdOverrides({ [def.key]: null }, `已将「${def.label}」恢复跟随全站`));
+        tdAct.append(resetBtn);
+      } else {
+        const sp = document.createElement('span');
+        sp.className = 'ads-subtle';
+        sp.textContent = '跟随全站';
+        tdAct.append(sp);
+      }
+
+      tr.append(tdName, tdGlobal, tdOverride, tdDesc, tdAct);
+      tbody.append(tr);
+    }
+
+    el('manual-core').value = (settingsData.manualCoreKeywords || []).join('\n');
+    el('allowlist').value = (settingsData.allowlistKeywords || []).join('\n');
+  }
+
+  async function loadSettings() {
+    const storeId = getStoreId();
+    if (!storeId || !selectedId || disposed) return;
+    settingsData = null;
+    el('thresholds-tbody').replaceChildren();
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/settings?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed) return;
+      settingsData = res;
+      el('settings-error').hidden = true;
+      renderSettings();
+    } catch (e) {
+      if (!disposed) {
+        el('settings-error').hidden = false;
+        el('settings-error').textContent = formatKbError(e);
+      }
+    }
+  }
+
+  async function saveKbThresholdOverrides(overrides, okMsg = '已保存本知识库阈值') {
+    const storeId = getStoreId();
+    if (!storeId || !selectedId) return;
+    el('thresholds-save').disabled = true;
+    el('settings-error').hidden = true;
+    el('settings-status').textContent = '正在保存阈值并重算…';
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/thresholds`, {
+        method: 'POST',
+        body: { storeId, countryCode, overrides },
+      });
+      if (disposed) return;
+      settingsData = res.settings;
+      if (res.margins) { marginData = res.margins; renderMargins(); }
+      if (res.battle) { battleData = res.battle; renderBattle(); }
+      renderSettings();
+      el('settings-status').textContent = res.rebuiltBattle ? `${okMsg}，并已立即重算本周作战总表与毛利线` : okMsg;
+    } catch (e) {
+      if (!disposed) {
+        el('settings-error').hidden = false;
+        el('settings-error').textContent = formatKbError(e);
+        el('settings-status').textContent = '';
+      }
+    } finally {
+      if (!disposed) el('thresholds-save').disabled = false;
+    }
+  }
+
   function renderDetail() {
     const kb = kbs.find(x => x.id === selectedId) || null;
     el('empty').hidden = Boolean(kb);
@@ -1042,6 +1228,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     battleFilter = 'all';
     loadMargins();
     loadBattle();
+    loadSettings();
   }
 
   function renderSidebar() {
@@ -1274,6 +1461,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       marginData = res;
       renderMargins();
       if (battleData) loadBattle();
+      loadSettings();
       el('targets-status').textContent = '已按新目标重算';
     } catch (e) {
       if (!disposed) {
@@ -1333,6 +1521,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/reverse-run`, {
         method: 'POST',
         body: { storeId: getStoreId(), countryCode },
+        timeoutMs: 60000,
       });
       if (disposed) return;
       if (res?.battle) {
@@ -1357,6 +1546,52 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     } finally {
       reversing = false;
       if (!disposed) el('reverse-run').disabled = false;
+    }
+  });
+
+  el('thresholds-save').addEventListener('click', () => {
+    if (!settingsData) return;
+    const overrides = {};
+    for (const def of settingsData.definitions || []) {
+      const input = root.querySelector(`[data-kb-threshold-input="${def.key}"]`);
+      if (!input) continue;
+      const raw = input.value.trim();
+      overrides[def.key] = raw === '' ? null : Number(raw);
+    }
+    saveKbThresholdOverrides(overrides);
+  });
+
+  el('lists-save').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    if (!storeId || !selectedId) return;
+    el('lists-save').disabled = true;
+    el('settings-error').hidden = true;
+    el('lists-status').textContent = '正在保存两份名单并重算…';
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/keyword-lists`, {
+        method: 'POST',
+        body: {
+          storeId,
+          countryCode,
+          manualCoreKeywords: el('manual-core').value,
+          allowlistKeywords: el('allowlist').value,
+        },
+      });
+      if (disposed) return;
+      settingsData = res.settings;
+      if (res.battle) { battleData = res.battle; renderBattle(); }
+      renderSettings();
+      const mcCount = (res.settings?.manualCoreKeywords || []).length;
+      const alCount = (res.settings?.allowlistKeywords || []).length;
+      el('lists-status').textContent = `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}`;
+    } catch (e) {
+      if (!disposed) {
+        el('settings-error').hidden = false;
+        el('settings-error').textContent = formatKbError(e);
+        el('lists-status').textContent = '';
+      }
+    } finally {
+      if (!disposed) el('lists-save').disabled = false;
     }
   });
 
