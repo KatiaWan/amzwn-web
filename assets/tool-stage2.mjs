@@ -668,7 +668,7 @@
     const retainedEl = document.getElementById("module4-set-preparation");
     const isRetainedVisible = Boolean(
       m4RetainedManaged ||
-      (retainedEl && !retainedEl.hidden && retainedEl.childElementCount > 0)
+      (retainedEl && !retainedEl.hidden && Boolean(retainedEl.querySelector(".m4-steps")))
     );
 
     if (isRetainedVisible) {
