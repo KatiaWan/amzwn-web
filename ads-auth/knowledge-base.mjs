@@ -21,6 +21,16 @@ function formatKbError(err) {
     INVALID_COMPETITOR_ASINS: `竞品 ASIN 格式不正确${d?.asin ? `（${d.asin}）` : ''}：需以 B0 开头、共 10 位字母或数字。`,
     KB_NOT_FOUND: '未找到该知识库，请刷新列表。',
     FORBIDDEN: '没有该店铺的访问权限。',
+    INVALID_SELLING_PRICE: '请填写有效的售价（非负数字）。',
+    INVALID_PROCUREMENT_COST: '请填写有效的采购成本（非负数字）。',
+    INVALID_FIRST_LEG_SHIPPING: '请填写有效的头程运费（非负数字）。',
+    INVALID_FBA_FEE: '请填写有效的 FBA 配送费（非负数字）。',
+    INVALID_REFERRAL_FEE: '请填写有效的平台佣金（非负数字）。',
+    INVALID_TOTAL_ORDERS_30D: '请填写有效的近 30 天总订单数（非负整数）。',
+    INVALID_TARGET_NET_MARGIN: '整体目标净利需在 0%–80% 之间。',
+    INVALID_AD_TARGET_PROFIT: '广告单目标利润需在 -50%–80% 之间。',
+    VZMORE_SNAPSHOT_NOT_CONFIGURED: '服务器尚未配置 vzmore 只读毛利镜像路径。',
+    VZMORE_SNAPSHOT_UNAVAILABLE: '暂未读取到 vzmore 只读毛利镜像，请先手填或稍后重试。',
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -93,9 +103,55 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
             </div>
           </div>
           <div class="kb-tags-row" data-kb-tags></div>
+
+          <section class="kb-card" data-kb-margin-card>
+            <div class="kb-card-head">
+              <div>
+                <h3 class="kb-card-title">💰 定价毛利与两条 CPA 线</h3>
+                <p class="ads-subtle kb-card-meta" data-kb-margin-meta>正在加载毛利与近 30 天广告订单…</p>
+              </div>
+              <div class="kb-card-actions">
+                <button type="button" class="ads-button" data-kb-sync-vzmore>从 vzmore 只读同步</button>
+              </div>
+            </div>
+            <div class="kb-formula-box">
+              <p>加码线 = 单件毛利 − 售价 × 广告单目标利润；可承受 CPA =（单件毛利 − 售价 × 整体目标净利）÷ 广告单占比。</p>
+              <p class="ads-subtle">例：售价 40、单件毛利 10、广告单占一半 → 加码线 10、可承受 CPA 12。CPA 12 时，1 单广告单亏 2 + 1 单自然单赚 10 = 赚 8，正好是 80 的 10%。</p>
+            </div>
+            <div class="kb-targets-bar">
+              <label class="kb-target-input-wrap">整体目标净利 (%)
+                <input type="number" step="0.5" min="0" max="80" class="kb-input kb-num-input" data-kb-target-net>
+              </label>
+              <label class="kb-target-input-wrap">广告单目标利润 (%)
+                <input type="number" step="0.5" min="-50" max="80" class="kb-input kb-num-input" data-kb-target-ad>
+              </label>
+              <button type="button" class="ads-button ads-primary" data-kb-targets-save>应用重算</button>
+              <span class="ads-subtle" data-kb-targets-status></span>
+            </div>
+            <p class="ads-error" data-kb-margin-error role="alert" hidden></p>
+            <div class="ads-table-wrap kb-margin-table-wrap">
+              <table class="kb-margin-table">
+                <thead>
+                  <tr>
+                    <th style="width:128px">ASIN</th>
+                    <th class="ads-number" style="width:92px">售价</th>
+                    <th class="ads-number" style="width:96px">单件毛利</th>
+                    <th class="ads-number" style="width:104px">广告单占比</th>
+                    <th class="ads-number" style="width:92px">加码线</th>
+                    <th class="ads-number" style="width:136px">可承受 CPA</th>
+                    <th class="ads-number" style="width:96px">实际 CPA</th>
+                    <th style="width:118px">判断</th>
+                    <th style="width:130px">来源 / 更新</th>
+                    <th style="width:92px">操作</th>
+                  </tr>
+                </thead>
+                <tbody data-kb-margin-tbody></tbody>
+              </table>
+            </div>
+          </section>
+
           <div class="kb-stage-notice">
-            <p><strong>当前进度（第 3 段 · 新建/编辑弹窗已就绪）</strong>：已完成知识库产品、主推与竞品管理，自家 ASIN 跨库唯一约束已生效。</p>
-            <p class="ads-subtle">后续阶段将依次在此屏挂载：💰 定价毛利与两条 CPA 线（第 4 段）→ ⚔️ 关键词作战总表与 🏁 自然位标杆（第 5 段）→ ⚙️ 判断阈值与两份名单（第 6 段）→ 🤖 周更工人与 AI 建议（第 7 段）。</p>
+            <p><strong>下一步预告</strong>：⚔️ 关键词作战总表与 🏁 自然位标杆（第 5 段）→ ⚙️ 判断阈值与两份名单（第 6 段）→ 🤖 周更工人与 AI 建议（第 7 段）。</p>
           </div>
         </div>
       </section>
@@ -154,6 +210,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
         <div class="kb-modal-foot">
           <button type="button" class="ads-button" data-kb-delete-cancel>取消</button>
           <button type="button" class="ads-button kb-danger-btn" data-kb-delete-confirm>确认删除</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="kb-modal-backdrop" data-kb-margin-modal hidden role="dialog" aria-modal="true" aria-labelledby="kb-margin-modal-title">
+      <div class="kb-modal kb-modal-md">
+        <div class="kb-modal-head">
+          <h3 id="kb-margin-modal-title" data-kb-margin-modal-title>维护产品毛利</h3>
+          <button type="button" class="ads-button" data-kb-margin-close>关闭</button>
+        </div>
+        <p class="ads-error" data-kb-margin-modal-error role="alert" hidden></p>
+        <div class="kb-modal-body">
+          <p class="ads-subtle" data-kb-margin-modal-sub></p>
+          <div class="kb-margin-grid">
+            <label class="kb-field"><span>售价 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-price></label>
+            <label class="kb-field"><span>采购成本 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-cost></label>
+            <label class="kb-field"><span>头程运费 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ship></label>
+            <label class="kb-field"><span>FBA 配送费 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-fba></label>
+            <label class="kb-field"><span>平台佣金 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ref></label>
+            <label class="kb-field"><span>其他扣减 (退货/仓储，可选)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-other value="0"></label>
+            <label class="kb-field"><span>近 30 天总订单数 (含自然单)</span><input type="number" step="1" min="0" class="kb-input" data-kb-m-orders></label>
+            <label class="kb-field"><span>父 ASIN (可选)</span><input type="text" maxlength="10" class="kb-input" data-kb-m-parent></label>
+          </div>
+          <p class="kb-margin-preview" data-kb-m-preview>预计单件毛利（未扣广告费）：—</p>
+        </div>
+        <div class="kb-modal-foot">
+          <button type="button" class="ads-button" data-kb-margin-cancel>取消</button>
+          <button type="button" class="ads-button ads-primary" data-kb-margin-save>保存并重算</button>
         </div>
       </div>
     </div>
@@ -381,6 +465,156 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     showModalError('');
   }
 
+  let marginData = null;
+  let editingMarginAsin = null;
+  const fmtMoney = v => (v == null ? '—' : `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+  const fmtPct = v => (v == null ? '—' : `${(Number(v) * 100).toFixed(1)}%`);
+  const fmtShortDate = v => (v ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' }).format(new Date(v)) : '—');
+  const sourceLabel = s => (s === 'vzmore_readonly' ? 'vzmore 只读' : s === 'erp' ? 'ERP' : s === 'manual' ? '手填' : '未填');
+
+  function updateMarginPreview() {
+    const vals = ['price', 'cost', 'ship', 'fba', 'ref', 'other'].map(k => el(`m-${k}`).value.trim());
+    if (vals.slice(0, 5).some(v => v === '' || !Number.isFinite(Number(v)))) {
+      el('m-preview').textContent = '预计单件毛利（未扣广告费）：请填完售价与 4 项基础成本';
+      return;
+    }
+    const [p, c, s, f, r, o] = vals.map(v => Number(v || 0));
+    const um = p - c - s - f - r - o;
+    el('m-preview').textContent = `预计单件毛利（未扣广告费）：$${um.toFixed(2)}（毛利率 ${p > 0 ? ((um / p) * 100).toFixed(1) : '0.0'}%）`;
+  }
+
+  function openMarginModal(item) {
+    editingMarginAsin = item.asin;
+    el('margin-modal-title').textContent = `维护产品毛利：${item.asin}`;
+    el('margin-modal-sub').textContent = item.title || item.asin;
+    el('margin-modal-error').hidden = true;
+    const raw = item.rawMargin || {};
+    el('m-price').value = raw.sellingPrice ?? '';
+    el('m-cost').value = raw.procurementCost ?? '';
+    el('m-ship').value = raw.firstLegShipping ?? '';
+    el('m-fba').value = raw.fbaFee ?? '';
+    el('m-ref').value = raw.referralFee ?? '';
+    el('m-other').value = raw.otherDeduction ?? 0;
+    el('m-orders').value = raw.totalOrders30d ?? '';
+    el('m-parent').value = raw.parentAsin ?? '';
+    updateMarginPreview();
+    el('margin-modal').hidden = false;
+  }
+
+  function renderMargins() {
+    const tbody = el('margin-tbody');
+    tbody.replaceChildren();
+    el('margin-error').hidden = true;
+    if (!marginData) {
+      el('margin-meta').textContent = '正在加载毛利与两条 CPA 线…';
+      return;
+    }
+    const w = marginData.window || {};
+    el('margin-meta').textContent = `统计窗口：${w.startDate || '—'} ~ ${w.endDate || '—'}（近 ${marginData.targets?.stats_days ?? 30} 个完整美西当地日）· 广告订单口径：${marginData.adOrderBasisLabel || '同 SKU 订单（7 天归因）'}`;
+    el('target-net').value = marginData.targets?.target_net_margin_pct ?? 10;
+    el('target-ad').value = marginData.targets?.ad_order_target_profit_pct ?? 0;
+
+    for (const item of marginData.items || []) {
+      const tr = document.createElement('tr');
+      tr.dataset.marginAsin = item.asin;
+
+      const tdAsin = document.createElement('td');
+      tdAsin.className = 'kb-mono';
+      tdAsin.textContent = item.isHero ? `⭐ ${item.asin}` : item.asin;
+
+      const tdPrice = document.createElement('td');
+      tdPrice.className = 'ads-number';
+      tdPrice.textContent = fmtMoney(item.sellingPrice);
+
+      const tdUm = document.createElement('td');
+      tdUm.className = 'ads-number';
+      tdUm.textContent = fmtMoney(item.unitMargin);
+
+      const tdShare = document.createElement('td');
+      tdShare.className = 'ads-number';
+      tdShare.textContent = fmtPct(item.adOrderShare);
+      if (item.totalOrders30d != null) {
+        tdShare.title = `近 30 天广告单 ${item.adOrders30d} / 总订单 ${item.totalOrders30d}（全部广告单含跨 SKU：${item.adOrdersAll30d}）`;
+      }
+
+      const tdScale = document.createElement('td');
+      tdScale.className = 'ads-number';
+      tdScale.textContent = fmtMoney(item.scaleUpLine);
+
+      const tdAff = document.createElement('td');
+      tdAff.className = 'ads-number';
+      const affMain = document.createElement('span');
+      affMain.textContent = fmtMoney(item.affordableCpa);
+      tdAff.append(affMain);
+      if (item.cappedAtPrice) {
+        const capTag = document.createElement('span');
+        capTag.className = 'kb-mini-tag kb-tag-warn';
+        capTag.textContent = '已按售价封顶';
+        tdAff.append(' ', capTag);
+      } else if (item.linesInverted) {
+        const invTag = document.createElement('span');
+        invTag.className = 'kb-mini-tag kb-tag-warn';
+        invTag.textContent = '线倒挂';
+        invTag.title = '广告单占比偏高或毛利率低于目标净利，可承受 CPA 低于加码线';
+        tdAff.append(' ', invTag);
+      }
+
+      const tdActual = document.createElement('td');
+      tdActual.className = 'ads-number';
+      tdActual.textContent = fmtMoney(item.actualCpa);
+      if (item.adCost30d != null) {
+        tdActual.title = `近 30 天广告花费 ${fmtMoney(item.adCost30d)} ÷ 同 SKU 广告单 ${item.adOrders30d}`;
+      }
+
+      const tdVerdict = document.createElement('td');
+      const pill = document.createElement('span');
+      pill.className = `kb-verdict kb-verdict-${item.verdict}`;
+      pill.textContent = item.verdictLabel || '—';
+      tdVerdict.append(pill);
+
+      const tdSrc = document.createElement('td');
+      const srcLine = document.createElement('span');
+      srcLine.textContent = `${sourceLabel(item.dataSource)} · ${fmtShortDate(item.updatedAt)}`;
+      tdSrc.append(srcLine);
+      if (item.isStale) {
+        const staleTag = document.createElement('span');
+        staleTag.className = 'kb-mini-tag kb-tag-stale';
+        staleTag.textContent = `超 ${item.ageDays} 天未更新`;
+        tdSrc.append(' ', staleTag);
+      }
+
+      const tdAct = document.createElement('td');
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'ads-button kb-btn-xs';
+      editBtn.dataset.editMarginAsin = item.asin;
+      editBtn.textContent = item.hasMargin ? '编辑毛利' : '填写毛利';
+      editBtn.addEventListener('click', () => openMarginModal(item));
+      tdAct.append(editBtn);
+
+      tr.append(tdAsin, tdPrice, tdUm, tdShare, tdScale, tdAff, tdActual, tdVerdict, tdSrc, tdAct);
+      tbody.append(tr);
+    }
+  }
+
+  async function loadMargins() {
+    const storeId = getStoreId();
+    if (!storeId || !selectedId || disposed) return;
+    marginData = null;
+    renderMargins();
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margins?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed) return;
+      marginData = res;
+      renderMargins();
+    } catch (e) {
+      if (!disposed) {
+        el('margin-error').hidden = false;
+        el('margin-error').textContent = formatKbError(e);
+      }
+    }
+  }
+
   function renderDetail() {
     const kb = kbs.find(x => x.id === selectedId) || null;
     el('empty').hidden = Boolean(kb);
@@ -406,6 +640,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       chip.textContent = `🎯 竞品 ${comp}`;
       tags.append(chip);
     }
+    loadMargins();
   }
 
   function renderSidebar() {
@@ -574,6 +809,100 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       }
     } finally {
       if (!disposed) el('delete-confirm').disabled = false;
+    }
+  });
+
+  // Stage 4 Margin card event wiring
+  for (const k of ['price', 'cost', 'ship', 'fba', 'ref', 'other']) {
+    el(`m-${k}`).addEventListener('input', updateMarginPreview);
+  }
+  el('margin-close').addEventListener('click', () => { el('margin-modal').hidden = true; });
+  el('margin-cancel').addEventListener('click', () => { el('margin-modal').hidden = true; });
+  el('margin-save').addEventListener('click', async () => {
+    if (!editingMarginAsin) return;
+    el('margin-save').disabled = true;
+    el('margin-modal-error').hidden = true;
+    try {
+      const ordersRaw = el('m-orders').value.trim();
+      await call('/ads-auth/kb/margins/save', {
+        method: 'POST',
+        body: {
+          storeId: getStoreId(),
+          countryCode,
+          asin: editingMarginAsin,
+          parentAsin: el('m-parent').value.trim() || null,
+          sellingPrice: el('m-price').value.trim(),
+          procurementCost: el('m-cost').value.trim(),
+          firstLegShipping: el('m-ship').value.trim(),
+          fbaFee: el('m-fba').value.trim(),
+          referralFee: el('m-ref').value.trim(),
+          otherDeduction: el('m-other').value.trim() || '0',
+          totalOrders30d: ordersRaw === '' ? null : Number(ordersRaw),
+        },
+      });
+      if (disposed) return;
+      await loadMargins();
+      el('margin-modal').hidden = true;
+    } catch (e) {
+      if (!disposed) {
+        el('margin-modal-error').hidden = false;
+        el('margin-modal-error').textContent = formatKbError(e);
+      }
+    } finally {
+      if (!disposed) el('margin-save').disabled = false;
+    }
+  });
+
+  el('targets-save').addEventListener('click', async () => {
+    if (!selectedId) return;
+    el('targets-save').disabled = true;
+    el('margin-error').hidden = true;
+    el('targets-status').textContent = '重算中…';
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margin-targets`, {
+        method: 'POST',
+        body: {
+          storeId: getStoreId(),
+          countryCode,
+          targetNetMarginPct: el('target-net').value.trim() === '' ? null : Number(el('target-net').value),
+          adOrderTargetProfitPct: el('target-ad').value.trim() === '' ? null : Number(el('target-ad').value),
+        },
+      });
+      if (disposed) return;
+      marginData = res;
+      renderMargins();
+      el('targets-status').textContent = '已按新目标重算';
+    } catch (e) {
+      if (!disposed) {
+        el('margin-error').hidden = false;
+        el('margin-error').textContent = formatKbError(e);
+        el('targets-status').textContent = '';
+      }
+    } finally {
+      if (!disposed) el('targets-save').disabled = false;
+    }
+  });
+
+  el('sync-vzmore').addEventListener('click', async () => {
+    el('sync-vzmore').disabled = true;
+    el('margin-error').hidden = true;
+    el('targets-status').textContent = '正在从 vzmore 只读同步…';
+    try {
+      const r = await call('/ads-auth/kb/margins/sync-vzmore', {
+        method: 'POST',
+        body: { storeId: getStoreId(), countryCode, overwriteManual: false },
+      });
+      if (disposed) return;
+      await loadMargins();
+      el('targets-status').textContent = `已同步 ${r.synced} 个 ASIN${r.skippedManual ? `（保留手填 ${r.skippedManual} 个）` : ''}`;
+    } catch (e) {
+      if (!disposed) {
+        el('margin-error').hidden = false;
+        el('margin-error').textContent = formatKbError(e);
+        el('targets-status').textContent = '';
+      }
+    } finally {
+      if (!disposed) el('sync-vzmore').disabled = false;
     }
   });
 

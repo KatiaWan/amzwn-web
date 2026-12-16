@@ -248,4 +248,33 @@
   #ads-workbench .kb-prod-row{flex-direction:column;align-items:flex-start}
   #ads-workbench .kb-comp-row{flex-wrap:wrap}
   #ads-workbench .kb-comp-input{max-width:none;flex:1}
+  #ads-workbench .kb-margin-grid{grid-template-columns:minmax(0,1fr)}
 }
+
+/* Stage 4: Pricing, Margin & Two CPA Lines */
+#ads-workbench .kb-card{border:1px solid #d7e1e8;border-radius:8px;padding:14px;background:#fff;margin-bottom:14px}
+#ads-workbench .kb-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+#ads-workbench .kb-card-title{margin:0;font-size:16px}
+#ads-workbench .kb-card-meta{margin:3px 0 0}
+#ads-workbench .kb-formula-box{background:#f7fafc;border-left:3px solid #0b6bcb;padding:8px 12px;border-radius:0 6px 6px 0;margin-bottom:10px;font-size:13px}
+#ads-workbench .kb-formula-box p{margin:0 0 4px}
+#ads-workbench .kb-formula-box p:last-child{margin-bottom:0}
+#ads-workbench .kb-targets-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+#ads-workbench .kb-target-input-wrap{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600}
+#ads-workbench .kb-num-input{width:84px;text-align:right}
+#ads-workbench .kb-margin-table-wrap{overflow-x:auto}
+#ads-workbench .kb-margin-table{table-layout:fixed;min-width:1050px;width:100%}
+#ads-workbench .kb-mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}
+#ads-workbench .kb-verdict{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
+#ads-workbench .kb-verdict-scale_up{background:#e6f6ec;color:#146c36;border:1px solid #9fd8b5}
+#ads-workbench .kb-verdict-hold{background:#eef2f6;color:#475569;border:1px solid #cbd5e1}
+#ads-workbench .kb-verdict-reduce{background:#fdecec;color:#b42318;border:1px solid #f4b4b0}
+#ads-workbench .kb-verdict-missing_margin{background:#fff8e6;color:#8a5600;border:1px solid #f0c36d}
+#ads-workbench .kb-verdict-no_ad_orders{background:#f8fafc;color:#64748b;border:1px solid #e2e8f0}
+#ads-workbench .kb-mini-tag{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;font-weight:600;vertical-align:middle}
+#ads-workbench .kb-tag-warn{background:#fff4db;color:#8a5600;border:1px solid #f0c36d}
+#ads-workbench .kb-tag-stale{background:#fef0c7;color:#93370d;border:1px solid #fec84b}
+#ads-workbench .kb-btn-xs{padding:4px 8px;font-size:12px}
+#ads-workbench .kb-modal-md{width:min(620px,100%)}
+#ads-workbench .kb-margin-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+#ads-workbench .kb-margin-preview{margin:6px 0 0;padding:8px 10px;border-radius:6px;background:#eef6fb;color:#0b4f94;font-weight:600;font-size:13px}
