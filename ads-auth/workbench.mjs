@@ -16,7 +16,8 @@ const messages = {
   AMAZON_NETWORK_DISABLED: '真实授权尚未启用，请等待上线确认。', NOT_FOUND: '没有该店铺的访问权限。',
   CONFIRM_ACCOUNT_AND_UPDATES: '请核对账户归属，并确认启用自动更新。', DISCOVERY_UNAVAILABLE: '待确认账户已过期或发生变化，请重新授权。',
   NO_US_ADVERTISING_ACCOUNT: '当前授权没有返回可接入的美国广告账户，请核对店铺登录账号。',
-  NO_EU_ADVERTISING_ACCOUNT: '当前授权没有返回可接入的欧洲五国（DE/FR/ES/IT/UK）卖家广告账户，请核对欧洲站登录账号。',
+  NO_EU_ADVERTISING_ACCOUNT: '当前授权没有返回可接入的欧洲五国（DE/FR/ES/IT/UK）卖家广告账户，请核对全球联合账号或使用欧洲授权链接。',
+  ACTIVE_GRANT_REQUIRED: '当前店铺尚无已生效的授权，请先生成授权链接并到紫鸟完成首次授权。',
   PROFILE_NOT_ELIGIBLE: '所选广告账户不在当前开放的站点范围内，请重新选择。',
   PROFILE_ALREADY_OWNED: '这个广告账户已绑定其他店铺，请先核对归属。', BINDING_CHANGE_REQUIRES_REVIEW: '当前店铺该站点已有其他广告账户绑定，需要先核查变更。',
   PILOT_US_ONLY: '本次仅开放美国站接入。', REGION_NOT_ENABLED: '当前仅开放北美（NA）与欧洲（EU）接入。',
@@ -65,13 +66,14 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     </div>
     <p data-status role="status" aria-live="polite">正在检查工作台登录状态…</p><p class="ads-error" data-error role="alert" hidden></p>
     <div data-view-overview class="ads-view-stack">
-      <section class="ads-panel"><h2>1. 生成链接，到店铺紫鸟确认授权</h2><p>选择要接入的大区并生成链接，复制到该店铺紫鸟的新标签页打开，在亚马逊页面核对 LanJiang Data 并确认。欧洲大区（EU）一次授权即可返回 DE / FR / ES / IT / UK 五国账户。</p>
+      <section class="ads-panel"><h2>1. 接入授权（支持复用现有全球联合授权，免二次紫鸟）</h2><p>若当前店铺已绑定全球联合账号（如美国站已生效），可直接点击「用现有全球授权扫描欧洲五国」一键发现 DE / FR / ES / IT / UK；首次接入或需独立授权时，选择大区生成链接到紫鸟打开即可。</p>
       <div class="ads-row">
         <label>授权大区 <select data-auth-region aria-label="授权大区">
           <option value="NA">北美 NA（美国 US）</option>
           <option value="EU">欧洲 EU（DE/FR/ES/IT/UK）</option>
         </select></label>
         <button class="ads-button ads-primary" data-generate>生成授权链接</button>
+        <button class="ads-button" data-discover-eu hidden>用现有全球授权扫描欧洲五国（免开紫鸟）</button>
       </div>
       <div data-link-panel hidden><label>本次授权链接<textarea class="ads-link" data-link readonly spellcheck="false" aria-label="本次授权链接"></textarea></label>
       <div class="ads-row"><button class="ads-button" data-copy>复制链接</button><span data-expiry></span></div></div></section>
@@ -99,7 +101,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   const controls = () => {
     if (disposed) return;
     const canManage = stores.find(s => s.id === storeId)?.can_manage;
-    for (const key of ['generate', 'confirm', 'disable']) el(key).disabled = busy || !canManage;
+    for (const key of ['generate', 'discover-eu', 'confirm', 'disable']) el(key).disabled = busy || !canManage;
     el('store').disabled = busy;
     el('country').disabled = busy;
     el('auth-region').disabled = busy || !canManage;
@@ -396,12 +398,18 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
 
       const authorizations = await call(`/ads-auth/authorizations?storeId=${id}`);
       if (at !== revision || disposed) return;
+      const activeGrants = (authorizations.authorizations || []).filter(x => x.status === 'active');
+      el('discover-eu').hidden = activeGrants.length === 0;
       const targetRegion = curSite.region;
-      const g = authorizations.authorizations.find(x => x.region === targetRegion);
+      const g = authorizations.authorizations.find(x => x.region === targetRegion) || activeGrants[0] || null;
+      const isSharedGlobal = Boolean(g && g.region !== targetRegion);
       el('disable').hidden = !g || g.status === 'disabled';
       el('disable').dataset.grantId = g?.id ?? '';
-      el('disable').dataset.region = targetRegion;
-      el('disable').textContent = `停用当前店铺 ${targetRegion === 'EU' ? '欧洲大区 (EU)' : '北美大区 (NA)'} 的 Ads 接入`;
+      el('disable').dataset.region = g?.region ?? targetRegion;
+      el('disable').dataset.shared = isSharedGlobal ? '1' : '0';
+      el('disable').textContent = isSharedGlobal
+        ? '停用当前店铺的全球联合 Ads 授权（含 US 与欧洲）'
+        : `停用当前店铺 ${targetRegion === 'EU' ? '欧洲大区 (EU)' : '北美大区 (NA)'} 的 Ads 接入`;
 
       if (requestId) {
         const r = await call(`/ads-auth/requests/${requestId}`);
@@ -436,6 +444,12 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('expiry').textContent = `有效至 ${dt(expiresAt)}；重新生成后旧链接失效。`;
     say(`已生成 ${region === 'EU' ? '欧洲五国 (EU)' : '北美 (NA)'} 授权链接，请复制到该店铺对应的紫鸟中打开。`);
   }));
+  el('discover-eu').addEventListener('click', action(async () => {
+    say('正在复用现有全球联合授权扫描欧洲五国（DE/FR/ES/IT/UK），无需打开紫鸟…');
+    const r = await call('/ads-auth/discover-region', { method: 'POST', body: { storeId, region: 'EU' } });
+    await refresh({ skipSubView: true });
+    say(`已免紫鸟扫描出 ${r.profiles} 个欧洲广告账户（DE/FR/ES/IT/UK），请在下方核对并一键确认启用！`);
+  }));
   el('copy').addEventListener('click', async () => {
     if (Date.now() >= expiresAt) { clearLink(); say('链接已过期，请重新生成。'); return; }
     try { await clipboard.writeText(authorizationUrl); say('已复制。请粘贴到该店铺紫鸟的新标签页地址栏。'); }
@@ -460,8 +474,9 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   }));
   el('disable').addEventListener('click', action(async () => {
     const region = el('disable').dataset.region || 'NA';
-    const label = region === 'EU' ? '欧洲大区 (EU：DE/FR/ES/IT/UK)' : '北美大区 (NA：US)';
-    if (!globalThis.confirm(`停用当前店铺 ${label} 的 Ads 接入并清除该大区授权凭据？其他大区不受影响，已保存报表保留。`)) return;
+    const shared = el('disable').dataset.shared === '1';
+    const label = shared ? '全球联合授权（会同时停用 US 与复用该授权的欧洲站点）' : (region === 'EU' ? '欧洲大区 (EU：DE/FR/ES/IT/UK)' : '北美大区 (NA：US)');
+    if (!globalThis.confirm(`停用当前店铺 ${label} 的 Ads 接入并清除服务器授权凭据？已保存报表保留。`)) return;
     await call(`/ads-auth/authorizations/${el('disable').dataset.grantId}/disable`, { method: 'POST', body: { storeId } });
     clearLink();
     await refresh();
