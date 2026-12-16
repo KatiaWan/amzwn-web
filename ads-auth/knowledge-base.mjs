@@ -119,6 +119,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
             </div>
           </div>
           <div class="kb-tags-row" data-kb-tags></div>
+          <div class="kb-weekly-banner" data-kb-weekly-banner hidden></div>
 
           <section class="kb-card" data-kb-margin-card>
             <div class="kb-card-head">
@@ -224,7 +225,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
                     <th class="ads-number" style="width:105px">全站值</th>
                     <th style="width:170px">本知识库值（留空=跟随）</th>
                     <th style="width:270px">说明</th>
-                    <th style="width:128px">操作</th>
+                    <th style="width:148px">操作</th>
                   </tr>
                 </thead>
                 <tbody data-kb-thresholds-tbody></tbody>
@@ -248,7 +249,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
           </section>
 
           <div class="kb-stage-notice">
-            <p><strong>下一步预告</strong>：🤖 周更工人 <code>kb-worker</code> 与 AI 每词一句建议（第 7 段）→ 📊 一屏整合与零转化烧钱词（第 8 段）。</p>
+            <p><strong>下一步预告</strong>：📊 一屏整合、历史周版本切换、点击查看活动花费分布（复用全站活动跳转）与零转化烧钱词（第 8 段收官）。</p>
           </div>
         </div>
       </section>
@@ -756,7 +757,42 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     return list;
   }
 
+  function fmtMonthDayTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  let editingAdviceKw = null;
+
+  function renderWeeklyBanner() {
+    const banner = el('weekly-banner');
+    if (!battleData) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    const lr = battleData.lastRun;
+    const failCount = Number(battleData.consecutiveFailures ?? 0);
+    if (failCount >= 3) {
+      banner.className = 'kb-weekly-banner kb-banner-danger';
+      banner.textContent = `⚠️ 本知识库周更已连续失败 ${failCount} 次（最近原因：${lr?.errorMessage || '未知错误'}），请核查配置或稍后重试。`;
+    } else if (battleData.hasCurrentWeekRun && lr?.status === 'succeeded') {
+      banner.className = 'kb-weekly-banner kb-banner-ok';
+      banner.textContent = `✅ 本周已更新 · 更新于 ${fmtMonthDayTime(lr.finishedAt || lr.startedAt)} · 本周花费 ${lr.totalCredits ?? 0} 点${lr.asinsReused ? `（复用 ${lr.asinsReused}/${lr.asinsRequested} 个 ASIN）` : ''}`;
+    } else if (lr?.status === 'failed') {
+      banner.className = 'kb-weekly-banner kb-banner-warn';
+      banner.textContent = `⚠️ 最近一次更新失败（${lr.errorMessage || '部分 ASIN 失败'}），将在下次周更自动重试。`;
+    } else {
+      banner.className = 'kb-weekly-banner kb-banner-pending';
+      banner.textContent = '⏳ 本周尚未更新（每周六美西凌晨 04:00 由 kb-worker 自动执行，也可点下方「立即反查」立即生成）。';
+    }
+  }
+
   function renderBattle() {
+    renderWeeklyBanner();
     const meta = el('battle-meta');
     const revMeta = el('reverse-meta');
     const filtersWrap = el('battle-filters');
@@ -847,7 +883,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     }
     const tailCols = [
       { label: '近 30 天花费 / 订单 / CPA', w: 196, num: true },
-      { label: '规则判断', w: 280, num: false },
+      { label: '规则判断', w: 260, num: false },
+      { label: 'AI 建议（可人工修改）', w: 270, num: false },
     ];
     for (const col of tailCols) {
       const th = document.createElement('th');
@@ -969,7 +1006,87 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
         tdJudge.className = kw.trendFlag === 'dropped' ? 'kb-judge-dropped' : 'kb-judge-text';
         tdJudge.textContent = kw.ruleJudgement || '—';
 
-        tr.append(tdAd, tdJudge);
+        const tdAdvice = document.createElement('td');
+        tdAdvice.className = 'kb-advice-cell';
+        if (editingAdviceKw === kw.keyword) {
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.className = 'kb-input kb-advice-input';
+          inp.maxLength = 200;
+          inp.value = kw.aiAdvice || '';
+          inp.placeholder = '输入不超过 40 字的执行建议…';
+          inp.dataset.adviceInput = kw.keyword;
+
+          const actRow = document.createElement('div');
+          actRow.className = 'kb-advice-actions';
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'ads-button ads-primary kb-btn-xs';
+          saveBtn.dataset.saveAdviceKw = kw.keyword;
+          saveBtn.textContent = '保存';
+          saveBtn.addEventListener('click', async () => {
+            saveBtn.disabled = true;
+            try {
+              const saved = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/advice`, {
+                method: 'POST',
+                body: {
+                  storeId: getStoreId(),
+                  countryCode,
+                  weekStart: battleData.weekStart,
+                  keyword: kw.keyword,
+                  aiAdvice: inp.value,
+                },
+              });
+              if (disposed) return;
+              kw.aiAdvice = saved.aiAdvice;
+              kw.aiAdviceEdited = saved.aiAdviceEdited;
+              editingAdviceKw = null;
+              renderBattle();
+            } catch (e) {
+              if (!disposed) {
+                el('battle-error').hidden = false;
+                el('battle-error').textContent = formatKbError(e);
+              }
+              saveBtn.disabled = false;
+            }
+          });
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'ads-button kb-btn-xs';
+          cancelBtn.textContent = '取消';
+          cancelBtn.addEventListener('click', () => {
+            editingAdviceKw = null;
+            renderBattle();
+          });
+          actRow.append(saveBtn, cancelBtn);
+          tdAdvice.append(inp, actRow);
+        } else {
+          const textDiv = document.createElement('div');
+          textDiv.className = 'kb-advice-text';
+          textDiv.textContent = kw.aiAdvice || '—';
+          const metaRow = document.createElement('div');
+          metaRow.className = 'kb-advice-meta';
+          if (kw.aiAdviceEdited) {
+            const editedTag = document.createElement('span');
+            editedTag.className = 'kb-mini-tag kb-tag-edited';
+            editedTag.textContent = '已人工修改';
+            editedTag.title = '下次周更不会覆盖你改过的建议';
+            metaRow.append(editedTag);
+          }
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'ads-button kb-btn-xs';
+          editBtn.dataset.editAdviceKw = kw.keyword;
+          editBtn.textContent = kw.aiAdvice ? '改建议' : '写建议';
+          editBtn.addEventListener('click', () => {
+            editingAdviceKw = kw.keyword;
+            renderBattle();
+          });
+          metaRow.append(editBtn);
+          tdAdvice.append(textDiv, metaRow);
+        }
+
+        tr.append(tdAd, tdJudge, tdAdvice);
         bTbody.append(tr);
       }
     }
@@ -1521,7 +1638,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/reverse-run`, {
         method: 'POST',
         body: { storeId: getStoreId(), countryCode },
-        timeoutMs: 60000,
+        timeoutMs: 120000,
       });
       if (disposed) return;
       if (res?.battle) {
