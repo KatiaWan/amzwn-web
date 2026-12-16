@@ -277,4 +277,5 @@
 #ads-workbench .kb-btn-xs{padding:4px 8px;font-size:12px}
 #ads-workbench .kb-modal-md{width:min(620px,100%)}
 #ads-workbench .kb-margin-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+#ads-workbench .kb-card-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #ads-workbench .kb-margin-preview{margin:6px 0 0;padding:8px 10px;border-radius:6px;background:#eef6fb;color:#0b4f94;font-weight:600;font-size:13px}

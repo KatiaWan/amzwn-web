@@ -112,6 +112,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
               </div>
               <div class="kb-card-actions">
                 <button type="button" class="ads-button" data-kb-sync-vzmore>从 vzmore 只读同步</button>
+                <button type="button" class="ads-button" data-kb-sync-vzmore-force title="用 vzmore 最新只读快照覆盖所有手填毛利记录">覆盖手填重同步</button>
               </div>
             </div>
             <div class="kb-formula-box">
@@ -883,18 +884,25 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     }
   });
 
-  el('sync-vzmore').addEventListener('click', async () => {
+  async function runVzmoreSync(overwriteManual) {
     el('sync-vzmore').disabled = true;
+    el('sync-vzmore-force').disabled = true;
     el('margin-error').hidden = true;
-    el('targets-status').textContent = '正在从 vzmore 只读同步…';
+    el('targets-status').textContent = overwriteManual ? '正在用 vzmore 覆盖同步…' : '正在从 vzmore 只读同步…';
     try {
       const r = await call('/ads-auth/kb/margins/sync-vzmore', {
         method: 'POST',
-        body: { storeId: getStoreId(), countryCode, overwriteManual: false },
+        body: { storeId: getStoreId(), countryCode, overwriteManual },
       });
       if (disposed) return;
       await loadMargins();
-      el('targets-status').textContent = `已同步 ${r.synced} 个 ASIN${r.skippedManual ? `（保留手填 ${r.skippedManual} 个）` : ''}`;
+      if (overwriteManual) {
+        el('targets-status').textContent = `已用 vzmore 覆盖同步 ${r.synced} 个 ASIN`;
+      } else {
+        el('targets-status').textContent = r.skippedManual
+          ? `已同步 ${r.synced} 个 ASIN（跳过 ${r.skippedManual} 个手填保护，如需覆盖请点「覆盖手填重同步」）`
+          : `已同步 ${r.synced} 个 ASIN`;
+      }
     } catch (e) {
       if (!disposed) {
         el('margin-error').hidden = false;
@@ -902,9 +910,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
         el('targets-status').textContent = '';
       }
     } finally {
-      if (!disposed) el('sync-vzmore').disabled = false;
+      if (!disposed) {
+        el('sync-vzmore').disabled = false;
+        el('sync-vzmore-force').disabled = false;
+      }
     }
-  });
+  }
+
+  el('sync-vzmore').addEventListener('click', () => runVzmoreSync(false));
+  el('sync-vzmore-force').addEventListener('click', () => runVzmoreSync(true));
 
   return {
     reload,
