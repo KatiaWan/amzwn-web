@@ -124,10 +124,64 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
       if(activeTab==='kb-thresholds'){const view=ensureThView();if(storeId)view.reload();}
     }
   }
+  function captureScrollSnapshot(tabKey){
+    const container=el(`view-${tabKey}`);
+    const scrollers=[];
+    if(container){
+      const seen=new Set();
+      const candidates=container.querySelectorAll('.ads-table-wrap,.st-main-wrap,.st-drawer-table-box,.st-drawer-body,.kb-list,.kb-detail,[data-scroll-preserve]');
+      const record=(node)=>{
+        if(!node||seen.has(node))return;
+        seen.add(node);
+        if(node.scrollLeft>0||node.scrollTop>0){
+          scrollers.push({el:node,left:node.scrollLeft,top:node.scrollTop});
+        }
+      };
+      for(const node of candidates)record(node);
+      // Fallback: capture any other horizontally/vertically scrolled descendant inside the active tab
+      for(const node of container.querySelectorAll('div,section,aside')){
+        if(node.scrollLeft>0||node.scrollTop>0)record(node);
+      }
+    }
+    const activeEl=(typeof document!=='undefined'&&container&&container.contains(document.activeElement))?document.activeElement:null;
+    return {
+      fromTab:tabKey,
+      scrollX:typeof globalThis.scrollX==='number'?globalThis.scrollX:0,
+      scrollY:typeof globalThis.scrollY==='number'?globalThis.scrollY:0,
+      scrollers,
+      activeEl
+    };
+  }
+  function restoreScrollSnapshot(snap){
+    if(!snap)return;
+    const apply=()=>{
+      if(typeof globalThis.scrollTo==='function')globalThis.scrollTo(snap.scrollX??0,snap.scrollY??0);
+      if(Array.isArray(snap.scrollers)){
+        for(const item of snap.scrollers){
+          if(item?.el&&item.el.isConnected){
+            item.el.scrollLeft=item.left;
+            item.el.scrollTop=item.top;
+          }
+        }
+      }
+    };
+    apply();
+    if(typeof globalThis.requestAnimationFrame==='function'){
+      globalThis.requestAnimationFrame(()=>{
+        apply();
+        globalThis.requestAnimationFrame(()=>{
+          apply();
+          if(snap.activeEl&&snap.activeEl.isConnected&&typeof snap.activeEl.focus==='function'){
+            try{snap.activeEl.focus({preventScroll:true});}catch(_){}
+          }
+        });
+      });
+    }
+  }
   function openCampaign(campaignId,campaignName='',{pushUrl=true,countryCode='US'}={}){
     if(!campaignId)return;
     if(!detailOpen){
-      returnSnapshot={fromTab:activeTab,scrollY:typeof globalThis.scrollY==='number'?globalThis.scrollY:0};
+      returnSnapshot=captureScrollSnapshot(activeTab);
     }
     detailOpen=true;
     el('view-overview').hidden=true;
@@ -147,14 +201,11 @@ export function mountAdsWorkbench(root,{apiOrigin,getSession,refreshSession=null
     const snap=returnSnapshot;
     returnSnapshot=null;
     const targetTab=snap?.fromTab&&['overview','ads-manage','search-terms','knowledge-base','kb-thresholds'].includes(snap.fromTab)?snap.fromTab:'ads-manage';
-    // Restore previous view WITHOUT reloading so expanded search terms & filters stay intact!
+    // Restore previous view WITHOUT reloading so expanded search terms, drawers & filters stay intact!
     const hasMountedTarget=(targetTab==='search-terms'&&!!stView)||(targetTab==='ads-manage'&&!!amView)||(targetTab==='knowledge-base'&&!!kbView)||(targetTab==='kb-thresholds'&&!!thView)||(targetTab==='overview');
     setTab(targetTab,{reloadView:!hasMountedTarget,clearCampaignUrl:syncUrl});
-    if(restoreScroll&&snap&&typeof globalThis.scrollTo==='function'){
-      const y=snap.scrollY??0;
-      const run=()=>globalThis.scrollTo(0,y);
-      if(typeof globalThis.requestAnimationFrame==='function')globalThis.requestAnimationFrame(run);
-      else run();
+    if(restoreScroll&&snap){
+      restoreScrollSnapshot(snap);
     }
   }
   const onPopState=()=>{

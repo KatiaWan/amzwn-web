@@ -2136,3 +2136,163 @@ body.t2-drawer-open {
   .t2-m4-bar,
   .t2-step-pager { display: none !important; }
 }
+/* ============================================================================
+   8. Stage 3：/report/ 商品分析报告页视觉收口（对齐深墨松绿冷静工作台）
+   ============================================================================ */
+body.report-page .report-shell {
+  width: min(1360px, calc(100% - 32px)) !important;
+  max-width: none !important;
+  padding: 18px 0 36px !important;
+}
+body.report-page .report-summary {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 14px !important;
+  flex-wrap: wrap !important;
+  margin-bottom: 14px !important;
+  padding: 14px 18px !important;
+  background: var(--amz-panel) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 1px 2px rgba(23, 32, 30, 0.04) !important;
+}
+body.report-page .report-summary .eyebrow {
+  margin: 0 0 3px !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.08em !important;
+  color: var(--amz-faint) !important;
+}
+body.report-page .report-summary h1 {
+  margin: 0 !important;
+  font-size: 20px !important;
+  font-weight: 750 !important;
+  letter-spacing: -0.015em !important;
+  line-height: 1.3 !important;
+  color: var(--amz-ink) !important;
+}
+body.report-page .report-meta {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  flex-wrap: wrap !important;
+  color: var(--amz-sub) !important;
+  font-size: 12.5px !important;
+}
+body.report-page .report-meta .status-pill {
+  padding: 3px 10px !important;
+  border-radius: 999px !important;
+  font-size: 12px !important;
+  font-weight: 650 !important;
+  background: var(--amz-panel-3) !important;
+  color: var(--amz-sub) !important;
+}
+body.report-page .report-meta .status-pill[data-status="已完成"],
+body.report-page .report-meta .status-pill[data-status="已就绪"] {
+  background: var(--amz-ok-soft) !important;
+  color: var(--amz-ok) !important;
+}
+body.report-page .report-meta .status-pill[data-status="读取中"],
+body.report-page .report-meta .status-pill[data-status="进行中"] {
+  background: var(--amz-run-soft) !important;
+  color: var(--amz-run) !important;
+}
+body.report-page .report-meta .status-pill[data-status="失败"],
+body.report-page .report-meta .status-pill[data-status="异常"] {
+  background: var(--amz-attn-soft) !important;
+  color: var(--amz-attn) !important;
+}
+
+body.report-page .report-stage {
+  height: calc(100dvh - 166px) !important;
+  min-height: 540px !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  background: var(--amz-panel) !important;
+  box-shadow: 0 1px 2px rgba(23, 32, 30, 0.04) !important;
+}
+body.report-page .report-stage.report-stage--expanded {
+  height: auto !important;
+  min-height: 0 !important;
+}
+body.report-page .report-frame {
+  background: var(--amz-panel) !important;
+}
+
+/* 彻底替换旧版倾斜土豆状加载占位符为冷静深松绿方徽 */
+body.report-page .report-state {
+  padding: 40px 24px !important;
+}
+body.report-page .report-state__shape {
+  width: 52px !important;
+  height: 52px !important;
+  margin-bottom: 14px !important;
+  border-radius: 12px !important;
+  background: var(--amz-brand-soft) !important;
+  border: 1px solid var(--amz-brand-line) !important;
+  color: var(--amz-brand) !important;
+  font-size: 20px !important;
+  font-weight: 700 !important;
+  transform: none !important;
+}
+body.report-page .report-state h2 {
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--amz-ink) !important;
+}
+body.report-page .report-state p {
+  color: var(--amz-sub) !important;
+  font-size: 13.5px !important;
+}
+
+/* 顶栏报告操作条优化：下载报告醒目深松绿，移动端不再藏起返回按钮 */
+.amz-topbar .report-toolbar {
+  display: flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  flex-wrap: wrap !important;
+}
+.amz-topbar .report-toolbar .secondary-button {
+  display: inline-flex !important;
+  align-items: center !important;
+  min-height: 32px !important;
+  padding: 0 11px !important;
+  font-size: 12.5px !important;
+  text-decoration: none !important;
+}
+.amz-topbar .report-toolbar #download-report:not([hidden]) {
+  background: var(--amz-brand) !important;
+  border-color: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+.amz-topbar .report-toolbar #download-report:not([hidden]):hover {
+  background: var(--amz-brand-hover) !important;
+}
+.amz-topbar .report-toolbar #download-report[hidden] {
+  display: none !important;
+}
+
+/* 跟随悬浮横向滚动条对齐深松绿中性色调 */
+body.report-page .report-follow-scroll {
+  border-color: var(--amz-line-2) !important;
+  background: rgba(247, 248, 246, 0.96) !important;
+  box-shadow: 0 6px 20px rgba(23, 32, 30, 0.14) !important;
+  scrollbar-color: var(--amz-brand) var(--amz-panel-3) !important;
+}
+body.report-page .report-follow-scroll::-webkit-scrollbar-thumb {
+  background: var(--amz-brand) !important;
+}
+
+@media (max-width: 760px) {
+  body.report-page .report-summary {
+    align-items: flex-start !important;
+    flex-direction: column !important;
+    padding: 12px 14px !important;
+  }
+  body.report-page .report-stage {
+    height: calc(100dvh - 210px) !important;
+    min-height: 440px !important;
+  }
+}
