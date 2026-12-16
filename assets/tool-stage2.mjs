@@ -567,28 +567,34 @@
   }
 
   /* --------------------------------------------------------------------------
-     5. M3 四步状态实时映射 & 引导条
+     5. M3 四步状态实时映射 & 引导条（带防重入 + 仅差量写入，杜绝观察器循环）
      -------------------------------------------------------------------------- */
+  function setTextIfChanged(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  let m3GuideAction = null;
+  m3GuideBtn.addEventListener("click", () => {
+    if (typeof m3GuideAction === "function") m3GuideAction();
+  });
+
   function syncM3Visuals() {
     const st = (module3StateEl?.textContent || "").trim();
     const pill = document.getElementById("t2-m3-live-pill");
     if (pill) {
-      pill.textContent = st || "未选择";
-      pill.dataset.kind = st === "已完成" ? "ok"
+      setTextIfChanged(pill, st || "未选择");
+      const nextKind = st === "已完成" ? "ok"
         : st === "待档案费用授权" ? "money"
         : ["需人工确认", "图片待验", "待图片采集"].includes(st) ? "attn"
         : st === "读取失败" ? "bad"
         : "neutral";
+      if (pill.dataset.kind !== nextKind) pill.dataset.kind = nextKind;
     }
 
     const importBtn = document.getElementById("module3-import");
     const confirmMediaBtn = document.getElementById("module3-confirm-media");
     const payBtn = document.getElementById("module3-authorize-paid");
     const confirmResBtn = document.getElementById("module3-confirm-result");
-
-    [importBtn, confirmMediaBtn, payBtn, confirmResBtn].forEach((b) => {
-      if (b) b.classList.remove("t2-m3-next-action");
-    });
 
     let activeStep = 0;
     if (st === "待图片采集") activeStep = 1;
@@ -597,31 +603,39 @@
     else if (["待抓取", "抓取中", "比对中", "需人工确认"].includes(st)) activeStep = 4;
     else if (st === "已完成") activeStep = 5;
 
-    if (activeStep === 1 && importBtn && !importBtn.disabled) importBtn.classList.add("t2-m3-next-action");
-    if (activeStep === 2 && confirmMediaBtn && !confirmMediaBtn.disabled) confirmMediaBtn.classList.add("t2-m3-next-action");
-    if (activeStep === 3 && payBtn && !payBtn.disabled) payBtn.classList.add("t2-m3-next-action");
-    if (activeStep === 4 && confirmResBtn && !confirmResBtn.disabled) confirmResBtn.classList.add("t2-m3-next-action");
+    const btnMap = [
+      [importBtn, activeStep === 1 && importBtn && !importBtn.disabled],
+      [confirmMediaBtn, activeStep === 2 && confirmMediaBtn && !confirmMediaBtn.disabled],
+      [payBtn, activeStep === 3 && payBtn && !payBtn.disabled],
+      [confirmResBtn, activeStep === 4 && confirmResBtn && !confirmResBtn.disabled]
+    ];
+    btnMap.forEach(([b, on]) => {
+      if (b) b.classList.toggle("t2-m3-next-action", Boolean(on));
+    });
 
     m3Stepper.querySelectorAll("li").forEach((li) => {
       const n = Number(li.dataset.m3Step);
-      li.dataset.state = activeStep > n ? "done" : activeStep === n ? "current" : "next";
+      const nextState = activeStep > n ? "done" : activeStep === n ? "current" : "next";
+      if (li.dataset.state !== nextState) li.dataset.state = nextState;
     });
 
     /* 未申请或已完成时的温和下一步引导 */
     if (st === "未申请" && module3TaskSelect?.value) {
+      const tid = module3TaskSelect.value;
       m3GuideBar.hidden = false;
-      m3GuideBar.dataset.kind = "info";
-      m3GuideText.textContent = "该历史任务尚未配置竞品 ASIN（未申请模块3），补充竞品不会重跑基础 200 词。";
-      m3GuideBtn.textContent = "立即补充竞品配置";
-      m3GuideBtn.onclick = () => openDrawer("existing", { taskId: module3TaskSelect.value });
+      if (m3GuideBar.dataset.kind !== "info") m3GuideBar.dataset.kind = "info";
+      setTextIfChanged(m3GuideText, "该历史任务尚未配置竞品 ASIN（未申请模块3），补充竞品不会重跑基础 200 词。");
+      setTextIfChanged(m3GuideBtn, "立即补充竞品配置");
+      m3GuideAction = () => openDrawer("existing", { taskId: tid });
     } else if (st === "已完成" && module3TaskSelect?.value) {
       m3GuideBar.hidden = false;
-      m3GuideBar.dataset.kind = "ok";
-      m3GuideText.textContent = "模块 3 已确认完成，可以进入阶段 2 开始图片与卖点诊断（M4）。";
-      m3GuideBtn.textContent = "前往阶段 2：M4 图片与卖点 →";
-      m3GuideBtn.onclick = () => setStage("m4");
+      if (m3GuideBar.dataset.kind !== "ok") m3GuideBar.dataset.kind = "ok";
+      setTextIfChanged(m3GuideText, "模块 3 已确认完成，可以进入阶段 2 开始图片与卖点诊断（M4）。");
+      setTextIfChanged(m3GuideBtn, "前往阶段 2：M4 图片与卖点 →");
+      m3GuideAction = () => setStage("m4");
     } else {
       m3GuideBar.hidden = true;
+      m3GuideAction = null;
     }
   }
 
@@ -956,23 +970,45 @@
     }
   });
 
-  /* 观察 DOM 变动：任务列表重绘、M3 状态与按钮禁用变化、M4 进度状态变化、抽屉表单提交成功 */
+  /* 观察 DOM 变动：只观察最小叶子节点 + requestAnimationFrame 合并调度，彻底杜绝任何自触发循环 */
+  function makeScheduler(fn) {
+    let queued = false;
+    return () => {
+      if (queued) return;
+      queued = true;
+      window.requestAnimationFrame(() => {
+        queued = false;
+        fn();
+      });
+    };
+  }
+
+  const scheduleEnhanceRows = makeScheduler(enhanceTaskRows);
+  const scheduleSyncM3 = makeScheduler(syncM3Visuals);
+  const scheduleSyncM4 = makeScheduler(syncM4Visuals);
+
   if (typeof MutationObserver === "function") {
-    new MutationObserver(() => enhanceTaskRows()).observe(taskList, { childList: true });
-    new MutationObserver(() => syncM3Visuals()).observe(m3Card, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ["disabled"]
-    });
-    if (module4ProgressEl) {
-      new MutationObserver(() => syncM4Visuals()).observe(module4ProgressEl, {
-        subtree: true,
+    new MutationObserver(scheduleEnhanceRows).observe(taskList, { childList: true });
+
+    if (module3StateEl) {
+      new MutationObserver(scheduleSyncM3).observe(module3StateEl, {
         childList: true,
         characterData: true,
+        subtree: true
+      });
+    }
+    const m3ActionIds = ["module3-import", "module3-confirm-media", "module3-authorize-paid", "module3-confirm-result"];
+    const m3BtnObs = new MutationObserver(scheduleSyncM3);
+    m3ActionIds.forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) m3BtnObs.observe(btn, { attributes: true, attributeFilter: ["disabled"] });
+    });
+
+    if (module4ProgressEl) {
+      new MutationObserver(scheduleSyncM4).observe(module4ProgressEl, {
         attributes: true,
-        attributeFilter: ["data-state"]
+        attributeFilter: ["data-state"],
+        childList: true
       });
     }
     const watchFormSuccess = (elStatus, isExisting) => {
@@ -981,11 +1017,11 @@
         if (drawerOpen && elStatus.classList.contains("is-success")) {
           drawerDoneBar.hidden = false;
           const msg = drawerDoneBar.querySelector("#t2-drawer-done-msg");
-          if (msg) msg.textContent = isExisting ? "竞品配置已保存，可以直接推进 M3 媒体清单。" : "新任务已提交至队列，可回到任务中心跟踪进度。";
+          setTextIfChanged(msg, isExisting ? "竞品配置已保存，可以直接推进 M3 媒体清单。" : "新任务已提交至队列，可回到任务中心跟踪进度。");
           const m3Go = drawerDoneBar.querySelector("#t2-done-m3");
           if (m3Go) m3Go.hidden = !isExisting;
         }
-      }).observe(elStatus, { attributes: true, attributeFilter: ["class"], childList: true, characterData: true });
+      }).observe(elStatus, { attributes: true, attributeFilter: ["class"] });
     };
     watchFormSuccess(taskStatusEl, false);
     watchFormSuccess(existingStatusEl, true);

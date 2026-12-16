@@ -1552,6 +1552,8 @@ body.t2-drawer-open {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
   padding: 16px 20px 28px;
   background: var(--amz-panel-2);
 }
@@ -1570,11 +1572,80 @@ body.t2-drawer-open {
 }
 .t2-in-drawer .task-form,
 .t2-in-drawer .module3-existing-form {
-  margin-top: 14px;
-  padding: 16px;
-  background: var(--amz-panel);
-  border: 1px solid var(--amz-line);
-  border-radius: 12px;
+  display: grid !important;
+  grid-template-columns: 1fr !important;
+  gap: 16px !important;
+  margin-top: 14px !important;
+  padding: 16px !important;
+  background: var(--amz-panel) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  box-sizing: border-box !important;
+  width: 100% !important;
+}
+.t2-in-drawer .task-form[hidden],
+.t2-in-drawer .module3-existing-form[hidden] {
+  display: none !important;
+}
+.t2-in-drawer .field,
+.t2-in-drawer .module3-config-fields,
+.t2-in-drawer .file-field,
+.t2-in-drawer .submit-row {
+  grid-column: auto !important;
+  min-width: 0 !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+.t2-in-drawer .submit-row {
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 12px !important;
+}
+.t2-in-drawer .submit-row .primary-button {
+  align-self: flex-end;
+}
+.t2-in-drawer .competitor-field-row {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+}
+.t2-in-drawer .competitor-field-row input,
+.t2-in-drawer .field input,
+.t2-in-drawer select {
+  box-sizing: border-box !important;
+  max-width: 100% !important;
+}
+.t2-in-drawer .inline-button {
+  color: var(--amz-brand) !important;
+  background: var(--amz-brand-soft) !important;
+  border: 1px solid var(--amz-brand-line) !important;
+  border-radius: 7px !important;
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  font-weight: 650 !important;
+  white-space: nowrap !important;
+}
+.t2-in-drawer .inline-button:hover {
+  background: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+.t2-in-drawer .competitor-remove {
+  color: var(--amz-sub) !important;
+  background: var(--amz-panel-2) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 7px !important;
+  height: 36px !important;
+  padding: 0 11px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  white-space: nowrap !important;
+}
+.t2-in-drawer .competitor-remove:hover {
+  color: var(--amz-bad) !important;
+  background: var(--amz-bad-soft) !important;
+  border-color: var(--amz-bad-line) !important;
 }
 .t2-drawer-done {
   margin-top: 14px;
@@ -1701,12 +1772,30 @@ body.t2-drawer-open {
 
 .t2-wiz-main {
   min-width: 0;
+  max-width: 100%;
   display: grid;
   gap: 14px;
 }
 .t2-wiz-main > .module3-media-card,
 .t2-wiz-main > .module4-card {
   margin-top: 0 !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  overflow-x: hidden;
+}
+.t2-wiz-main .module3-media-grid {
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)) !important;
+  gap: 14px !important;
+  margin-top: 14px !important;
+}
+.t2-wiz-main .module3-media-control,
+.t2-wiz-main .module3-media-control select,
+.t2-wiz-main .module3-state-card,
+.t2-wiz-main .file-drop {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
 }
 
 /* 阶段切换轨 */
@@ -1789,7 +1878,7 @@ body.t2-drawer-open {
   margin: 14px 0 14px;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 8px;
 }
 .t2-m3-steps li {
