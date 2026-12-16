@@ -1050,7 +1050,32 @@
     }
   }
 
-  /* 若在脚本加载前已存在任务行（如离线夹具）立即增强 */
+  /* 若在脚本加载前 tool.js 已完成 loadTasks()（module 延迟加载竞态），直接从现有 DOM 水合任务数据 */
+  function hydrateTasksFromDom() {
+    if (tasksData.length > 0) return;
+    const domItems = Array.from(taskList.querySelectorAll(".task-item"));
+    if (!domItems.length) return;
+    tasksData = domItems.map((item) => {
+      const actionLink = item.querySelector(".task-action");
+      return {
+        id: item.dataset.taskId || "",
+        asin: (item.querySelector(".task-asin")?.textContent || "").trim(),
+        status: item.querySelector(".status-pill")?.dataset?.status || (item.querySelector(".status-pill")?.textContent || "").trim(),
+        report_url: actionLink ? actionLink.getAttribute("href") : null,
+        created_at: (item.querySelector(".task-time")?.textContent || "").trim()
+      };
+    }).filter((t) => t.id);
+    if (tasksData.length) {
+      updateKpis(tasksData);
+      renderWizardRail(tasksData);
+      if (activeView === "wizard" && !activeTaskId) {
+        const firstDone = tasksData.find((t) => t.status === "已完成");
+        if (firstDone) selectWizardTask(firstDone.id, { stage: activeStage });
+      }
+    }
+  }
+
+  hydrateTasksFromDom();
   enhanceTaskRows();
   syncM3Visuals();
   syncM4Visuals();
