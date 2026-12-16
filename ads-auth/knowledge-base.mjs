@@ -13,6 +13,13 @@ function formatKbError(err) {
       ? `竞品 ASIN ${d.asin ?? ''} 是自家知识库「${d.kbName}」里的产品，不能填作竞品。`
       : `竞品 ASIN ${d?.asin ?? ''} 不能填写自家产品。`;
   }
+  if (code === 'KB_REVERSE_COOLDOWN') {
+    const sec = Number(d?.retryAfterSeconds ?? 0);
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    const waitText = min > 0 ? `${min} 分 ${rem} 秒` : `${rem} 秒`;
+    return `同一份知识库 10 分钟内限点一次「立即反查」，还需等待 ${waitText}（本次 0 消耗，未重复扣点）。`;
+  }
   const map = {
     INVALID_KB_NAME: '请填写知识库名称（1–120 字）。',
     INVALID_OWN_ASINS: '请至少选择 1 个自家 ASIN。',
@@ -31,6 +38,10 @@ function formatKbError(err) {
     INVALID_AD_TARGET_PROFIT: '广告单目标利润需在 -50%–80% 之间。',
     VZMORE_SNAPSHOT_NOT_CONFIGURED: '服务器尚未配置 vzmore 只读毛利镜像路径。',
     VZMORE_SNAPSHOT_UNAVAILABLE: '暂未读取到 vzmore 只读毛利镜像，请先手填或稍后重试。',
+    KB_REVERSE_IN_PROGRESS: '这份知识库正在反查中，请等待本次完成。',
+    XIYOU_NETWORK_DISABLED: '当前环境未启用西柚反查网络或缺少令牌，请联系管理员检查配置。',
+    XIYOU_RATE_LIMITED: '西柚接口触发限流，请稍后再试。',
+    XIYOU_AUTH_FAILED: '西柚令牌鉴权失败，请检查服务器配置。',
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -151,8 +162,45 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
             </div>
           </section>
 
+          <section class="kb-card" data-kb-battle-card>
+            <div class="kb-card-head">
+              <div>
+                <h3 class="kb-card-title">⚔️ 关键词作战总表</h3>
+                <p class="ads-subtle kb-card-meta" data-kb-battle-meta>正在加载本周作战总表…</p>
+              </div>
+              <div class="kb-card-actions">
+                <button type="button" class="ads-button ads-primary" data-kb-reverse-run>立即反查</button>
+              </div>
+            </div>
+            <p class="ads-subtle kb-reverse-meta" data-kb-reverse-meta></p>
+            <p class="ads-subtle kb-source-note">自然位来自西柚反查，只算自然搜索位；词流量是估算的相对值，不等于搜索量；第一次反查没有上周数据，走势要等第二周才有。</p>
+            <p class="ads-error" data-kb-battle-error role="alert" hidden></p>
+            <div class="kb-filter-bar" data-kb-battle-filters role="tablist" aria-label="作战总表分组筛选"></div>
+            <div class="ads-table-wrap kb-battle-table-wrap">
+              <table class="kb-battle-table" data-kb-battle-table>
+                <thead data-kb-battle-thead></thead>
+                <tbody data-kb-battle-tbody></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="kb-card" data-kb-benchmark-card>
+            <div class="kb-card-head">
+              <div>
+                <h3 class="kb-card-title">🏁 自然位标杆</h3>
+                <p class="ads-subtle kb-card-meta" data-kb-benchmark-meta>只列核心词，横向排开自己和各竞品的自然位；每行名次最好的格标绿底，标杆竞品列名旁加 ★。</p>
+              </div>
+            </div>
+            <div class="ads-table-wrap kb-benchmark-table-wrap">
+              <table class="kb-benchmark-table" data-kb-benchmark-table>
+                <thead data-kb-benchmark-thead></thead>
+                <tbody data-kb-benchmark-tbody></tbody>
+              </table>
+            </div>
+          </section>
+
           <div class="kb-stage-notice">
-            <p><strong>下一步预告</strong>：⚔️ 关键词作战总表与 🏁 自然位标杆（第 5 段）→ ⚙️ 判断阈值与两份名单（第 6 段）→ 🤖 周更工人与 AI 建议（第 7 段）。</p>
+            <p><strong>下一步预告</strong>：⚙️ 判断阈值与两份名单（第 6 段）→ 🤖 周更工人与 AI 建议（第 7 段）→ 📊 一屏整合与零转化烧钱词（第 8 段）。</p>
           </div>
         </div>
       </section>
@@ -616,6 +664,356 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     }
   }
 
+  let battleData = null;
+  let battleFilter = 'all';
+  let reversing = false;
+
+  const BATTLE_FILTERS = [
+    { key: 'core', label: '核心词' },
+    { key: 'dropped', label: '掉位追回' },
+    { key: 'chase', label: '追位' },
+    { key: 'stable', label: '前 10 稳定可降' },
+    { key: 'rising_watch', label: '上升观察' },
+    { key: 'broad', label: '泛流量' },
+    { key: 'all', label: '全部' },
+  ];
+
+  function fmtInt(v) {
+    if (v === null || v === undefined) return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return Math.round(n).toLocaleString('en-US');
+  }
+
+  function fmtRank(v) {
+    if (v === null || v === undefined) return '—';
+    return `#${v}`;
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function filterBattleKeywords(list, filterKey) {
+    if (filterKey === 'core') return list.filter(k => (k.tags || []).includes('核心词'));
+    if (filterKey === 'dropped') return list.filter(k => k.trendFlag === 'dropped');
+    if (filterKey === 'chase') return list.filter(k => k.trendFlag === 'chase');
+    if (filterKey === 'stable') return list.filter(k => k.trendFlag === 'stable');
+    if (filterKey === 'rising_watch') return list.filter(k => k.trendFlag === 'rising_watch');
+    if (filterKey === 'broad') return list.filter(k => (k.tags || []).includes('泛流量'));
+    return list;
+  }
+
+  function renderBattle() {
+    const meta = el('battle-meta');
+    const revMeta = el('reverse-meta');
+    const filtersWrap = el('battle-filters');
+    const bThead = el('battle-thead');
+    const bTbody = el('battle-tbody');
+    const bmThead = el('benchmark-thead');
+    const bmTbody = el('benchmark-tbody');
+
+    if (!battleData) {
+      meta.textContent = '正在加载本周作战总表…';
+      revMeta.textContent = '';
+      filtersWrap.replaceChildren();
+      bThead.replaceChildren();
+      bTbody.replaceChildren();
+      bmThead.replaceChildren();
+      bmTbody.replaceChildren();
+      return;
+    }
+
+    const comps = battleData.competitorAsins || [];
+    const benchAsin = battleData.benchmarkCompetitorAsin;
+    const heroCpa = battleData.heroCpa;
+    const cpaRef = heroCpa?.hasMargin
+      ? `主推参考 CPA：加码线 ${fmtMoney(heroCpa.scaleUpLine)} / 可承受 ${fmtMoney(heroCpa.affordableCpa)}`
+      : '主推尚未填写毛利（先在上方填毛利或同步 vzmore）';
+    meta.textContent = `周次：${battleData.weekStart} · 候选词 ${battleData.keywords?.length ?? 0} 个 · 标杆竞品：${benchAsin ? `${benchAsin} ★` : '暂无'} · ${cpaRef}`;
+
+    // Reverse run status line
+    const lr = battleData.lastRun;
+    const parts = [];
+    parts.push(battleData.hasCurrentWeekRun ? `本周（${battleData.currentWeekStart}）已查` : `本周（${battleData.currentWeekStart}）未反查`);
+    if (lr) {
+      parts.push(`上次反查：${fmtDateTime(lr.finishedAt || lr.startedAt)}`);
+      parts.push(`本次花费：${lr.totalCredits ?? 0} 点${lr.asinsReused ? `（复用 ${lr.asinsReused}/${lr.asinsRequested} 个 ASIN）` : ''}`);
+      if (lr.status === 'failed') parts.push(`状态异常：${lr.errorMessage || '部分失败'}`);
+    } else {
+      parts.push(`点击右上角「立即反查」将查 ${(battleData.heroAsins || []).length + comps.length} 个 ASIN`);
+    }
+    if (battleData.cooldown?.active) {
+      const m = Math.ceil((battleData.cooldown.retryAfterSeconds || 0) / 60);
+      parts.push(`冷却中（约 ${m} 分钟后可再点）`);
+    }
+    revMeta.textContent = parts.join(' · ');
+
+    // Filter tabs
+    filtersWrap.replaceChildren();
+    const counts = battleData.groupCounts || {};
+    for (const f of BATTLE_FILTERS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `kb-filter-btn${battleFilter === f.key ? ' kb-filter-btn-active' : ''}`;
+      btn.dataset.kbFilter = f.key;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', String(battleFilter === f.key));
+      btn.textContent = `${f.label} (${counts[f.key] ?? 0})`;
+      btn.addEventListener('click', () => {
+        battleFilter = f.key;
+        renderBattle();
+      });
+      filtersWrap.append(btn);
+    }
+
+    // Battle Table Head (dynamic competitor columns)
+    bThead.replaceChildren();
+    const hTr = document.createElement('tr');
+    const baseCols = [
+      { label: '关键词', w: 210, num: false },
+      { label: '标签', w: 122, num: false },
+      { label: '词流量(估)', w: 94, num: true },
+      { label: '自己本周', w: 78, num: true },
+      { label: '上周', w: 68, num: true },
+      { label: '变化', w: 72, num: true },
+    ];
+    for (const col of baseCols) {
+      const th = document.createElement('th');
+      th.style.width = `${col.w}px`;
+      if (col.num) th.className = 'ads-number';
+      th.textContent = col.label;
+      hTr.append(th);
+    }
+    for (const ca of comps) {
+      const th = document.createElement('th');
+      th.style.width = '106px';
+      th.className = 'ads-number kb-mono';
+      th.textContent = ca === benchAsin ? `★ ${ca}` : ca;
+      if (ca === benchAsin) th.title = '本周标杆竞品';
+      hTr.append(th);
+    }
+    const tailCols = [
+      { label: '近 30 天花费 / 订单 / CPA', w: 196, num: true },
+      { label: '规则判断', w: 280, num: false },
+    ];
+    for (const col of tailCols) {
+      const th = document.createElement('th');
+      th.style.width = `${col.w}px`;
+      if (col.num) th.className = 'ads-number';
+      th.textContent = col.label;
+      hTr.append(th);
+    }
+    bThead.append(hTr);
+
+    // Battle Table Body
+    bTbody.replaceChildren();
+    const visible = filterBattleKeywords(battleData.keywords || [], battleFilter);
+    const totalCols = baseCols.length + comps.length + tailCols.length;
+    if (!visible.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = totalCols;
+      td.className = 'ads-subtle';
+      td.textContent = (battleData.keywords || []).length === 0
+        ? '本周尚未生成作战总表，请点击右上角「立即反查」。'
+        : '当前筛选分组下暂无关键词。';
+      tr.append(td);
+      bTbody.append(tr);
+    } else {
+      for (const kw of visible) {
+        const tr = document.createElement('tr');
+        tr.dataset.battleKeyword = kw.keyword;
+
+        const tdKw = document.createElement('td');
+        const kwMain = document.createElement('div');
+        kwMain.className = 'kb-kw-text';
+        kwMain.textContent = kw.keyword;
+        tdKw.append(kwMain);
+        if (kw.keywordZh) {
+          const kwZh = document.createElement('div');
+          kwZh.className = 'ads-subtle kb-kw-zh';
+          kwZh.textContent = kw.keywordZh;
+          tdKw.append(kwZh);
+        }
+
+        const tdTags = document.createElement('td');
+        if (kw.tags?.length) {
+          for (const t of kw.tags) {
+            const sp = document.createElement('span');
+            const cls = t === '出单词' ? 'kb-tag-order' : (t === '核心词' ? 'kb-tag-core' : 'kb-tag-broad');
+            sp.className = `kb-mini-tag ${cls}`;
+            sp.textContent = t;
+            tdTags.append(sp, ' ');
+          }
+        } else {
+          tdTags.textContent = '—';
+        }
+
+        const tdTr = document.createElement('td');
+        tdTr.className = 'ads-number';
+        tdTr.textContent = fmtInt(kw.estKeywordTraffic);
+
+        const tdOwn = document.createElement('td');
+        tdOwn.className = 'ads-number';
+        tdOwn.textContent = fmtRank(kw.ownRankCurr);
+
+        const tdPrev = document.createElement('td');
+        tdPrev.className = 'ads-number';
+        tdPrev.textContent = fmtRank(kw.ownRankPrev);
+
+        const tdDelta = document.createElement('td');
+        tdDelta.className = 'ads-number';
+        if (kw.rankDelta === null || kw.rankDelta === undefined) {
+          tdDelta.textContent = '—';
+        } else if (kw.rankDelta > 0) {
+          tdDelta.classList.add('kb-delta-up');
+          tdDelta.textContent = `▲+${kw.rankDelta}`;
+        } else if (kw.rankDelta < 0) {
+          tdDelta.classList.add('kb-delta-down');
+          tdDelta.textContent = `▼${kw.rankDelta}`;
+        } else {
+          tdDelta.classList.add('ads-subtle');
+          tdDelta.textContent = '0';
+        }
+
+        tr.append(tdKw, tdTags, tdTr, tdOwn, tdPrev, tdDelta);
+
+        for (const ca of comps) {
+          const tdC = document.createElement('td');
+          tdC.className = 'ads-number';
+          tdC.textContent = fmtRank(kw.competitorRanks?.[ca]);
+          tr.append(tdC);
+        }
+
+        const tdAd = document.createElement('td');
+        tdAd.className = 'ads-number';
+        if (kw.adClicks30d > 0 || kw.adCost30d > 0 || kw.adOrders30d > 0) {
+          const line1 = document.createElement('div');
+          line1.textContent = `${fmtMoney(kw.adCost30d)} / ${kw.adOrders30d}单 / ${fmtMoney(kw.kwActualCpa)}`;
+          const line2 = document.createElement('div');
+          const pill = document.createElement('span');
+          pill.className = `kb-verdict kb-verdict-${kw.cpaVerdict}`;
+          pill.textContent = kw.cpaVerdictLabel || '—';
+          line2.append(pill);
+          tdAd.append(line1, line2);
+        } else {
+          tdAd.textContent = '—';
+        }
+
+        const tdJudge = document.createElement('td');
+        tdJudge.className = kw.trendFlag === 'dropped' ? 'kb-judge-dropped' : 'kb-judge-text';
+        tdJudge.textContent = kw.ruleJudgement || '—';
+
+        tr.append(tdAd, tdJudge);
+        bTbody.append(tr);
+      }
+    }
+
+    // Benchmark Table (核心词 only, best rank green highlight)
+    bmThead.replaceChildren();
+    const bmHTr = document.createElement('tr');
+    const bmFixed = [
+      { label: '核心词', w: 220, num: false },
+      { label: '词流量(估)', w: 96, num: true },
+      { label: '我方主推', w: 104, num: true },
+    ];
+    for (const c of bmFixed) {
+      const th = document.createElement('th');
+      th.style.width = `${c.w}px`;
+      if (c.num) th.className = 'ads-number';
+      th.textContent = c.label;
+      bmHTr.append(th);
+    }
+    for (const ca of comps) {
+      const th = document.createElement('th');
+      th.style.width = '112px';
+      th.className = 'ads-number kb-mono';
+      th.textContent = ca === benchAsin ? `★ ${ca}` : ca;
+      if (ca === benchAsin) th.title = '标杆竞品';
+      bmHTr.append(th);
+    }
+    bmThead.append(bmHTr);
+
+    bmTbody.replaceChildren();
+    const bmRows = battleData.benchmarkRows || [];
+    if (!bmRows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = bmFixed.length + comps.length;
+      td.className = 'ads-subtle';
+      td.textContent = comps.length < 2
+        ? '需至少填写 2 个竞品 ASIN 并在反查后自动计算核心词标杆。'
+        : '暂无核心词（请先点击上方「立即反查」）。';
+      tr.append(td);
+      bmTbody.append(tr);
+    } else {
+      for (const row of bmRows) {
+        const tr = document.createElement('tr');
+        tr.dataset.benchmarkKeyword = row.keyword;
+
+        const tdKw = document.createElement('td');
+        const kwMain = document.createElement('div');
+        kwMain.className = 'kb-kw-text';
+        kwMain.textContent = row.keyword;
+        tdKw.append(kwMain);
+        if (row.keywordZh) {
+          const kwZh = document.createElement('div');
+          kwZh.className = 'ads-subtle kb-kw-zh';
+          kwZh.textContent = row.keywordZh;
+          tdKw.append(kwZh);
+        }
+
+        const tdTr = document.createElement('td');
+        tdTr.className = 'ads-number';
+        tdTr.textContent = fmtInt(row.estKeywordTraffic);
+
+        const tdOwn = document.createElement('td');
+        tdOwn.className = 'ads-number';
+        tdOwn.textContent = fmtRank(row.ownRankCurr);
+        if (row.ownRankCurr != null && row.bestRank != null && row.ownRankCurr === row.bestRank) {
+          tdOwn.classList.add('kb-rank-best');
+        }
+
+        tr.append(tdKw, tdTr, tdOwn);
+        for (const ca of comps) {
+          const rk = row.competitorRanks?.[ca];
+          const tdC = document.createElement('td');
+          tdC.className = 'ads-number';
+          tdC.textContent = fmtRank(rk);
+          if (rk != null && row.bestRank != null && rk === row.bestRank) {
+            tdC.classList.add('kb-rank-best');
+          }
+          tr.append(tdC);
+        }
+        bmTbody.append(tr);
+      }
+    }
+  }
+
+  async function loadBattle() {
+    const storeId = getStoreId();
+    if (!storeId || !selectedId || disposed) return;
+    battleData = null;
+    renderBattle();
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/battle?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed) return;
+      battleData = res;
+      el('battle-error').hidden = true;
+      renderBattle();
+    } catch (e) {
+      if (!disposed) {
+        el('battle-error').hidden = false;
+        el('battle-error').textContent = formatKbError(e);
+      }
+    }
+  }
+
   function renderDetail() {
     const kb = kbs.find(x => x.id === selectedId) || null;
     el('empty').hidden = Boolean(kb);
@@ -641,7 +1039,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       chip.textContent = `🎯 竞品 ${comp}`;
       tags.append(chip);
     }
+    battleFilter = 'all';
     loadMargins();
+    loadBattle();
   }
 
   function renderSidebar() {
@@ -843,6 +1243,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       });
       if (disposed) return;
       await loadMargins();
+      if (battleData) await loadBattle();
       el('margin-modal').hidden = true;
     } catch (e) {
       if (!disposed) {
@@ -872,6 +1273,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       if (disposed) return;
       marginData = res;
       renderMargins();
+      if (battleData) loadBattle();
       el('targets-status').textContent = '已按新目标重算';
     } catch (e) {
       if (!disposed) {
@@ -896,6 +1298,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       });
       if (disposed) return;
       await loadMargins();
+      if (battleData) loadBattle();
       if (overwriteManual) {
         el('targets-status').textContent = `已用 vzmore 覆盖同步 ${r.synced} 个 ASIN`;
       } else {
@@ -919,6 +1322,43 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
 
   el('sync-vzmore').addEventListener('click', () => runVzmoreSync(false));
   el('sync-vzmore-force').addEventListener('click', () => runVzmoreSync(true));
+
+  el('reverse-run').addEventListener('click', async () => {
+    if (!selectedId || reversing) return;
+    reversing = true;
+    el('reverse-run').disabled = true;
+    el('battle-error').hidden = true;
+    el('reverse-meta').textContent = '正在串行反查主推与竞品 ASIN（相邻请求间隔 3 秒，请稍候约 15–30 秒）…';
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/reverse-run`, {
+        method: 'POST',
+        body: { storeId: getStoreId(), countryCode },
+      });
+      if (disposed) return;
+      if (res?.battle) {
+        battleData = res.battle;
+        renderBattle();
+      } else {
+        await loadBattle();
+      }
+      // Refresh sidebar badge ("本周已更新")
+      const listRes = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(getStoreId())}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (!disposed && listRes?.items) {
+        kbs = listRes.items;
+        currentWeek = listRes.currentWeek || currentWeek;
+        renderSidebar();
+      }
+    } catch (e) {
+      if (!disposed) {
+        el('battle-error').hidden = false;
+        el('battle-error').textContent = formatKbError(e);
+        if (battleData) renderBattle();
+      }
+    } finally {
+      reversing = false;
+      if (!disposed) el('reverse-run').disabled = false;
+    }
+  });
 
   return {
     reload,
