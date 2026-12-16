@@ -1,3 +1,5 @@
+import { createCampaignLink } from './campaign-link.mjs';
+
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 
 function formatKbError(err) {
@@ -74,7 +76,7 @@ function stateLabel(state) {
   return state || '—';
 }
 
-export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
+export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCampaign = null }) {
   let disposed = false;
   let kbs = [];
   let selectedId = null;
@@ -114,11 +116,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
               </div>
             </div>
             <div class="kb-detail-actions">
+              <label class="kb-week-wrap">
+                <span class="ads-subtle">周版本</span>
+                <select class="kb-input kb-week-select" data-kb-week-select aria-label="周版本切换"></select>
+              </label>
+              <button type="button" class="ads-button ads-primary" data-kb-reverse-run>立即反查</button>
               <button type="button" class="ads-button" data-kb-edit>编辑</button>
               <button type="button" class="ads-button kb-danger-btn" data-kb-delete>删除</button>
             </div>
           </div>
           <div class="kb-tags-row" data-kb-tags></div>
+          <div class="kb-history-banner" data-kb-history-banner hidden></div>
           <div class="kb-weekly-banner" data-kb-weekly-banner hidden></div>
 
           <section class="kb-card" data-kb-margin-card>
@@ -174,9 +182,6 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
                 <h3 class="kb-card-title">⚔️ 关键词作战总表</h3>
                 <p class="ads-subtle kb-card-meta" data-kb-battle-meta>正在加载本周作战总表…</p>
               </div>
-              <div class="kb-card-actions">
-                <button type="button" class="ads-button ads-primary" data-kb-reverse-run>立即反查</button>
-              </div>
             </div>
             <p class="ads-subtle kb-reverse-meta" data-kb-reverse-meta></p>
             <p class="ads-subtle kb-source-note">自然位来自西柚反查，只算自然搜索位；词流量是估算的相对值，不等于搜索量；第一次反查没有上周数据，走势要等第二周才有。</p>
@@ -201,6 +206,30 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
               <table class="kb-benchmark-table" data-kb-benchmark-table>
                 <thead data-kb-benchmark-thead></thead>
                 <tbody data-kb-benchmark-tbody></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="kb-card" data-kb-waste-card>
+            <div class="kb-card-head">
+              <div>
+                <h3 class="kb-card-title">🔥 零转化烧钱词</h3>
+                <p class="ads-subtle kb-card-meta" data-kb-waste-meta>近 30 天点击 ≥ 5 且 0 订单的搜索词（按花费倒序前 30），点「查活动分布」可直接跳转广告活动详情。</p>
+              </div>
+            </div>
+            <div class="ads-table-wrap">
+              <table class="kb-waste-table" data-kb-waste-table>
+                <thead>
+                  <tr>
+                    <th style="width:240px">搜索词</th>
+                    <th style="width:140px">保护标记</th>
+                    <th class="ads-number" style="width:90px">点击</th>
+                    <th class="ads-number" style="width:110px">花费 USD</th>
+                    <th class="ads-number" style="width:90px">CPC</th>
+                    <th style="width:150px">活动分布</th>
+                  </tr>
+                </thead>
+                <tbody data-kb-waste-tbody></tbody>
               </table>
             </div>
           </section>
@@ -247,10 +276,6 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
               <span class="ads-subtle" data-kb-lists-status></span>
             </div>
           </section>
-
-          <div class="kb-stage-notice">
-            <p><strong>下一步预告</strong>：📊 一屏整合、历史周版本切换、点击查看活动花费分布（复用全站活动跳转）与零转化烧钱词（第 8 段收官）。</p>
-          </div>
         </div>
       </section>
     </div>
@@ -695,13 +720,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
     }
   }
 
-  async function loadMargins() {
+  async function loadMargins(weekStart = selectedWeek) {
     const storeId = getStoreId();
     if (!storeId || !selectedId || disposed) return;
     marginData = null;
     renderMargins();
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margins?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      const qs = new URLSearchParams({ storeId, countryCode });
+      if (weekStart) qs.set('weekStart', weekStart);
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margins?${qs.toString()}`);
       if (disposed) return;
       marginData = res;
       renderMargins();
@@ -766,8 +793,157 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
   }
 
   let editingAdviceKw = null;
+  let selectedWeek = null;
+  const expandedKwCampaigns = new Map(); // keyword -> { open, loading, campaigns, error }
+
+  function fmtWeekCn(iso) {
+    if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || '—';
+    const [, m, d] = iso.split('-').map(Number);
+    return `${m}月${d}日那周`;
+  }
+
+  function renderWeekSelector() {
+    const sel = el('week-select');
+    const histBanner = el('history-banner');
+    if (!battleData) {
+      sel.replaceChildren();
+      histBanner.hidden = true;
+      return;
+    }
+    const weeks = battleData.availableWeeks?.length
+      ? battleData.availableWeeks
+      : [battleData.weekStart || battleData.currentWeekStart].filter(Boolean);
+    sel.replaceChildren();
+    for (const w of weeks) {
+      const opt = document.createElement('option');
+      opt.value = w;
+      opt.textContent = w === battleData.currentWeekStart ? `${w}（本周）` : `${w}（${fmtWeekCn(w)}）`;
+      if (w === battleData.weekStart) opt.selected = true;
+      sel.append(opt);
+    }
+    if (battleData.isHistoricalWeek) {
+      histBanner.hidden = false;
+      histBanner.replaceChildren();
+      const txt = document.createElement('span');
+      txt.textContent = `🕒 正在看历史版本：${fmtWeekCn(battleData.weekStart)}（${battleData.weekStart}）· 以下毛利、作战总表、自然位标杆与烧钱词均已切换至该周快照`;
+      const backBtn = document.createElement('button');
+      backBtn.type = 'button';
+      backBtn.className = 'ads-button kb-btn-xs';
+      backBtn.dataset.kbBackCurrentWeek = '1';
+      backBtn.textContent = '切回本周';
+      backBtn.addEventListener('click', () => {
+        selectedWeek = battleData.availableWeeks?.[0] || battleData.currentWeekStart || null;
+        expandedKwCampaigns.clear();
+        loadMargins(selectedWeek);
+        loadBattle(selectedWeek);
+      });
+      histBanner.append(txt, backBtn);
+    } else {
+      histBanner.hidden = true;
+    }
+  }
+
+  async function toggleKeywordCampaigns(keyword) {
+    const key = String(keyword || '').toLowerCase();
+    const cur = expandedKwCampaigns.get(key);
+    if (cur?.open) {
+      expandedKwCampaigns.set(key, { ...cur, open: false });
+      renderBattle();
+      return;
+    }
+    if (cur?.campaigns) {
+      expandedKwCampaigns.set(key, { ...cur, open: true });
+      renderBattle();
+      return;
+    }
+    expandedKwCampaigns.set(key, { open: true, loading: true, campaigns: null, error: null });
+    renderBattle();
+    try {
+      const qs = new URLSearchParams({
+        storeId: getStoreId(),
+        countryCode,
+        keyword: key,
+      });
+      if (battleData?.weekStart) qs.set('weekStart', battleData.weekStart);
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/keyword-campaigns?${qs.toString()}`);
+      if (disposed) return;
+      expandedKwCampaigns.set(key, { open: true, loading: false, campaigns: res.campaigns || [], error: null });
+      renderBattle();
+    } catch (e) {
+      if (!disposed) {
+        expandedKwCampaigns.set(key, { open: true, loading: false, campaigns: null, error: formatKbError(e) });
+        renderBattle();
+      }
+    }
+  }
+
+  function buildCampaignBreakdownRow(keyword, colSpan) {
+    const state = expandedKwCampaigns.get(String(keyword).toLowerCase());
+    if (!state?.open) return null;
+    const subTr = document.createElement('tr');
+    subTr.className = 'kb-camp-subrow';
+    subTr.dataset.kwCampaignsRow = keyword;
+    const td = document.createElement('td');
+    td.colSpan = colSpan;
+    if (state.loading) {
+      td.className = 'ads-subtle';
+      td.textContent = `正在加载「${keyword}」的各广告活动花费分布…`;
+    } else if (state.error) {
+      td.className = 'ads-error';
+      td.textContent = state.error;
+    } else if (!state.campaigns?.length) {
+      td.className = 'ads-subtle';
+      td.textContent = `该统计窗口内未查到「${keyword}」的活动花费明细。`;
+    } else {
+      const wrap = document.createElement('div');
+      wrap.className = 'kb-camp-mini-wrap';
+      const title = document.createElement('div');
+      title.className = 'ads-subtle kb-camp-mini-title';
+      title.textContent = `「${keyword}」在以下广告活动的花费分布（点击活动名页内跳转活动详情，返回保留当前位置）：`;
+      const mini = document.createElement('table');
+      mini.className = 'kb-camp-mini-table';
+      mini.innerHTML = '<thead><tr><th style="width:260px">广告活动</th><th style="width:80px">状态</th><th class="ads-number" style="width:76px">点击</th><th class="ads-number" style="width:94px">花费 USD</th><th class="ads-number" style="width:76px">订单</th><th class="ads-number" style="width:82px">CPC</th><th class="ads-number" style="width:86px">CPA</th></tr></thead>';
+      const mb = document.createElement('tbody');
+      for (const camp of state.campaigns) {
+        const ctr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.append(createCampaignLink({
+          campaignId: camp.campaignId,
+          campaignName: camp.campaignName,
+          storeId: getStoreId(),
+          countryCode,
+          onOpenCampaign,
+        }));
+        const tdSt = document.createElement('td');
+        tdSt.textContent = stateLabel(camp.campaignStatus);
+        const tdCl = document.createElement('td');
+        tdCl.className = 'ads-number';
+        tdCl.textContent = fmtInt(camp.clicks);
+        const tdCo = document.createElement('td');
+        tdCo.className = 'ads-number';
+        tdCo.textContent = fmtMoney(camp.cost);
+        const tdOr = document.createElement('td');
+        tdOr.className = 'ads-number';
+        tdOr.textContent = fmtInt(camp.orders);
+        const tdCpc = document.createElement('td');
+        tdCpc.className = 'ads-number';
+        tdCpc.textContent = fmtMoney(camp.cpc);
+        const tdCpa = document.createElement('td');
+        tdCpa.className = 'ads-number';
+        tdCpa.textContent = fmtMoney(camp.cpa);
+        ctr.append(tdName, tdSt, tdCl, tdCo, tdOr, tdCpc, tdCpa);
+        mb.append(ctr);
+      }
+      mini.append(mb);
+      wrap.append(title, mini);
+      td.append(wrap);
+    }
+    subTr.append(td);
+    return subTr;
+  }
 
   function renderWeeklyBanner() {
+    renderWeekSelector();
     const banner = el('weekly-banner');
     if (!battleData) {
       banner.hidden = true;
@@ -993,10 +1169,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
           const line1 = document.createElement('div');
           line1.textContent = `${fmtMoney(kw.adCost30d)} / ${kw.adOrders30d}单 / ${fmtMoney(kw.kwActualCpa)}`;
           const line2 = document.createElement('div');
+          line2.className = 'kb-ad-subline';
           const pill = document.createElement('span');
           pill.className = `kb-verdict kb-verdict-${kw.cpaVerdict}`;
           pill.textContent = kw.cpaVerdictLabel || '—';
-          line2.append(pill);
+          const isExp = Boolean(expandedKwCampaigns.get(kw.keyword)?.open);
+          const expBtn = document.createElement('button');
+          expBtn.type = 'button';
+          expBtn.className = 'ads-button kb-btn-xs';
+          expBtn.dataset.expandKwCampaigns = kw.keyword;
+          expBtn.textContent = isExp ? '收起活动 ▴' : '查活动 ▾';
+          expBtn.addEventListener('click', () => toggleKeywordCampaigns(kw.keyword));
+          line2.append(pill, expBtn);
           tdAd.append(line1, line2);
         } else {
           tdAd.textContent = '—';
@@ -1088,6 +1272,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
 
         tr.append(tdAd, tdJudge, tdAdvice);
         bTbody.append(tr);
+        const subRow = buildCampaignBreakdownRow(kw.keyword, totalCols);
+        if (subRow) bTbody.append(subRow);
       }
     }
 
@@ -1170,17 +1356,93 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
         bmTbody.append(tr);
       }
     }
+
+    // Zero-conversion wasted spend keywords table (clicks >= 5, orders = 0, top 30)
+    const wasteTbody = el('waste-tbody');
+    const wasteMeta = el('waste-meta');
+    wasteTbody.replaceChildren();
+    const wasteRows = battleData.zeroConversionWords || [];
+    const totalWasteCost = wasteRows.reduce((s, r) => s + Number(r.cost || 0), 0);
+    wasteMeta.textContent = `统计窗口 ${battleData.adWindow?.startDate || '—'} ~ ${battleData.adWindow?.endDate || '—'} · 共 ${wasteRows.length} 个词（点击 ≥ 5 且 0 单，合计花费 ${fmtMoney(totalWasteCost)}）；下期否词功能会跳过「放行」与「核心词」。`;
+    if (!wasteRows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'ads-subtle';
+      td.textContent = '当前统计窗口内没有点击 ≥ 5 且 0 转化的搜索词。';
+      tr.append(td);
+      wasteTbody.append(tr);
+    } else {
+      for (const w of wasteRows) {
+        const tr = document.createElement('tr');
+        tr.dataset.wasteKeyword = w.keyword;
+
+        const tdKw = document.createElement('td');
+        tdKw.className = 'kb-kw-text';
+        tdKw.textContent = w.keyword;
+
+        const tdProt = document.createElement('td');
+        if (w.isAllowlisted) {
+          const sp = document.createElement('span');
+          sp.className = 'kb-mini-tag kb-tag-allowlist';
+          sp.textContent = '放行';
+          tdProt.append(sp, ' ');
+        }
+        if (w.isCore) {
+          const sp = document.createElement('span');
+          sp.className = 'kb-mini-tag kb-tag-core';
+          sp.textContent = '核心词';
+          tdProt.append(sp, ' ');
+        }
+        if (!w.isAllowlisted && !w.isCore) {
+          const sp = document.createElement('span');
+          sp.className = 'ads-subtle';
+          sp.textContent = '无保护（可评估否词）';
+          tdProt.append(sp);
+        }
+
+        const tdCl = document.createElement('td');
+        tdCl.className = 'ads-number';
+        tdCl.textContent = fmtInt(w.clicks);
+
+        const tdCo = document.createElement('td');
+        tdCo.className = 'ads-number kb-delta-down';
+        tdCo.textContent = fmtMoney(w.cost);
+
+        const tdCpc = document.createElement('td');
+        tdCpc.className = 'ads-number';
+        tdCpc.textContent = fmtMoney(w.cpc);
+
+        const tdAct = document.createElement('td');
+        const isExp = Boolean(expandedKwCampaigns.get(w.keyword)?.open);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ads-button kb-btn-xs';
+        btn.dataset.wasteExpandKw = w.keyword;
+        btn.textContent = isExp ? '收起活动 ▴' : `查 ${w.campaignCount} 个活动 ▾`;
+        btn.addEventListener('click', () => toggleKeywordCampaigns(w.keyword));
+        tdAct.append(btn);
+
+        tr.append(tdKw, tdProt, tdCl, tdCo, tdCpc, tdAct);
+        wasteTbody.append(tr);
+        const subRow = buildCampaignBreakdownRow(w.keyword, 6);
+        if (subRow) wasteTbody.append(subRow);
+      }
+    }
   }
 
-  async function loadBattle() {
+  async function loadBattle(weekStart = selectedWeek) {
     const storeId = getStoreId();
     if (!storeId || !selectedId || disposed) return;
     battleData = null;
     renderBattle();
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/battle?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      const qs = new URLSearchParams({ storeId, countryCode });
+      if (weekStart) qs.set('weekStart', weekStart);
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/battle?${qs.toString()}`);
       if (disposed) return;
       battleData = res;
+      selectedWeek = res.weekStart || weekStart || null;
       el('battle-error').hidden = true;
       renderBattle();
     } catch (e) {
@@ -1343,8 +1605,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
       tags.append(chip);
     }
     battleFilter = 'all';
-    loadMargins();
-    loadBattle();
+    selectedWeek = null;
+    expandedKwCampaigns.clear();
+    loadMargins(null);
+    loadBattle(null);
     loadSettings();
   }
 
@@ -1627,6 +1891,14 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError }) {
 
   el('sync-vzmore').addEventListener('click', () => runVzmoreSync(false));
   el('sync-vzmore-force').addEventListener('click', () => runVzmoreSync(true));
+
+  el('week-select').addEventListener('change', () => {
+    const nextWeek = el('week-select').value || null;
+    selectedWeek = nextWeek;
+    expandedKwCampaigns.clear();
+    loadMargins(nextWeek);
+    loadBattle(nextWeek);
+  });
 
   el('reverse-run').addEventListener('click', async () => {
     if (!selectedId || reversing) return;

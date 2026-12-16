@@ -324,3 +324,13 @@
 #ads-workbench .kb-tag-edited{background:#f4f3ff;color:#5925dc}
 #ads-workbench .kb-advice-input{width:100%;box-sizing:border-box;font-size:12.5px;padding:5px 7px}
 #ads-workbench .kb-advice-actions{display:flex;gap:6px;margin-top:6px}
+#ads-workbench .kb-week-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12.5px}
+#ads-workbench .kb-week-select{padding:5px 8px;font-size:12.5px;min-width:148px}
+#ads-workbench .kb-history-banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:10px 0 6px;padding:9px 12px;border-radius:8px;background:#fff4e5;color:#9a3412;border:1px solid #fed7aa;font-size:13px;font-weight:600}
+#ads-workbench .kb-ad-subline{display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px;flex-wrap:wrap}
+#ads-workbench .kb-camp-subrow>td{background:#f8fafc;padding:10px 12px}
+#ads-workbench .kb-camp-mini-title{margin:0 0 6px;font-size:12px}
+#ads-workbench .kb-camp-mini-table{width:100%;border-collapse:collapse;table-layout:fixed;min-width:680px;background:#fff;border:1px solid #e2e8f0;border-radius:6px}
+#ads-workbench .kb-camp-mini-table th,#ads-workbench .kb-camp-mini-table td{padding:6px 8px;border-bottom:1px solid #eef2f6;font-size:12.5px}
+#ads-workbench .kb-waste-table{width:100%;border-collapse:collapse;table-layout:fixed;min-width:740px}
+#ads-workbench .kb-waste-table th,#ads-workbench .kb-waste-table td{padding:8px;border-bottom:1px solid #e7edf3;vertical-align:middle;word-break:break-word;font-size:13px}
