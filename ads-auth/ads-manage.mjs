@@ -1,5 +1,6 @@
-import { mountSearchTermDashboard } from './search-terms.mjs';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
 import { createCampaignLink } from './campaign-link.mjs';
+import { SITES, normalizeSiteCode } from './sites.mjs?v=20261216-eu-s1';
 
 const STATE_LABEL = Object.freeze({
   ENABLED: '投放中',
@@ -102,7 +103,8 @@ function metricCols() {
   ];
 }
 
-export function mountAdsManage(container, { call, callRaw, getStoreId, onError, onOpenCampaign = null }) {
+export function mountAdsManage(container, { call, callRaw, getStoreId, getCountryCode = null, onCountryChange = null, onError, onOpenCampaign = null }) {
+  const countryOptionsHtml = SITES.map(s => `<option value="${s.code}">${s.label}</option>`).join('');
   container.innerHTML = `
     <section class="ads-panel am-shell">
       <div class="ads-row am-header-row">
@@ -119,7 +121,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
         <form class="am-filters" data-am-filters>
           <label class="st-field">站点
             <select data-am-country aria-label="站点">
-              <option value="US">美国 US (USD)</option>
+              ${countryOptionsHtml}
             </select>
           </label>
           <label class="st-field">时间范围
@@ -649,7 +651,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
     renderChips();
     if (activeSubTab === 'search-terms') {
       if (!stEmbedded) {
-        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, onError, onOpenCampaign });
+        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, getCountryCode: () => queryState.countryCode, onError, onOpenCampaign });
       }
       await stEmbedded.reload();
       return;
@@ -723,6 +725,16 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
     el('custom-wrap2').hidden = !isCustom;
   });
 
+  el('country').addEventListener('change', () => {
+    const cc = normalizeSiteCode(el('country').value);
+    queryState.countryCode = cc;
+    expandedProducts.clear();
+    queryState.page = 1;
+    stEmbedded?.resetForStore?.();
+    if (typeof onCountryChange === 'function') onCountryChange(cc);
+    else { loadFreshness(); loadCurrentTab(); }
+  });
+
   el('filters').addEventListener('submit', e => {
     e.preventDefault();
     readFormIntoState();
@@ -760,6 +772,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, onError, 
 
   return {
     reload() {
+      if (typeof getCountryCode === 'function') {
+        const nextCc = normalizeSiteCode(getCountryCode());
+        if (nextCc !== queryState.countryCode) {
+          queryState.countryCode = nextCc;
+          stEmbedded?.resetForStore?.();
+        }
+        syncFormFromState();
+      }
       loadFreshness();
       return loadCurrentTab();
     },

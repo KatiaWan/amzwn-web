@@ -1,3 +1,5 @@
+import { normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+
 function fmtDateTime(iso) {
   if (!iso) return '默认值（未修改）';
   const d = new Date(iso);
@@ -26,9 +28,9 @@ function formatThresholdError(err) {
  * Renders purely from backend `definitions` so adding a threshold in src/kb/thresholds.mjs
  * automatically shows up here with zero frontend changes.
  */
-export function mountKbThresholds(root, { call, getStoreId, onError }) {
+export function mountKbThresholds(root, { call, getStoreId, getCountryCode = null, onError }) {
   let disposed = false;
-  let countryCode = 'US';
+  const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
   let data = null;
   let saving = false;
 
@@ -157,12 +159,14 @@ export function mountKbThresholds(root, { call, getStoreId, onError }) {
   async function reload() {
     const storeId = getStoreId();
     if (!storeId || disposed) return;
+    const countryCode = activeCountry();
+    const sInfo = siteInfo(countryCode);
     el('error').hidden = true;
     try {
       const res = await call(`/ads-auth/kb/thresholds/global?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
       if (disposed) return;
       data = res;
-      el('status').textContent = `美国站 ${countryCode} · 共 ${(res.definitions || []).length} 项全站判断阈值`;
+      el('status').textContent = `${sInfo.shortLabel}（${sInfo.currency}）· 共 ${(res.definitions || []).length} 项全站判断阈值`;
       render();
     } catch (e) {
       if (!disposed) {
@@ -188,6 +192,7 @@ export function mountKbThresholds(root, { call, getStoreId, onError }) {
     el('error').hidden = true;
     el('status').textContent = '正在保存全站阈值并同步重算本周作战总表…';
     try {
+      const countryCode = activeCountry();
       const res = await call('/ads-auth/kb/thresholds/global', {
         method: 'POST',
         body: { storeId, countryCode, values },

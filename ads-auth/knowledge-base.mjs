@@ -1,6 +1,8 @@
 import { createCampaignLink } from './campaign-link.mjs';
+import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
+const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
 
 function formatKbError(err) {
   const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
@@ -76,11 +78,11 @@ function stateLabel(state) {
   return state || '—';
 }
 
-export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCampaign = null }) {
+export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = null, onError, onOpenCampaign = null }) {
   let disposed = false;
   let kbs = [];
   let selectedId = null;
-  let countryCode = 'US';
+  let countryCode = normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
   let currentWeek = '';
   let modalMode = 'create'; // 'create' | 'edit'
   let editingKb = null;
@@ -224,7 +226,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
                     <th style="width:240px">搜索词</th>
                     <th style="width:140px">保护标记</th>
                     <th class="ads-number" style="width:90px">点击</th>
-                    <th class="ads-number" style="width:110px">花费 USD</th>
+                    <th class="ads-number" style="width:110px" data-kb-waste-cost-th>花费 USD</th>
                     <th class="ads-number" style="width:90px">CPC</th>
                     <th style="width:150px">活动分布</th>
                   </tr>
@@ -302,6 +304,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
               <input type="search" class="kb-input" placeholder="按标题关键词、ASIN 或父 ASIN 搜索…" data-kb-search aria-label="搜索自家产品">
               <button type="button" class="ads-button" data-kb-search-btn>搜索</button>
             </div>
+            <div class="kb-search-row kb-manual-asin-row">
+              <input type="text" class="kb-input" maxlength="10" placeholder="新站点暂未同步出广告商品？直接输入 10 位自家 ASIN（如 B0HF37WH61）" data-kb-manual-asin aria-label="手动添加自家 ASIN">
+              <button type="button" class="ads-button" data-kb-manual-asin-add>＋ 手动添加</button>
+            </div>
             <p class="kb-warn" data-kb-hero-warn hidden>提示：主推 ASIN 超过 2 个会增加每周西柚反查点数，一般建议勾 1~2 个（不强制限制，仍可保存）。</p>
             <div class="kb-product-list" data-kb-products></div>
           </div>
@@ -347,11 +353,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
         <div class="kb-modal-body">
           <p class="ads-subtle" data-kb-margin-modal-sub></p>
           <div class="kb-margin-grid">
-            <label class="kb-field"><span>售价 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-price></label>
-            <label class="kb-field"><span>采购成本 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-cost></label>
-            <label class="kb-field"><span>头程运费 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ship></label>
-            <label class="kb-field"><span>FBA 配送费 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-fba></label>
-            <label class="kb-field"><span>平台佣金 (USD)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ref></label>
+            <label class="kb-field"><span>售价 (<span data-kb-m-cur>USD</span>)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-price></label>
+            <label class="kb-field"><span>采购成本 (<span data-kb-m-cur>USD</span>)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-cost></label>
+            <label class="kb-field"><span>头程运费 (<span data-kb-m-cur>USD</span>)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ship></label>
+            <label class="kb-field"><span>FBA 配送费 (<span data-kb-m-cur>USD</span>)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-fba></label>
+            <label class="kb-field"><span>平台佣金 (<span data-kb-m-cur>USD</span>)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-ref></label>
             <label class="kb-field"><span>其他扣减 (退货/仓储，可选)</span><input type="number" step="0.01" min="0" class="kb-input" data-kb-m-other value="0"></label>
             <label class="kb-field"><span>近 30 天总订单数 (含自然单)</span><input type="number" step="1" min="0" class="kb-input" data-kb-m-orders></label>
             <label class="kb-field"><span>父 ASIN (可选)</span><input type="text" maxlength="10" class="kb-input" data-kb-m-parent></label>
@@ -508,7 +514,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
       const parts = [p.asin, stateLabel(p.state)];
       if (p.parentAsin) parts.push(`父 ${p.parentAsin}`);
       if (p.sku && p.title) parts.push(`SKU ${p.sku}`);
-      if (p.priceAmount != null) parts.push(`${p.priceCurrency || 'USD'} ${Number(p.priceAmount).toFixed(2)}`);
+      if (p.priceAmount != null) parts.push(`${p.priceCurrency || siteInfo(countryCode).currency} ${Number(p.priceAmount).toFixed(2)}`);
       metaLine.textContent = parts.join(' · ');
       info.append(titleLine, metaLine);
 
@@ -590,7 +596,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
 
   let marginData = null;
   let editingMarginAsin = null;
-  const fmtMoney = v => (v == null ? '—' : `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+  const fmtMoney = v => (v == null ? '—' : `${currencySymbol(countryCode)}${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
   const fmtPct = v => (v == null ? '—' : `${(Number(v) * 100).toFixed(1)}%`);
   const fmtShortDate = v => (v ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' }).format(new Date(v)) : '—');
   const sourceLabel = s => (s === 'vzmore_readonly' ? 'vzmore 只读' : s === 'erp' ? 'ERP' : s === 'manual' ? '手填' : '未填');
@@ -1585,8 +1591,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
     el('content').hidden = !kb;
     if (!kb) return;
 
+    const sInfo = siteInfo(countryCode);
     el('title').textContent = kb.name;
-    el('sub').textContent = `美国站 ${countryCode} · 近 30 天广告花费 USD ${Number(kb.spend30d || 0).toFixed(2)} · ${kb.hasThisWeekUpdate ? `本周（${currentWeek}）已更新` : '本周尚未反查更新'}`;
+    el('sub').textContent = `${sInfo.shortLabel} · 近 30 天广告花费 ${sInfo.currency} ${Number(kb.spend30d || 0).toFixed(2)} · ${kb.hasThisWeekUpdate ? `本周（${currentWeek}）已更新` : '本周尚未反查更新'}`;
+    if (el('waste-cost-th')) el('waste-cost-th').textContent = `花费 ${sInfo.currency}`;
+    for (const sp of root.querySelectorAll('[data-kb-m-cur]')) sp.textContent = sInfo.currency;
     el('hero-thumb').replaceChildren(makeThumb(kb.heroThumbnail, kb.heroAsins?.[0] || kb.ownAsins?.[0]));
 
     const tags = el('tags');
@@ -1656,6 +1665,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
   async function reload() {
     const storeId = getStoreId();
     if (!storeId || disposed) return;
+    if (typeof getCountryCode === 'function') {
+      countryCode = normalizeSiteCode(getCountryCode());
+    }
+    const sInfo = siteInfo(countryCode);
+    if (el('waste-cost-th')) el('waste-cost-th').textContent = `花费 ${sInfo.currency}`;
+    for (const sp of root.querySelectorAll('[data-kb-m-cur]')) sp.textContent = sInfo.currency;
     try {
       const res = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
       if (disposed) return;
@@ -1672,6 +1687,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
   }
 
   function resetForStore() {
+    if (typeof getCountryCode === 'function') {
+      countryCode = normalizeSiteCode(getCountryCode());
+    }
     kbs = [];
     selectedId = null;
     products = [];
@@ -1695,6 +1713,43 @@ export function mountKnowledgeBase(root, { call, getStoreId, onError, onOpenCamp
     if (e.key === 'Enter') {
       e.preventDefault();
       fetchProducts(el('search').value);
+    }
+  });
+  function addManualOwnAsin() {
+    const raw = (el('manual-asin')?.value || '').trim().toUpperCase();
+    el('modal-error').hidden = true;
+    if (!OWN_ASIN_RE.test(raw)) {
+      el('modal-error').hidden = false;
+      el('modal-error').textContent = '自家 ASIN 格式需为 10 位字母或数字（例如 B0HF37WH61）。';
+      return;
+    }
+    if (!products.some(p => p.asin === raw)) {
+      products.unshift({
+        asin: raw,
+        parentAsin: null,
+        sku: null,
+        title: `手动添加 · ${raw}`,
+        imageUrl: null,
+        priceAmount: null,
+        priceCurrency: siteInfo(countryCode).currency,
+        state: 'MARGIN_ONLY',
+        occupiedByKbId: null,
+        occupiedByKbName: null,
+      });
+    }
+    selectedOwn.add(raw);
+    if (selectedHero.size === 0) selectedHero.add(raw);
+    el('manual-asin').value = '';
+    updateHeroSummaryAndAutoName();
+    renderProductsList();
+    renderCompetitorInputs();
+  }
+
+  el('manual-asin-add').addEventListener('click', addManualOwnAsin);
+  el('manual-asin').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addManualOwnAsin();
     }
   });
   el('add-comp').addEventListener('click', () => {

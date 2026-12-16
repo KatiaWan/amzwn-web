@@ -1,3 +1,5 @@
+import { currencySymbol, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+
 const STATE_LABEL = Object.freeze({
   ENABLED: '投放中',
   PAUSED: '已暂停',
@@ -92,7 +94,7 @@ function makeDeltaBadge(deltaObj, { lowerIsBetter = false } = {}) {
   return span;
 }
 
-function buildTrendSvg(dailyTrend) {
+function buildTrendSvg(dailyTrend, currencyCode = 'USD') {
   const wrap = document.createElement('div');
   wrap.className = 'cd-chart-wrap';
   if (!dailyTrend?.length) {
@@ -182,14 +184,14 @@ function buildTrendSvg(dailyTrend) {
   for (const [cx, oy, d] of linePts) {
     const dot = add('circle', { cx: cx.toFixed(1), cy: oy.toFixed(1), r: 4, fill: '#ff4d8b', stroke: '#fff', 'stroke-width': 1.5 });
     const title = document.createElementNS(ns, 'title');
-    title.textContent = `${d.date}｜订单 ${d.purchases7d}｜花费 $${Number(d.cost ?? 0).toFixed(2)}`;
+    title.textContent = `${d.date}｜订单 ${d.purchases7d}｜花费 ${currencySymbol(currencyCode)}${Number(d.cost ?? 0).toFixed(2)}`;
     dot.append(title);
   }
 
   wrap.append(svg);
   const legend = document.createElement('div');
   legend.className = 'cd-chart-legend';
-  legend.innerHTML = '<span><i class="cd-dot-cost"></i>每日花费（USD，左轴）</span><span><i class="cd-dot-order"></i>7天订单（单，右轴）</span>';
+  legend.innerHTML = `<span><i class="cd-dot-cost"></i>每日花费（${currencyCode}，左轴）</span><span><i class="cd-dot-order"></i>7天订单（单，右轴）</span>`;
   wrap.append(legend);
   return wrap;
 }
@@ -384,12 +386,12 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
     }
   }
 
-  function renderKpis(metrics, prev, delta) {
+  function renderKpis(metrics, prev, delta, currencyCode = 'USD') {
     const wrap = el('kpis');
     wrap.replaceChildren();
     const cards = [
-      { label: '花费 USD', value: moneyFmt(metrics.cost), prev: `上期 ${moneyFmt(prev.cost)}`, delta: delta.cost, lowerIsBetter: true },
-      { label: '7天销售额 USD', value: moneyFmt(metrics.sales7d), prev: `上期 ${moneyFmt(prev.sales7d)}`, delta: delta.sales7d, lowerIsBetter: false },
+      { label: `花费 ${currencyCode}`, value: moneyFmt(metrics.cost), prev: `上期 ${moneyFmt(prev.cost)}`, delta: delta.cost, lowerIsBetter: true },
+      { label: `7天销售额 ${currencyCode}`, value: moneyFmt(metrics.sales7d), prev: `上期 ${moneyFmt(prev.sales7d)}`, delta: delta.sales7d, lowerIsBetter: false },
       { label: '7天订单', value: intFmt(metrics.purchases7d), prev: `上期 ${intFmt(prev.purchases7d)}`, delta: delta.purchases7d, lowerIsBetter: false },
       { label: 'ACoS', value: pctFmt(metrics.acos), prev: `上期 ${pctFmt(prev.acos)}`, delta: delta.acos, lowerIsBetter: true },
       { label: '点击 / CTR', value: `${intFmt(metrics.clicks)} · ${pctFmt(metrics.ctr)}`, prev: `上期点击 ${intFmt(prev.clicks)}`, delta: delta.clicks, lowerIsBetter: false },
@@ -535,9 +537,10 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
       el('today-warn').hidden = !dr?.includesToday;
       el('period-hint').textContent = `本期 ${dr.startDate} ~ ${dr.endDate} ｜ 对比上期 ${dr.previousStartDate} ~ ${dr.previousEndDate}`;
 
-      renderKpis(data.metrics, data.previousMetrics, data.delta);
+      const cur = data.marketplace?.currencyCode || siteInfo(countryCode).currency;
+      renderKpis(data.metrics, data.previousMetrics, data.delta, cur);
 
-      el('trend').replaceChildren(buildTrendSvg(data.dailyTrend));
+      el('trend').replaceChildren(buildTrendSvg(data.dailyTrend, cur));
 
       // 1. Placements
       el('count-placements').textContent = `共 ${data.placements.length} 个位置`;

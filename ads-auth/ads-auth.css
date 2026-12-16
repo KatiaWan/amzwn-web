@@ -334,3 +334,10 @@
 #ads-workbench .kb-camp-mini-table th,#ads-workbench .kb-camp-mini-table td{padding:6px 8px;border-bottom:1px solid #eef2f6;font-size:12.5px}
 #ads-workbench .kb-waste-table{width:100%;border-collapse:collapse;table-layout:fixed;min-width:740px}
 #ads-workbench .kb-waste-table th,#ads-workbench .kb-waste-table td{padding:8px;border-bottom:1px solid #e7edf3;vertical-align:middle;word-break:break-word;font-size:13px}
+
+/* Multi-site binding chips & manual ASIN row */
+.ads-row label { max-width: 100%; }
+.ads-row select { max-width: 100%; min-width: 0; }
+.kb-site-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 8px; }
+.kb-site-chip { padding: 4px 10px; font-size: 12px; }
+.kb-manual-asin-row { margin-top: 6px; }

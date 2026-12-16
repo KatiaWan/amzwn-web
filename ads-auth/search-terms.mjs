@@ -1,4 +1,5 @@
 import { createCampaignLink } from './campaign-link.mjs';
+import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 
 const MATCH_LABELS = {
   EXACT: '精准 EXACT',
@@ -22,7 +23,9 @@ const fmtSignedMoney = (a, b) => {
   return `${d > 0 ? '+' : ''}${d.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, onError, onOpenCampaign = null }) {
+export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, getCountryCode = null, onError, onOpenCampaign = null }) {
+  const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
+  const activeCurrency = () => state.lastMeta?.currency || siteInfo(activeCountry()).currency;
   const state = {
     startDate: '',
     endDate: '',
@@ -54,7 +57,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       <div class="ads-row st-header-row">
         <div>
           <h2>搜索词分析看板</h2>
-          <p class="ads-subtle" data-st-scope>选择店铺后自动加载美国站 SP 搜索词与推广商品对照。</p>
+          <p class="ads-subtle" data-st-scope>选择店铺与站点后自动加载 SP 搜索词与推广商品对照。</p>
         </div>
         <div class="ads-row">
           <button class="ads-button" type="button" data-st-reset>重置筛选</button>
@@ -73,8 +76,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
                 <th class="ads-number">天数 / 行数</th>
                 <th class="ads-number">曝光</th>
                 <th class="ads-number">点击</th>
-                <th class="ads-number">花费 USD</th>
-                <th class="ads-number">7天销售额 USD</th>
+                <th class="ads-number" data-st-rec-cost>花费</th>
+                <th class="ads-number" data-st-rec-sales>7天销售额</th>
                 <th class="ads-number">7天订单</th>
               </tr>
             </thead>
@@ -167,8 +170,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
               <th>匹配 / 投放数</th>
               <th class="ads-number">曝光</th>
               <th class="ads-number">点击</th>
-              <th class="ads-number">花费 USD</th>
-              <th class="ads-number">7天销售 USD</th>
+              <th class="ads-number" data-st-th-cost>花费</th>
+              <th class="ads-number" data-st-th-sales>7天销售</th>
               <th class="ads-number">7天订单</th>
               <th class="ads-number">CTR</th>
               <th class="ads-number">CPC</th>
@@ -226,7 +229,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
   function buildParams({ includePaging = true } = {}) {
     const storeId = getStoreId();
-    const p = new URLSearchParams({ storeId });
+    const p = new URLSearchParams({ storeId, countryCode: activeCountry() });
     if (state.startDate) p.set('startDate', state.startDate);
     if (state.endDate) p.set('endDate', state.endDate);
     if (state.trafficType !== 'all') p.set('trafficType', state.trafficType);
@@ -245,15 +248,16 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     return p;
   }
 
-  function renderCards(summary) {
+  function renderCards(summary, currencyCode = activeCurrency()) {
     const wrap = el('cards');
     wrap.replaceChildren();
     if (!summary) return;
+    const sym = currencySymbol(currencyCode);
     const items = [
       ['匹配搜索词', fmtInt(summary.termCount), `明细行 ${fmtInt(summary.rowCount)}`],
       ['曝光 / 点击', `${fmtInt(summary.impressions)} / ${fmtInt(summary.clicks)}`, `CTR ${fmtPct(summary.ctr)}`],
-      ['总花费 USD', `$${fmtMoney(summary.cost)}`, `CPC ${summary.cpc == null ? '—' : '$' + fmtMoney(summary.cpc)}`],
-      ['7天销售额 USD', `$${fmtMoney(summary.sales7d)}`, `ROAS ${fmtRatio(summary.roas)}`],
+      [`总花费 ${currencyCode}`, `${sym}${fmtMoney(summary.cost)}`, `CPC ${summary.cpc == null ? '—' : sym + fmtMoney(summary.cpc)}`],
+      [`7天销售额 ${currencyCode}`, `${sym}${fmtMoney(summary.sales7d)}`, `ROAS ${fmtRatio(summary.roas)}`],
       ['7天订单 / 销量', `${fmtInt(summary.purchases7d)} / ${fmtInt(summary.unitsSold7d)}`, `转化率 ${fmtPct(summary.cvr)}`],
       ['ACOS', fmtPct(summary.acos), '按合计分子分母重算'],
     ];
@@ -349,12 +353,14 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
     const kpis = el('drawer-kpis');
     kpis.replaceChildren();
+    const cur = breakdown?.currency || activeCurrency();
+    const sym = currencySymbol(cur);
     const zeroOrder = Number(termObj.purchases7d || 0) === 0 && Number(termObj.cost || 0) > 0;
     const metrics = [
       ['曝光', fmtInt(termObj.impressions), ''],
       ['点击 / CTR', `${fmtInt(termObj.clicks)} (${fmtPct(termObj.ctr)})`, ''],
-      ['花费 USD', `$${fmtMoney(termObj.cost)}`, ''],
-      ['7天销售 USD', `$${fmtMoney(termObj.sales7d)}`, ''],
+      [`花费 ${cur}`, `${sym}${fmtMoney(termObj.cost)}`, ''],
+      [`7天销售 ${cur}`, `${sym}${fmtMoney(termObj.sales7d)}`, ''],
       ['7天订单', fmtInt(termObj.purchases7d), zeroOrder ? 'is-attn' : ''],
       ['ACOS', fmtPct(termObj.acos), zeroOrder ? 'is-attn' : (termObj.acos != null && Number(termObj.acos) <= 0.25 ? 'is-ok' : '')],
     ];
@@ -448,7 +454,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     } else {
       const dTable = document.createElement('table');
       dTable.className = 'st-sub-table st-drawer-table st-drawer-daily';
-      dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 USD</th><th class="ads-number">7天销售 USD</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
+      const dCur = breakdown?.currency || activeCurrency();
+      dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 ${dCur}</th><th class="ads-number">7天销售 ${dCur}</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
       const dBody = document.createElement('tbody');
       if (!breakdown.daily.length) {
         const tr = document.createElement('tr');
@@ -500,7 +507,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     el('drawer').hidden = false;
     syncActiveRowHighlight();
 
-    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${termObj.searchTermNorm}`;
+    const cc = activeCountry();
+    const cacheKey = `${getStoreId()}|${cc}|${state.startDate}|${state.endDate}|${termObj.searchTermNorm}`;
     if (state.breakdownCache.has(cacheKey)) {
       const cached = state.breakdownCache.get(cacheKey);
       renderDrawerHeader(termObj, cached);
@@ -517,7 +525,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     body.append(loading);
 
     try {
-      const p = new URLSearchParams({ storeId: getStoreId(), termNorm: termObj.searchTermNorm });
+      const p = new URLSearchParams({ storeId: getStoreId(), countryCode: cc, termNorm: termObj.searchTermNorm });
       if (state.startDate) p.set('startDate', state.startDate);
       if (state.endDate) p.set('endDate', state.endDate);
       const data = await call(`/ads-auth/search-terms/breakdown?${p.toString()}`);
@@ -636,15 +644,22 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         if (!state.startDate) { state.startDate = applied.startDate; el('start').value = applied.startDate; }
         if (!state.endDate) { state.endDate = applied.endDate; el('end').value = applied.endDate; }
       }
+      const cc = activeCountry();
+      const sInfo = siteInfo(cc);
+      const cur = data.meta.currency || sInfo.currency;
+      if (el('th-cost')) el('th-cost').textContent = `花费 ${cur}`;
+      if (el('th-sales')) el('th-sales').textContent = `7天销售 ${cur}`;
+      if (el('rec-cost')) el('rec-cost').textContent = `花费 ${cur}`;
+      if (el('rec-sales')) el('rec-sales').textContent = `7天销售额 ${cur}`;
       if (avail) {
         el('start').min = avail.minDate; el('start').max = avail.maxDate;
         el('end').min = avail.minDate; el('end').max = avail.maxDate;
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · 美国 US · ${data.meta.currency} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
+        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${sInfo.shortLabel} · ${cur} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
       } else {
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · 暂无已入库的搜索词日报。`;
+        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${sInfo.shortLabel} · 暂无已入库的搜索词日报。`;
       }
       renderAsinOptions(data.facets.asins);
-      renderCards(data.summary);
+      renderCards(data.summary, cur);
       renderReconcile(data.meta.reconciliation);
       renderTable(data.terms);
 
@@ -691,18 +706,18 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   for (const tabBtn of container.querySelectorAll('[data-st-dtab]')) {
     tabBtn.addEventListener('click', () => {
       state.drawerTab = tabBtn.dataset.stDtab;
-      const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+      const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
       if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
     });
   }
   el('drawer-q').addEventListener('input', e => {
     state.drawerQuery = e.target.value;
-    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
     if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
   });
   el('drawer-status').addEventListener('change', e => {
     state.drawerStatus = e.target.value;
-    const cacheKey = `${getStoreId()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
     if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
   });
   document.addEventListener('keydown', e => {
