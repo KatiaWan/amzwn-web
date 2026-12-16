@@ -1,5 +1,16 @@
 import { mountAdsWorkbench } from './workbench.mjs';
 
+const ALLOWED_TABS = new Set(['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'kb-thresholds']);
+
+function initialTabFromUrl() {
+  try {
+    const tab = new URLSearchParams(window.location.search).get('tab');
+    return tab && ALLOWED_TABS.has(tab) ? tab : 'overview';
+  } catch (_) {
+    return 'overview';
+  }
+}
+
 const getSession = () => window.AMZWN?.currentSession?.() ?? Promise.resolve(null);
 const refreshSession = async () => {
   if (typeof window.AMZWN?.refreshSession === 'function') {
@@ -27,5 +38,6 @@ if (!initialSession?.access_token) {
     getSession,
     refreshSession,
     onUnauthenticated: redirectToLogin,
+    initialTab: initialTabFromUrl(),
   });
 }

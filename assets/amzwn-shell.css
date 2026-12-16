@@ -1,0 +1,849 @@
+/* ============================================================================
+   AMZWN 万能工作台 · 第 1 步共享壳层与全站视觉统一（三家融合定稿 · Claude 深松绿主调）
+   适用范围：/index.html、/reset-password/、/tool/、/report/、/ads-auth/
+   设计原则：
+   1. 100% 沿用 Claude 主色调与双专色护栏：
+      - 画布 #f1f2ef、纯白工作面 #ffffff、品牌深墨松绿 #173a39
+      - 玫红 #d63d6c 仅标「轮到你了 / 烧钱 / 倒挂 / 失败阻断」
+      - 琥珀金 #9a5d12 / #fbf1e1 仅标「会花钱的计费授权节点」
+   2. 零破坏既有业务逻辑与 DOM ID 契约（纯样式覆盖 + 渐进增强壳层）
+   3. 100% 离线零外部 CDN 依赖；支持 360px–1440px 零横向溢出与 @media print
+   ============================================================================ */
+
+:root {
+  /* 融合新 Token */
+  --amz-bg: #f1f2ef;
+  --amz-panel: #ffffff;
+  --amz-panel-2: #f7f8f6;
+  --amz-panel-3: #eef0ec;
+  --amz-ink: #17201e;
+  --amz-sub: #56605c;
+  --amz-faint: #8b9390;
+  --amz-line: #e0e3de;
+  --amz-line-2: #cfd4ce;
+  --amz-brand: #173a39;
+  --amz-brand-hover: #0f2a29;
+  --amz-brand-soft: #e2ebe9;
+  --amz-brand-line: #c6d8d4;
+  --amz-attn: #d63d6c;
+  --amz-attn-soft: #fbe7ee;
+  --amz-attn-line: #f3c4d3;
+  --amz-money: #9a5d12;
+  --amz-money-hover: #7f4c0d;
+  --amz-money-soft: #fbf1e1;
+  --amz-money-line: #ecd3a8;
+  --amz-ok: #2a7f53;
+  --amz-ok-soft: #e2f1e8;
+  --amz-ok-line: #c5e3d1;
+  --amz-warn: #a76a00;
+  --amz-warn-soft: #fdf3dc;
+  --amz-warn-line: #f0dba8;
+  --amz-run: #5a48bb;
+  --amz-run-soft: #ebe8f9;
+  --amz-bad: #b8372f;
+  --amz-bad-soft: #fbe8e5;
+  --amz-bad-line: #f0c9c4;
+  --amz-side-w: 224px;
+  --amz-top-h: 54px;
+  --amz-cell-py: 9px;
+  --amz-sans: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+  --amz-mono: "JetBrains Mono", "Cascadia Code", Consolas, "SFMono-Regular", monospace;
+
+  /* 同步覆写旧版 styles.css / ads-auth.css 变量，全站无缝退去奶油黄与荧光撞色 */
+  --ink: var(--amz-ink);
+  --body: var(--amz-sub);
+  --muted: var(--amz-faint);
+  --hairline: var(--amz-line);
+  --canvas: var(--amz-bg);
+  --surface: var(--amz-panel-2);
+  --pink: var(--amz-attn);
+  --teal: var(--amz-brand);
+  --lavender: var(--amz-brand-soft);
+  --peach: var(--amz-money-soft);
+  --ochre: var(--amz-money);
+  --mint: var(--amz-ok-soft);
+  --success: var(--amz-ok);
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 12px;
+  --shadow-soft: 0 1px 2px rgba(23, 32, 30, 0.04);
+  font-family: var(--amz-sans);
+  color: var(--amz-ink);
+  background: var(--amz-bg);
+}
+
+html.amz-collapsed { --amz-side-w: 62px; }
+html.amz-compact { --amz-cell-py: 6px; }
+
+html, body {
+  background: var(--amz-bg) !important;
+  color: var(--amz-ink);
+  font-family: var(--amz-sans);
+}
+
+/* 彻底清除旧版漂浮粉紫背景球与歪斜便签装饰 */
+.page-glow,
+#ads-workbench::before,
+#ads-workbench::after,
+#ads-workbench .st-header-row h2::before,
+#ads-workbench .am-header-row h2::before {
+  display: none !important;
+  content: none !important;
+}
+
+.wordmark__spark {
+  transform: none !important;
+  background: var(--amz-brand) !important;
+  border-radius: 8px !important;
+  width: 28px !important;
+  height: 28px !important;
+  padding: 5px !important;
+  gap: 2px !important;
+}
+.wordmark__spark i { background: #ff6b98 !important; }
+.wordmark__spark i:nth-child(2) { background: #e8b94a !important; }
+.wordmark__spark i:nth-child(3) { background: #a4d4c5 !important; border-radius: 4px !important; }
+
+:focus-visible {
+  outline: 2px solid var(--amz-brand) !important;
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   1. 共享可折叠侧栏 + 54px 超薄顶栏壳层（由 amzwn-shell.mjs 渐进增强挂载）
+   ============================================================================ */
+body.amz-has-shell {
+  margin: 0;
+  min-height: 100dvh;
+}
+body.amz-has-shell > .site-header {
+  display: none !important;
+}
+
+.amz-shell {
+  display: grid;
+  grid-template-columns: var(--amz-side-w) minmax(0, 1fr);
+  min-height: 100dvh;
+  transition: grid-template-columns 160ms ease;
+}
+
+.amz-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--amz-panel);
+  border-right: 1px solid var(--amz-line);
+  padding: 12px 9px 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  z-index: 35;
+}
+
+.amz-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px 12px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--amz-line);
+  text-decoration: none;
+  color: var(--amz-ink);
+}
+.amz-brand-copy { min-width: 0; overflow: hidden; }
+.amz-brand-copy strong { display: block; font-size: 14.5px; font-weight: 750; letter-spacing: 0.05em; line-height: 1.2; }
+.amz-brand-copy span { display: block; font-size: 11px; color: var(--amz-faint); white-space: nowrap; }
+
+.amz-nav-sec { margin-top: 12px; }
+.amz-nav-sec__t { padding: 0 9px 5px; font-size: 11px; font-weight: 700; color: var(--amz-faint); white-space: nowrap; }
+.amz-nav-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.amz-nav-a {
+  position: relative;
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  text-decoration: none;
+  color: var(--amz-sub);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+.amz-nav-a svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.amz-nav-a:hover { background: var(--amz-panel-2); color: var(--amz-ink); }
+.amz-nav-a[aria-current="page"] { background: var(--amz-brand-soft); color: var(--amz-brand); }
+.amz-nav-tag {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--amz-panel-3);
+  color: var(--amz-sub);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.amz-side-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--amz-line);
+}
+.amz-health {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--amz-panel-2);
+  border: 1px solid var(--amz-line);
+  font-size: 12px;
+  color: var(--amz-sub);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.amz-health i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amz-ok);
+  box-shadow: 0 0 0 3px var(--amz-ok-soft);
+  flex: 0 0 7px;
+}
+
+html.amz-collapsed .amz-brand-copy,
+html.amz-collapsed .amz-nav-sec__t,
+html.amz-collapsed .amz-nav-a span,
+html.amz-collapsed .amz-nav-tag,
+html.amz-collapsed .amz-health span {
+  display: none;
+}
+html.amz-collapsed .amz-nav-a { justify-content: center; padding: 7px; }
+html.amz-collapsed .amz-brand { justify-content: center; padding-inline: 0; }
+html.amz-collapsed .amz-health { justify-content: center; padding: 8px 0; }
+
+.amz-workspace {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.amz-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  min-height: var(--amz-top-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 20px;
+  background: var(--amz-panel);
+  border-bottom: 1px solid var(--amz-line);
+}
+.amz-top-l, .amz-top-r { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.amz-icon-btn {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--amz-line);
+  border-radius: 8px;
+  background: var(--amz-panel);
+  color: var(--amz-sub);
+  cursor: pointer;
+}
+.amz-icon-btn:hover { background: var(--amz-panel-2); color: var(--amz-ink); border-color: var(--amz-line-2); }
+.amz-crumb { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--amz-faint); min-width: 0; }
+.amz-crumb strong { color: var(--amz-ink); font-size: 14.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.amz-util-btn {
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
+  border: 1px solid var(--amz-line-2);
+  border-radius: 8px;
+  background: var(--amz-panel);
+  color: var(--amz-sub);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.amz-util-btn:hover { background: var(--amz-panel-2); color: var(--amz-ink); border-color: var(--amz-sub); }
+.amz-util-btn[aria-pressed="true"] { background: var(--amz-brand-soft); color: var(--amz-brand); border-color: var(--amz-brand-line); }
+
+/* 抽屉与命令面板 */
+.amz-scrim { position: fixed; inset: 0; background: rgba(20, 26, 24, 0.42); z-index: 80; }
+.amz-cmd-bg { position: fixed; inset: 0; z-index: 95; background: rgba(20, 26, 24, 0.48); display: grid; place-items: center; padding: 16px; }
+.amz-cmd-box { width: min(560px, 100%); max-height: 80dvh; background: var(--amz-panel); border: 1px solid var(--amz-line); border-radius: 14px; box-shadow: 0 20px 56px rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; overflow: hidden; }
+.amz-cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--amz-line); }
+.amz-cmd-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+.amz-cmd-body { padding: 14px 16px; display: grid; gap: 10px; overflow-y: auto; }
+.amz-cmd-input { width: 100%; height: 38px; border: 1px solid var(--amz-line-2); border-radius: 8px; padding: 0 12px; font-size: 13.5px; background: var(--amz-panel); }
+.amz-cmd-list { display: grid; gap: 3px; max-height: 48dvh; overflow-y: auto; }
+.amz-cmd-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--amz-ink); text-align: left; text-decoration: none; font-size: 13.5px; cursor: pointer; }
+.amz-cmd-item:hover { background: var(--amz-brand-soft); border-color: var(--amz-brand-line); color: var(--amz-brand); }
+.amz-cmd-item small { color: var(--amz-faint); font-size: 12px; }
+
+/* ============================================================================
+   2. 登录页 & 重置密码页（去霓虹撞色卡片，回归冷静深松绿）
+   ============================================================================ */
+.site-header {
+  border-bottom: 1px solid var(--amz-line) !important;
+  background: transparent;
+}
+.header-note {
+  background: var(--amz-panel) !important;
+  border-color: var(--amz-line) !important;
+  color: var(--amz-sub) !important;
+}
+.intro-panel h1 {
+  font-size: clamp(32px, 4.2vw, 48px) !important;
+  font-weight: 700 !important;
+  line-height: 1.16 !important;
+  letter-spacing: -0.025em !important;
+}
+.intro-copy {
+  font-size: 15px !important;
+  color: var(--amz-sub) !important;
+  margin: 18px 0 24px !important;
+}
+.feature-card {
+  min-height: 136px !important;
+  padding: 18px !important;
+  border-radius: 12px !important;
+  border: 1px solid var(--amz-line) !important;
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+}
+.feature-card--pink { border-top: 3px solid var(--amz-brand) !important; }
+.feature-card--lavender { border-top: 3px solid var(--amz-ok) !important; }
+.feature-card--ochre { border-top: 3px solid var(--amz-money) !important; }
+.feature-card__number {
+  width: 28px !important;
+  height: 28px !important;
+  border-radius: 7px !important;
+  border-color: var(--amz-brand-line) !important;
+  background: var(--amz-brand-soft) !important;
+  color: var(--amz-brand) !important;
+}
+.feature-card h2 { margin: 14px 0 4px !important; font-size: 15.5px !important; color: var(--amz-ink) !important; }
+.feature-card p { color: var(--amz-sub) !important; opacity: 1 !important; font-size: 13px !important; }
+
+.auth-card {
+  border-radius: 16px !important;
+  border: 1px solid var(--amz-line) !important;
+  background: var(--amz-panel) !important;
+  box-shadow: 0 12px 32px rgba(23, 32, 30, 0.06) !important;
+  backdrop-filter: none !important;
+}
+.auth-heading h2, .recovery-heading h1 {
+  font-size: 22px !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.015em !important;
+}
+.primary-button {
+  min-height: 40px !important;
+  border-radius: 8px !important;
+  background: var(--amz-brand) !important;
+  color: #ffffff !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+}
+.primary-button:hover:not(:disabled) { background: var(--amz-brand-hover) !important; }
+.button-arrow {
+  width: 24px !important;
+  height: 24px !important;
+  background: rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff !important;
+  font-size: 13px !important;
+}
+.privacy-note {
+  background: var(--amz-panel-2) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 10px !important;
+}
+.privacy-note__icon {
+  background: var(--amz-ok-soft) !important;
+  color: var(--amz-ok) !important;
+}
+
+/* ============================================================================
+   3. /tool/ 工作台统一视觉降噪 + M3/M4 恢复清晰排版与琥珀计费专色
+   ============================================================================ */
+.tool-shell {
+  width: min(1240px, calc(100% - 32px)) !important;
+  padding: 22px 0 56px !important;
+}
+.workspace-heading {
+  margin-bottom: 18px !important;
+  gap: 16px !important;
+  align-items: center !important;
+}
+.workspace-heading h1 {
+  font-size: 22px !important;
+  font-weight: 700 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.015em !important;
+}
+.workspace-heading h1 br { display: none; }
+.workspace-note {
+  transform: none !important;
+  background: var(--amz-panel) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 10px !important;
+  padding: 10px 14px !important;
+  min-width: 0 !important;
+  gap: 4px !important;
+}
+.workspace-note span { color: var(--amz-sub) !important; }
+.workspace-note .security-status {
+  background: var(--amz-panel-2) !important;
+  border-color: var(--amz-line) !important;
+}
+.workspace-note .security-status[data-state="verified"] {
+  background: var(--amz-ok-soft) !important;
+  color: var(--amz-ok) !important;
+  border-color: var(--amz-ok-line) !important;
+}
+.workspace-note .security-status[data-state="failed"] {
+  background: var(--amz-bad-soft) !important;
+  color: var(--amz-bad) !important;
+  border-color: var(--amz-bad-line) !important;
+}
+
+.submit-card,
+.task-list {
+  background: var(--amz-panel) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 1px 2px rgba(23, 32, 30, 0.04) !important;
+}
+.submit-card { padding: 20px 22px !important; }
+.submit-card__intro h2 { font-size: 17px !important; font-weight: 700 !important; letter-spacing: 0 !important; }
+.submit-card__intro p { font-size: 13px !important; color: var(--amz-sub) !important; }
+.section-number {
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: 8px !important;
+  background: var(--amz-brand-soft) !important;
+  color: var(--amz-brand) !important;
+  font-size: 12px !important;
+  font-family: var(--amz-mono);
+}
+.section-number--lavender {
+  background: var(--amz-panel-3) !important;
+  color: var(--amz-ink) !important;
+}
+.module4-number {
+  background: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+
+/* 输入框回归 40px 舒适高度，告别 86px 巨无霸 */
+.field input,
+.field--large input,
+.competitor-field-row input,
+.module3-existing-form select,
+.module3-media-grid select,
+.module4-start-row select {
+  height: 40px !important;
+  min-height: 40px !important;
+  padding: 0 12px !important;
+  border: 1px solid var(--amz-line-2) !important;
+  border-radius: 8px !important;
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.01em !important;
+}
+.field--large input { font-family: var(--amz-mono); font-weight: 650 !important; }
+.field input:focus,
+.module3-existing-form select:focus,
+.module3-media-grid select:focus,
+.module4-start-row select:focus {
+  border-color: var(--amz-brand) !important;
+  box-shadow: 0 0 0 3px var(--amz-brand-soft) !important;
+  outline: none !important;
+}
+
+.module3-path-tabs {
+  padding: 3px !important;
+  border-radius: 9px !important;
+  background: var(--amz-panel-3) !important;
+  border: 1px solid var(--amz-line) !important;
+  margin-top: 16px !important;
+}
+.module3-path-tab {
+  min-height: 34px !important;
+  border-radius: 7px !important;
+  font-size: 13px !important;
+}
+.module3-path-tab.is-active {
+  border-color: transparent !important;
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08) !important;
+}
+
+.file-drop {
+  min-height: 66px !important;
+  padding: 12px 14px !important;
+  border-radius: 10px !important;
+  border-color: var(--amz-line-2) !important;
+  background: var(--amz-panel-2) !important;
+}
+.file-drop:hover, .file-drop.is-dragging {
+  border-color: var(--amz-brand) !important;
+  background: var(--amz-brand-soft) !important;
+  transform: none !important;
+}
+.file-drop.has-file {
+  border-color: var(--amz-ok) !important;
+  background: var(--amz-ok-soft) !important;
+}
+.file-drop__icon {
+  width: 36px !important;
+  height: 36px !important;
+  border-radius: 8px !important;
+  background: var(--amz-brand) !important;
+  font-size: 17px !important;
+}
+.file-drop__action {
+  border: 1px solid var(--amz-line-2);
+  border-radius: 7px !important;
+  padding: 5px 10px !important;
+}
+
+.secondary-button,
+.text-button {
+  min-height: 34px !important;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--amz-line-2) !important;
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+}
+.secondary-button:hover:not(:disabled),
+.text-button:hover:not(:disabled) {
+  background: var(--amz-panel-2) !important;
+  border-color: var(--amz-sub) !important;
+}
+
+/* 琥珀金计费安全专色（M3/M4 凡会触发真实扣费的按钮与确认块） */
+#module3-authorize-paid:not(:disabled),
+#module4-generate-questions:not(:disabled),
+#module4-authorize:not(:disabled) {
+  background: var(--amz-money) !important;
+  border-color: var(--amz-money) !important;
+  color: #ffffff !important;
+}
+#module3-authorize-paid:hover:not(:disabled),
+#module4-generate-questions:hover:not(:disabled),
+#module4-authorize:hover:not(:disabled) {
+  background: var(--amz-money-hover) !important;
+}
+
+/* 补齐并统一模块 4 样式（彻底修复旧版样式缺失与色系打架） */
+.module4-card { margin-top: 16px; }
+.module4-quick-nav {
+  position: sticky;
+  top: calc(var(--amz-top-h) + 8px);
+  z-index: 15;
+  display: flex;
+  gap: 6px;
+  margin: 16px 0 8px;
+  padding: 6px;
+  overflow-x: auto;
+  border: 1px solid var(--amz-line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.96);
+}
+.module4-quick-nav a {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: var(--amz-sub);
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.module4-quick-nav a:hover { color: var(--amz-brand); background: var(--amz-brand-soft); }
+.module4-section { padding: 20px 0; border-top: 1px solid var(--amz-line); scroll-margin-top: 120px; }
+.module4-section:first-of-type { border-top: 0; }
+.module4-section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
+.module4-section-heading > div { display: flex; align-items: center; gap: 8px; }
+.module4-section-heading > div > span {
+  display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px;
+  background: var(--amz-brand-soft); color: var(--amz-brand); font-size: 11px; font-weight: 750; font-family: var(--amz-mono);
+}
+.module4-section-heading h3 { margin: 0; font-size: 16px; font-weight: 700; }
+.module4-section-heading p { margin: 2px 0 0; color: var(--amz-sub); font-size: 12.5px; }
+.module4-start-row { display: grid; grid-template-columns: minmax(240px, 1fr) auto auto; gap: 8px; align-items: end; }
+.module4-prerequisites { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.module4-prerequisite { padding: 11px 13px; border: 1px solid var(--amz-ok-line); border-radius: 10px; background: var(--amz-ok-soft); }
+.module4-prerequisite.is-blocked { border-color: var(--amz-bad-line); background: var(--amz-bad-soft); }
+.module4-fee-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 1px;
+  background: var(--amz-money-line);
+  border: 1px solid var(--amz-money-line);
+  border-radius: 10px;
+  overflow: hidden;
+  margin: 0 0 12px;
+}
+.module4-fee-grid div { padding: 10px 13px; background: var(--amz-money-soft); }
+.module4-fee-grid dt { color: var(--amz-money); font-size: 11.5px; font-weight: 600; }
+.module4-fee-grid dd { margin: 3px 0 0; font-family: var(--amz-mono); font-weight: 700; color: var(--amz-ink); }
+.module4-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border: 1px solid var(--amz-money-line);
+  border-radius: 10px;
+  background: var(--amz-money-soft);
+  color: var(--amz-money);
+  font-size: 13px;
+  font-weight: 600;
+}
+.module4-check input { margin-top: 3px; accent-color: var(--amz-money); }
+.module4-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.module4-notice { padding: 10px 13px; border: 1px solid var(--amz-warn-line); border-radius: 10px; background: var(--amz-warn-soft); color: #6c4a00; font-size: 12.5px; }
+.module4-question-list, .module4-fact-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-top: 10px; }
+.module4-question-row, .module4-fact { padding: 11px; border: 1px solid var(--amz-line); border-radius: 10px; background: var(--amz-panel-2); }
+.module4-progress-card { padding: 14px 16px; border: 1px solid var(--amz-line); border-radius: 10px; background: var(--amz-panel-2); }
+
+.task-item {
+  min-height: 68px !important;
+  padding: 12px 18px !important;
+  border-bottom: 1px solid var(--amz-line) !important;
+}
+.task-action span {
+  background: var(--amz-brand-soft) !important;
+  color: var(--amz-brand) !important;
+}
+
+/* ============================================================================
+   4. /ads-auth/ 全面统一（去彩虹糖 KPI + 统一第 22 期知识库蓝灰为深松绿）
+   ============================================================================ */
+#ads-workbench {
+  color: var(--amz-ink) !important;
+  gap: 16px !important;
+  max-width: 1360px !important;
+  width: 100%;
+  padding: 20px clamp(16px, 2.4vw, 28px) 56px !important;
+}
+#ads-workbench h1 {
+  font-size: 21px !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.015em !important;
+  line-height: 1.3 !important;
+}
+#ads-workbench h2 { font-size: 16px !important; font-weight: 700 !important; }
+#ads-workbench .ads-banner {
+  transform: none !important;
+  background: var(--amz-brand-soft) !important;
+  border: 1px solid var(--amz-brand-line) !important;
+  color: var(--amz-brand) !important;
+  border-radius: 10px !important;
+  font-size: 13px !important;
+}
+#ads-workbench .ads-error {
+  border-left: 3px solid var(--amz-bad) !important;
+  background: var(--amz-bad-soft) !important;
+  color: var(--amz-bad) !important;
+  border-radius: 8px !important;
+}
+#ads-workbench .ads-panel {
+  background: var(--amz-panel) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  padding: 18px 20px !important;
+  box-shadow: 0 1px 2px rgba(23, 32, 30, 0.04) !important;
+}
+#ads-workbench .ads-tabs {
+  background: var(--amz-panel-3) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 9px !important;
+  padding: 3px !important;
+}
+#ads-workbench .ads-tab {
+  min-height: 32px !important;
+  padding: 5px 13px !important;
+  border-radius: 7px !important;
+  font-size: 13px !important;
+  color: var(--amz-sub) !important;
+}
+#ads-workbench .ads-tab-active {
+  background: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+#ads-workbench .ads-button {
+  min-height: 34px !important;
+  padding: 0 13px !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--amz-line-2) !important;
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+  font-size: 13px !important;
+}
+#ads-workbench .ads-button:hover:not(:disabled) {
+  background: var(--amz-panel-2) !important;
+  border-color: var(--amz-sub) !important;
+}
+#ads-workbench .ads-primary {
+  background: var(--amz-brand) !important;
+  border-color: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+#ads-workbench .ads-primary:hover:not(:disabled) {
+  background: var(--amz-brand-hover) !important;
+}
+#ads-workbench select,
+#ads-workbench input[type=date],
+#ads-workbench input[type=search],
+#ads-workbench input[type=number] {
+  min-height: 34px !important;
+  border-radius: 8px !important;
+  border-color: var(--amz-line-2) !important;
+  background: var(--amz-panel) !important;
+  font-size: 13px !important;
+}
+#ads-workbench .ads-table-wrap {
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 10px !important;
+}
+#ads-workbench th, #ads-workbench td {
+  padding: var(--amz-cell-py) 12px !important;
+  border-bottom-color: var(--amz-line) !important;
+}
+#ads-workbench thead th {
+  background: var(--amz-panel-2) !important;
+  color: var(--amz-sub) !important;
+  font-size: 12px !important;
+}
+
+/* 彻底消灭搜索词看板 6 色彩虹糖 KPI 卡 → Claude 1px 拼接冷静数据条 */
+#ads-workbench .st-cards {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr)) !important;
+  gap: 1px !important;
+  background: var(--amz-line) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 12px !important;
+  overflow: hidden !important;
+}
+#ads-workbench .st-card,
+#ads-workbench .st-card:nth-child(n) {
+  background: var(--amz-panel) !important;
+  color: var(--amz-ink) !important;
+  border-radius: 0 !important;
+  padding: 13px 16px !important;
+}
+#ads-workbench .st-card-label { color: var(--amz-sub) !important; opacity: 1 !important; font-size: 12px !important; }
+#ads-workbench .st-card-value { color: var(--amz-ink) !important; font-size: 21px !important; font-family: var(--amz-mono); }
+#ads-workbench .st-card-sub { color: var(--amz-faint) !important; opacity: 1 !important; }
+#ads-workbench .st-note {
+  background: var(--amz-panel-2) !important;
+  border: 1px solid var(--amz-line) !important;
+  border-radius: 10px !important;
+  color: var(--amz-sub) !important;
+}
+
+/* 统一第 22 期知识库企业蓝 (#0b6bcb/#0b4f94) → AMZWN 深墨松绿 */
+#ads-workbench .kb-list-item { border-color: var(--amz-line) !important; border-radius: 9px !important; }
+#ads-workbench .kb-list-item:hover { background: var(--amz-panel-2) !important; border-color: var(--amz-line-2) !important; }
+#ads-workbench .kb-list-item-active {
+  background: var(--amz-brand-soft) !important;
+  border-color: var(--amz-brand-line) !important;
+  box-shadow: inset 3px 0 0 var(--amz-brand) !important;
+}
+#ads-workbench .kb-card { border-color: var(--amz-line) !important; border-radius: 12px !important; }
+#ads-workbench .kb-formula-box {
+  background: var(--amz-panel-2) !important;
+  border-left-color: var(--amz-brand) !important;
+}
+#ads-workbench .kb-filter-btn:hover { border-color: var(--amz-brand) !important; color: var(--amz-brand) !important; }
+#ads-workbench .kb-filter-btn-active {
+  background: var(--amz-brand) !important;
+  border-color: var(--amz-brand) !important;
+  color: #ffffff !important;
+}
+#ads-workbench .kb-margin-preview {
+  background: var(--amz-brand-soft) !important;
+  color: var(--amz-brand) !important;
+}
+#ads-workbench .kb-chip-hero {
+  background: var(--amz-brand-soft) !important;
+  border-color: var(--amz-brand-line) !important;
+  color: var(--amz-brand) !important;
+}
+#ads-workbench .kb-chip-comp {
+  background: var(--amz-panel) !important;
+  border-color: var(--amz-line) !important;
+  color: var(--amz-sub) !important;
+}
+#ads-workbench .kb-history-banner {
+  background: var(--amz-warn-soft) !important;
+  border-color: var(--amz-warn-line) !important;
+  color: #6c4a00 !important;
+}
+#ads-workbench .kb-tag-core {
+  background: var(--amz-brand-soft) !important;
+  color: var(--amz-brand) !important;
+}
+#ads-workbench .kb-delta-down,
+#ads-workbench .kb-judge-dropped {
+  color: var(--amz-attn) !important;
+}
+
+/* ============================================================================
+   5. 响应式与打印规则
+   ============================================================================ */
+@media (max-width: 980px) {
+  .amz-shell { grid-template-columns: 1fr; }
+  .amz-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 248px;
+    transform: translateX(-105%);
+    transition: transform 170ms ease;
+    z-index: 85;
+  }
+  body.amz-mob-open .amz-sidebar { transform: none; }
+  .amz-topbar { padding: 8px 14px; }
+  .module4-start-row { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+
+@media print {
+  .amz-sidebar, .amz-topbar, .amz-scrim, .amz-cmd-bg { display: none !important; }
+  .amz-shell { display: block !important; }
+  .tool-shell, #ads-workbench, .report-shell { width: 100% !important; max-width: none !important; padding: 0 !important; }
+}
