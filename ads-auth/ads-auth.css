@@ -341,3 +341,61 @@
 .kb-site-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 8px; }
 .kb-site-chip { padding: 4px 10px; font-size: 12px; }
 .kb-manual-asin-row { margin-top: 6px; }
+
+/* KB sticky/collapsible sidebar + independent matrix scroll (sticky thead + sticky first col) */
+#ads-workbench .kb-layout { grid-template-columns: 224px minmax(0, 1fr); }
+#ads-workbench .kb-layout.kb-sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+#ads-workbench .kb-layout.kb-sidebar-collapsed .kb-sidebar { display: none; }
+#ads-workbench .kb-sidebar-head-btns { display: inline-flex; align-items: center; gap: 6px; }
+#ads-workbench .kb-empty-bar { margin-bottom: 10px; }
+@media (min-width: 981px) {
+  #ads-workbench .kb-sidebar {
+    position: sticky;
+    top: 68px;
+    max-height: calc(100vh - 88px);
+    overflow-y: auto;
+  }
+}
+@media (max-width: 980px) {
+  #ads-workbench .kb-layout { grid-template-columns: minmax(0, 1fr); }
+}
+#ads-workbench .kb-matrix-wrap {
+  max-height: 66vh;
+  overflow: auto;
+  position: relative;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
+}
+#ads-workbench .kb-matrix-wrap::-webkit-scrollbar { width: 10px; height: 10px; }
+#ads-workbench .kb-matrix-wrap::-webkit-scrollbar-track { background: var(--amz-panel-2, #f7f8f6); border-radius: 6px; }
+#ads-workbench .kb-matrix-wrap::-webkit-scrollbar-thumb {
+  background: var(--amz-line-2, #cfd4ce);
+  border-radius: 6px;
+  border: 2px solid var(--amz-panel-2, #f7f8f6);
+}
+#ads-workbench .kb-matrix-wrap::-webkit-scrollbar-thumb:hover { background: var(--amz-faint, #8b9390); }
+#ads-workbench .kb-matrix-wrap table { border-collapse: separate; border-spacing: 0; }
+#ads-workbench .kb-matrix-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--amz-panel-2, #f7f8f6);
+  box-shadow: inset 0 -1px 0 var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .kb-sticky-first th:first-child,
+#ads-workbench .kb-sticky-first td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--amz-panel, #ffffff);
+  box-shadow: inset -1px 0 0 var(--amz-line, #e0e3de);
+}
+#ads-workbench .kb-sticky-first thead th:first-child {
+  z-index: 5;
+  background: var(--amz-panel-2, #f7f8f6);
+  box-shadow: inset -1px 0 0 var(--amz-line-2, #cfd4ce), inset 0 -1px 0 var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .kb-sticky-first tr.kb-camp-subrow td:first-child {
+  position: static;
+  box-shadow: none;
+}

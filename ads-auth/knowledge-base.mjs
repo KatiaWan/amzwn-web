@@ -94,23 +94,30 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   let saving = false;
 
   root.innerHTML = `
-    <div class="kb-layout">
+    <div class="kb-layout" data-kb-layout>
       <aside class="ads-panel kb-sidebar">
         <div class="kb-sidebar-head">
           <h2>AI 广告知识库</h2>
-          <button type="button" class="ads-button ads-primary" data-kb-create>＋ 新建知识库</button>
+          <div class="kb-sidebar-head-btns">
+            <button type="button" class="ads-button ads-primary" data-kb-create>＋ 新建</button>
+            <button type="button" class="ads-button kb-btn-xs" data-kb-collapse-sidebar title="收起左侧列表，全宽查看作战总表" aria-label="收起知识库列表">◀</button>
+          </div>
         </div>
         <p class="ads-subtle kb-meta-line" data-kb-count>正在加载知识库列表…</p>
         <div class="kb-list" data-kb-list role="listbox" aria-label="知识库列表"></div>
       </aside>
       <section class="ads-panel kb-main" data-kb-detail>
         <div class="kb-empty-state" data-kb-empty>
+          <div class="kb-empty-bar">
+            <button type="button" class="ads-button kb-btn-xs" data-kb-expand-sidebar-empty hidden>☰ 展开知识库列表</button>
+          </div>
           <h3>还没有选中知识库</h3>
-          <p class="ads-subtle">点击左侧「＋ 新建知识库」，为你的产品绑定主推 ASIN 与竞品 ASIN。</p>
+          <p class="ads-subtle">点击左侧「＋ 新建」，为你的产品绑定主推 ASIN 与竞品 ASIN。</p>
         </div>
         <div data-kb-content hidden>
           <div class="kb-detail-head">
             <div class="kb-detail-title-wrap">
+              <button type="button" class="ads-button kb-btn-xs" data-kb-toggle-sidebar title="收起或展开左侧知识库列表">收起列表</button>
               <div data-kb-hero-thumb></div>
               <div>
                 <h2 class="kb-detail-title" data-kb-title></h2>
@@ -189,8 +196,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             <p class="ads-subtle kb-source-note">自然位来自西柚反查，只算自然搜索位；词流量是估算的相对值，不等于搜索量；第一次反查没有上周数据，走势要等第二周才有。</p>
             <p class="ads-error" data-kb-battle-error role="alert" hidden></p>
             <div class="kb-filter-bar" data-kb-battle-filters role="tablist" aria-label="作战总表分组筛选"></div>
-            <div class="ads-table-wrap kb-battle-table-wrap">
-              <table class="kb-battle-table" data-kb-battle-table>
+            <div class="ads-table-wrap kb-battle-table-wrap kb-matrix-wrap">
+              <table class="kb-battle-table kb-sticky-first" data-kb-battle-table>
                 <thead data-kb-battle-thead></thead>
                 <tbody data-kb-battle-tbody></tbody>
               </table>
@@ -204,8 +211,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <p class="ads-subtle kb-card-meta" data-kb-benchmark-meta>只列核心词，横向排开自己和各竞品的自然位；每行名次最好的格标绿底，标杆竞品列名旁加 ★。</p>
               </div>
             </div>
-            <div class="ads-table-wrap kb-benchmark-table-wrap">
-              <table class="kb-benchmark-table" data-kb-benchmark-table>
+            <div class="ads-table-wrap kb-benchmark-table-wrap kb-matrix-wrap">
+              <table class="kb-benchmark-table kb-sticky-first" data-kb-benchmark-table>
                 <thead data-kb-benchmark-thead></thead>
                 <tbody data-kb-benchmark-tbody></tbody>
               </table>
@@ -219,8 +226,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <p class="ads-subtle kb-card-meta" data-kb-waste-meta>近 30 天点击 ≥ 5 且 0 订单的搜索词（按花费倒序前 30），点「查活动分布」可直接跳转广告活动详情。</p>
               </div>
             </div>
-            <div class="ads-table-wrap">
-              <table class="kb-waste-table" data-kb-waste-table>
+            <div class="ads-table-wrap kb-waste-table-wrap kb-matrix-wrap">
+              <table class="kb-waste-table kb-sticky-first" data-kb-waste-table>
                 <thead>
                   <tr>
                     <th style="width:240px">搜索词</th>
@@ -248,7 +255,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             </div>
             <p class="ads-subtle" data-kb-settings-status></p>
             <p class="ads-error" data-kb-settings-error role="alert" hidden></p>
-            <div class="ads-table-wrap">
+            <div class="ads-table-wrap kb-threshold-table-wrap kb-matrix-wrap">
               <table class="kb-threshold-table" data-kb-thresholds-table>
                 <thead>
                   <tr>
@@ -1700,6 +1707,24 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   }
 
   // Event wiring
+  let sidebarCollapsed = false;
+  try { sidebarCollapsed = globalThis.localStorage?.getItem('amzwn_kb_sidebar_collapsed') === '1'; } catch {}
+  function applySidebarCollapsed() {
+    el('layout')?.classList.toggle('kb-sidebar-collapsed', sidebarCollapsed);
+    if (el('toggle-sidebar')) {
+      el('toggle-sidebar').textContent = sidebarCollapsed ? '☰ 展开列表' : '收起列表';
+      el('toggle-sidebar').setAttribute('aria-expanded', String(!sidebarCollapsed));
+    }
+    if (el('expand-sidebar-empty')) {
+      el('expand-sidebar-empty').hidden = !sidebarCollapsed;
+    }
+    try { globalThis.localStorage?.setItem('amzwn_kb_sidebar_collapsed', sidebarCollapsed ? '1' : '0'); } catch {}
+  }
+  applySidebarCollapsed();
+  el('toggle-sidebar')?.addEventListener('click', () => { sidebarCollapsed = !sidebarCollapsed; applySidebarCollapsed(); });
+  el('collapse-sidebar')?.addEventListener('click', () => { sidebarCollapsed = true; applySidebarCollapsed(); });
+  el('expand-sidebar-empty')?.addEventListener('click', () => { sidebarCollapsed = false; applySidebarCollapsed(); });
+
   el('create').addEventListener('click', () => openModal('create'));
   el('edit').addEventListener('click', () => {
     const kb = kbs.find(x => x.id === selectedId);
