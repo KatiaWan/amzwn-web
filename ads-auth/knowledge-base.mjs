@@ -768,7 +768,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
     const [p, c, s, f, r, o] = vals.map(v => Number(v || 0));
     const um = p - c - s - f - r - o;
-    el('m-preview').textContent = `预计单件毛利（未扣广告费）：$${um.toFixed(2)}（毛利率 ${p > 0 ? ((um / p) * 100).toFixed(1) : '0.0'}%）`;
+    const sym = currencySymbol(countryCode);
+    el('m-preview').textContent = `预计单件毛利（未扣广告费）：${sym}${um.toFixed(2)}（毛利率 ${p > 0 ? ((um / p) * 100).toFixed(1) : '0.0'}%）`;
   }
 
   function openMarginModal(item) {
@@ -832,19 +833,27 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const tdAff = document.createElement('td');
       tdAff.className = 'ads-number';
       const affMain = document.createElement('span');
-      affMain.textContent = fmtMoney(item.affordableCpa);
-      tdAff.append(affMain);
-      if (item.cappedAtPrice) {
-        const capTag = document.createElement('span');
-        capTag.className = 'kb-mini-tag kb-tag-warn';
-        capTag.textContent = '已按售价封顶';
-        tdAff.append(' ', capTag);
-      } else if (item.linesInverted) {
-        const invTag = document.createElement('span');
-        invTag.className = 'kb-mini-tag kb-tag-warn';
-        invTag.textContent = '线倒挂';
-        invTag.title = '广告单占比偏高或毛利率低于目标净利，可承受 CPA 低于加码线';
-        tdAff.append(' ', invTag);
+      const isNegativeAff = item.affordableCpa != null && Number(item.affordableCpa) < 0;
+      if (isNegativeAff) {
+        affMain.className = 'kb-mini-tag kb-tag-warn';
+        affMain.textContent = '无承受空间';
+        tdAff.title = `单件毛利低于整体目标净利，当前无广告承受空间（公式原算值 ${fmtMoney(item.affordableCpa)}）`;
+        tdAff.append(affMain);
+      } else {
+        affMain.textContent = fmtMoney(item.affordableCpa);
+        tdAff.append(affMain);
+        if (item.cappedAtPrice) {
+          const capTag = document.createElement('span');
+          capTag.className = 'kb-mini-tag kb-tag-warn';
+          capTag.textContent = '已按售价封顶';
+          tdAff.append(' ', capTag);
+        } else if (item.linesInverted) {
+          const invTag = document.createElement('span');
+          invTag.className = 'kb-mini-tag kb-tag-warn';
+          invTag.textContent = '线倒挂';
+          invTag.title = '广告单占比偏高或毛利率低于目标净利，可承受 CPA 低于加码线';
+          tdAff.append(' ', invTag);
+        }
       }
 
       const tdActual = document.createElement('td');
@@ -1160,8 +1169,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const comps = battleData.competitorAsins || [];
     const benchAsin = battleData.benchmarkCompetitorAsin;
     const heroCpa = battleData.heroCpa;
+    const fmtAffCpa = v => (v == null ? '—' : Number(v) < 0 ? '无承受空间' : fmtMoney(v));
     const cpaRef = heroCpa?.hasMargin
-      ? `主推参考 CPA：加码线 ${fmtMoney(heroCpa.scaleUpLine)} / 可承受 ${fmtMoney(heroCpa.affordableCpa)}`
+      ? `主推参考 CPA：加码线 ${fmtMoney(heroCpa.scaleUpLine)} / 可承受 ${fmtAffCpa(heroCpa.affordableCpa)}`
       : '主推尚未填写毛利（先在上方填毛利或同步 vzmore）';
     meta.textContent = `周次：${battleData.weekStart} · 候选词 ${battleData.keywords?.length ?? 0} 个 · 标杆竞品：${benchAsin ? `${benchAsin} ★` : '暂无'} · ${cpaRef}`;
 
