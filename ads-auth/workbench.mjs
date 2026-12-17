@@ -2,7 +2,7 @@ import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
 import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261217-p23-s8';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-kb-cpa1';
-import { mountKbThresholds } from './kb-thresholds.mjs?v=20261217-p23-s7';
+import { mountKbThresholds } from './kb-thresholds.mjs?v=20261217-p19-a1';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261217-p23-s8';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261217-p23-s6b';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
@@ -41,6 +41,7 @@ const messages = {
   PROPOSAL_SCOPE_MISMATCH: '所选提案中包含不属于当前店铺或站点的记录，整批操作已拒绝。',
   CANNOT_SWITCH_TO_EXACT_MISSING_AD_GROUP: '活动级对象缺少广告组编号，不能切换为广告组级否定精准。',
   INVALID_TARGETS_OVERRIDE: '请至少保留 1 个有效的生效范围。',
+  MANAGER_PERMISSION_REQUIRED: '仅管理员可修改执行器开关和单日写操作上限。',
 };
 const message = code => messages[code] ?? '操作未完成，请稍后刷新状态；上次有效数据会保留。';
 const dt = v => v ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(v)) : '—';
@@ -176,7 +177,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     return cdView;
   };
   const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return kbView; };
-  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, onError: e => error(e) }); return thView; };
+  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, getCanManage: () => Boolean(stores.find(s => s.id === storeId)?.can_manage), onError: e => error(e) }); return thView; };
   const ensurePwView = () => {
     if (!pwView) {
       pwView = mountProposalWorkbench(el('view-proposal-workbench'), {

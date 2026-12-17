@@ -56,8 +56,7 @@
     <section class="auth-card" aria-labelledby="auth-title">
       <div class="auth-card__body">
         <div class="auth-tabs" role="tablist" aria-label="账号操作">
-          <button class="auth-tab is-active" type="button" role="tab" aria-selected="true" data-mode="login">登录</button>
-          <button class="auth-tab" type="button" role="tab" aria-selected="false" data-mode="signup">注册</button>
+          <button class="auth-tab is-active" type="button" role="tab" aria-selected="true" data-mode="login">内部账号登录</button>
         </div>
         <div class="auth-heading">
           <p class="eyebrow">WELCOME BACK</p>
@@ -72,7 +71,7 @@
             <button class="auth-link-button" id="back-to-login" type="button" hidden>返回登录</button>
           </div>
           <button class="primary-button" id="auth-submit" type="submit"><span id="auth-submit-label">登录并进入工具</span><span class="button-arrow" aria-hidden="true">↗</span></button>
-          <p class="form-status" id="form-status" role="status" aria-live="polite">使用已注册邮箱登录；新用户请先切换到“注册”。</p>
+          <p class="form-status" id="form-status" role="status" aria-live="polite">仅限管理员开通的内部账号登录；如需开号请联系管理员。</p>
         </form>
         <div class="privacy-note">
           <span class="privacy-note__icon" aria-hidden="true">✓</span>
@@ -87,6 +86,6 @@
   <script src="assets/config.js"></script>
   <script src="assets/supabase-client.js"></script>
   <script src="assets/auth-recovery.js"></script>
-  <script src="assets/auth.js"></script>
+  <script src="assets/auth.js?v=20261217-p19-a1"></script>
 </body>
 </html>

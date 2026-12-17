@@ -20,6 +20,9 @@ function formatThresholdError(err) {
   if (code === 'INVALID_THRESHOLD_VALUE') {
     return `阈值「${d?.key ?? ''}」格式无效，请填写数字。`;
   }
+  if (code === 'MANAGER_PERMISSION_REQUIRED') {
+    return '仅管理员可修改「执行器开关」和「单日写操作上限」。';
+  }
   return `保存未完成（${code}），请稍后重试。`;
 }
 
@@ -28,9 +31,18 @@ function formatThresholdError(err) {
  * Renders purely from backend `definitions` so adding a threshold in src/kb/thresholds.mjs
  * automatically shows up here with zero frontend changes.
  */
-export function mountKbThresholds(root, { call, getStoreId, getStoreName = null, getCountryCode = null, onError }) {
+export function mountKbThresholds(root, { call, getStoreId, getStoreName = null, getCountryCode = null, getCanManage = null, onError }) {
   let disposed = false;
   const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
+  const resolveCanManage = () => {
+    if (typeof data?.canManage === 'boolean') return data.canManage;
+    return typeof getCanManage === 'function' ? Boolean(getCanManage()) : false;
+  };
+  const resolveManagerOnlySet = () => new Set(
+    Array.isArray(data?.managerOnlyKeys) && data.managerOnlyKeys.length
+      ? data.managerOnlyKeys
+      : ['executor_enabled', 'executor_daily_write_limit'],
+  );
   let data = null;
   let saving = false;
 
@@ -39,7 +51,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       <div class="kb-card-head">
         <div>
           <h2>⚙️ 全站判断阈值设置</h2>
-          <p class="ads-subtle">所有未单独改写的知识库都会跟随这里的全站值；单独在某个知识库里改过的值会优先于全站值生效。所有登录成员均可修改并记录操作人与时间。</p>
+          <p class="ads-subtle">所有未单独改写的知识库都会跟随这里的全站值；单独在某个知识库里改过的值会优先于全站值生效。普通运营可调整业务判断阈值，「执行器开关」与「单日写操作上限」仅管理员可修改，所有修改均记录操作人与时间。</p>
         </div>
         <div class="kb-card-actions">
           <button type="button" class="ads-button" data-gth-reload>刷新</button>
@@ -94,9 +106,12 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
         </thead>
       `;
       const tbody = document.createElement('tbody');
+      const canManage = resolveCanManage();
+      const managerOnlySet = resolveManagerOnlySet();
       for (const def of list) {
         const meta = data.globalMeta?.[def.key] || {};
         const val = data.globalValues?.[def.key] ?? def.defaultValue;
+        const lockedForOperator = !canManage && managerOnlySet.has(def.key);
         const tr = document.createElement('tr');
         tr.dataset.gthRow = def.key;
 
@@ -113,6 +128,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
           const sel = document.createElement('select');
           sel.className = 'kb-input';
           sel.dataset.gthInput = def.key;
+          sel.disabled = lockedForOperator;
           sel.setAttribute('aria-label', `${def.label}（全站值）`);
           const optOff = document.createElement('option');
           optOff.value = '0';
@@ -133,6 +149,14 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
               : '默认关闭（0 亚马逊写调用）';
             tdVal.append(gateHint);
           }
+          if (lockedForOperator) {
+            const lockHint = document.createElement('div');
+            lockHint.className = 'ads-subtle kb-kw-zh';
+            lockHint.style.marginTop = '4px';
+            lockHint.dataset.gthLocked = def.key;
+            lockHint.textContent = '🔒 仅管理员可修改';
+            tdVal.append(lockHint);
+          }
         } else {
           const valWrap = document.createElement('div');
           valWrap.className = 'kb-unit-input';
@@ -143,6 +167,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
           input.max = String(def.max);
           input.step = String(def.step ?? (def.integer ? 1 : 0.5));
           input.value = String(val);
+          input.disabled = lockedForOperator;
           input.dataset.gthInput = def.key;
           input.setAttribute('aria-label', `${def.label}（全站值）`);
           const unit = document.createElement('span');
@@ -150,6 +175,14 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
           unit.textContent = def.unit;
           valWrap.append(input, unit);
           tdVal.append(valWrap);
+          if (lockedForOperator) {
+            const lockHint = document.createElement('div');
+            lockHint.className = 'ads-subtle kb-kw-zh';
+            lockHint.style.marginTop = '4px';
+            lockHint.dataset.gthLocked = def.key;
+            lockHint.textContent = '🔒 仅管理员可修改';
+            tdVal.append(lockHint);
+          }
         }
 
         const tdDesc = document.createElement('td');
@@ -207,15 +240,18 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
   el('save').addEventListener('click', async () => {
     const storeId = getStoreId();
     if (!storeId || !data || saving) return;
+    const canManage = resolveCanManage();
+    const managerOnlySet = resolveManagerOnlySet();
     const values = {};
     for (const def of data.definitions || []) {
+      if (!canManage && managerOnlySet.has(def.key)) continue;
       const input = root.querySelector(`[data-gth-input="${def.key}"]`);
-      if (!input) continue;
+      if (!input || input.disabled) continue;
       values[def.key] = Number(input.value);
     }
     const countryCode = activeCountry();
     const wasExecutorOn = Number(data.globalValues?.executor_enabled ?? 0) === 1;
-    if (values.executor_enabled === 1 && !wasExecutorOn) {
+    if (canManage && values.executor_enabled === 1 && !wasExecutorOn) {
       const storeLabel = (typeof getStoreName === 'function' ? getStoreName() : '') || storeId;
       const ok = typeof window === 'undefined' || window.confirm(
         `打开后，你在 AI 提案工作台点的采纳会直接改亚马逊后台。确定打开 ${storeLabel} ${countryCode}？`,

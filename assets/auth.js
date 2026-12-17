@@ -22,15 +22,8 @@
       title: "继续你的关键词作战",
       subtitle: "登录后提交任务，并查看只属于你的分析报告。",
       button: "登录并进入工具",
-      hint: "使用已注册邮箱登录；新用户请先切换到“注册”。",
+      hint: "仅限管理员开通的内部账号登录；如需开号请联系管理员。",
       autocomplete: "current-password"
-    },
-    signup: {
-      title: "创建你的作战空间",
-      subtitle: "注册后先完成邮箱确认，再回来提交第一条任务。",
-      button: "注册并发送确认邮件",
-      hint: "我们会把确认邮件发送到你的邮箱。",
-      autocomplete: "new-password"
     },
     forgot: {
       title: "重设登录密码",
@@ -81,9 +74,7 @@
     status.className = "form-status";
     const pendingCopy = mode === "login"
       ? ["正在验证账号…", "正在登录…"]
-      : mode === "signup"
-        ? ["正在创建账号…", "正在注册…"]
-        : ["正在发送重置邮件…", "正在发送…"];
+      : ["正在发送重置邮件…", "正在发送…"];
     status.textContent = pendingCopy[0];
     app.setBusy(submitButton, true, pendingCopy[1]);
 
@@ -103,20 +94,8 @@
         return;
       }
 
-      const result = await app.client.auth.signUp({
-        email,
-        password,
-        options: { emailRedirectTo: new URL("./", window.location.href).href }
-      });
-      if (result.error) throw result.error;
-      if (result.data.session) {
-        window.location.replace("tool/");
-        return;
-      }
-      form.reset();
-      setMode("login");
-      status.className = "form-status is-success";
-      status.textContent = "注册成功。请打开邮箱完成确认，再回来登录。";
+      status.className = "form-status is-error";
+      status.textContent = "系统已关闭公开自助注册，请联系管理员开通账号。";
     } catch (error) {
       status.className = "form-status is-error";
       const fallback = mode === "forgot"
