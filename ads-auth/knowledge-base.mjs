@@ -1050,24 +1050,27 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     subTr.dataset.kwCampaignsRow = keyword;
     const td = document.createElement('td');
     td.colSpan = colSpan;
+    const wrap = document.createElement('div');
+    wrap.className = 'kb-camp-mini-wrap';
     if (state.loading) {
-      td.className = 'ads-subtle';
-      td.textContent = `正在加载「${keyword}」的各广告活动花费分布…`;
+      wrap.classList.add('ads-subtle');
+      wrap.textContent = `正在加载「${keyword}」的各广告活动花费分布…`;
     } else if (state.error) {
-      td.className = 'ads-error';
-      td.textContent = state.error;
+      wrap.classList.add('ads-error');
+      wrap.textContent = state.error;
     } else if (!state.campaigns?.length) {
-      td.className = 'ads-subtle';
-      td.textContent = `该统计窗口内未查到「${keyword}」的活动花费明细。`;
+      wrap.classList.add('ads-subtle');
+      wrap.textContent = `该统计窗口内未查到「${keyword}」的活动花费明细。`;
     } else {
-      const wrap = document.createElement('div');
-      wrap.className = 'kb-camp-mini-wrap';
       const title = document.createElement('div');
       title.className = 'ads-subtle kb-camp-mini-title';
       title.textContent = `「${keyword}」在以下广告活动的花费分布（点击活动名页内跳转活动详情，返回保留当前位置）：`;
+      const scrollBox = document.createElement('div');
+      scrollBox.className = 'kb-camp-mini-scroll';
       const mini = document.createElement('table');
       mini.className = 'kb-camp-mini-table';
-      mini.innerHTML = '<thead><tr><th style="width:260px">广告活动</th><th style="width:80px">状态</th><th class="ads-number" style="width:76px">点击</th><th class="ads-number" style="width:94px">花费 USD</th><th class="ads-number" style="width:76px">订单</th><th class="ads-number" style="width:82px">CPC</th><th class="ads-number" style="width:86px">CPA</th></tr></thead>';
+      const curCode = siteInfo(countryCode).currency || 'USD';
+      mini.innerHTML = `<thead><tr><th style="width:260px">广告活动</th><th style="width:80px">状态</th><th class="ads-number" style="width:76px">点击</th><th class="ads-number" style="width:94px">花费 ${curCode}</th><th class="ads-number" style="width:76px">订单</th><th class="ads-number" style="width:82px">CPC</th><th class="ads-number" style="width:86px">CPA</th></tr></thead>`;
       const mb = document.createElement('tbody');
       for (const camp of state.campaigns) {
         const ctr = document.createElement('tr');
@@ -1100,9 +1103,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         mb.append(ctr);
       }
       mini.append(mb);
-      wrap.append(title, mini);
-      td.append(wrap);
+      scrollBox.append(mini);
+      wrap.append(title, scrollBox);
     }
+    td.append(wrap);
     subTr.append(td);
     return subTr;
   }
