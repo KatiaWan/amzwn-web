@@ -2,7 +2,7 @@ import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
 import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261216-eu-s1';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-kb-fix2';
-import { mountKbThresholds } from './kb-thresholds.mjs?v=20261216-eu-s1';
+import { mountKbThresholds } from './kb-thresholds.mjs?v=20261217-p23-s7';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261217-p23-s6b';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261217-p23-s6b';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
@@ -162,7 +162,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   const ensureAmView = () => { if (!amView) amView = mountAdsManage(el('view-ads-manage'), { call, callRaw, getStoreId: () => storeId, getCountryCode: () => countryCode, onCountryChange: cc => setCountryCode(cc, { reload: true }), onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return amView; };
   const ensureCdView = () => { if (!cdView) cdView = mountCampaignDetail(el('view-campaign-detail'), { call, getStoreId: () => storeId, onBack: () => closeCampaign(), onError: e => error(e) }); return cdView; };
   const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return kbView; };
-  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e) }); return thView; };
+  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, onError: e => error(e) }); return thView; };
   const ensurePwView = () => {
     if (!pwView) {
       pwView = mountProposalWorkbench(el('view-proposal-workbench'), {

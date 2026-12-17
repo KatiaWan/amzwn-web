@@ -28,7 +28,7 @@ function formatThresholdError(err) {
  * Renders purely from backend `definitions` so adding a threshold in src/kb/thresholds.mjs
  * automatically shows up here with zero frontend changes.
  */
-export function mountKbThresholds(root, { call, getStoreId, getCountryCode = null, onError }) {
+export function mountKbThresholds(root, { call, getStoreId, getStoreName = null, getCountryCode = null, onError }) {
   let disposed = false;
   const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
   let data = null;
@@ -109,22 +109,48 @@ export function mountKbThresholds(root, { call, getStoreId, getCountryCode = nul
         tdName.append(strong, defHint);
 
         const tdVal = document.createElement('td');
-        const valWrap = document.createElement('div');
-        valWrap.className = 'kb-unit-input';
-        const input = document.createElement('input');
-        input.type = 'number';
-        input.className = 'kb-input kb-num-input';
-        input.min = String(def.min);
-        input.max = String(def.max);
-        input.step = String(def.step ?? (def.integer ? 1 : 0.5));
-        input.value = String(val);
-        input.dataset.gthInput = def.key;
-        input.setAttribute('aria-label', `${def.label}（全站值）`);
-        const unit = document.createElement('span');
-        unit.className = 'ads-subtle';
-        unit.textContent = def.unit;
-        valWrap.append(input, unit);
-        tdVal.append(valWrap);
+        if (def.valueType === 'boolean' || def.key === 'executor_enabled') {
+          const sel = document.createElement('select');
+          sel.className = 'kb-input';
+          sel.dataset.gthInput = def.key;
+          sel.setAttribute('aria-label', `${def.label}（全站值）`);
+          const optOff = document.createElement('option');
+          optOff.value = '0';
+          optOff.textContent = def.key === 'executor_enabled' ? '关（仅手动记账）' : '0 · 关闭';
+          optOff.selected = Number(val) !== 1;
+          const optOn = document.createElement('option');
+          optOn.value = '1';
+          optOn.textContent = def.key === 'executor_enabled' ? '开（自动写亚马逊）' : '1 · 开启';
+          optOn.selected = Number(val) === 1;
+          sel.append(optOff, optOn);
+          tdVal.append(sel);
+          if (def.key === 'executor_enabled') {
+            const gateHint = document.createElement('div');
+            gateHint.className = Number(val) === 1 ? 'pw-badge pw-badge-money' : 'ads-subtle kb-kw-zh';
+            gateHint.style.marginTop = '5px';
+            gateHint.textContent = Number(val) === 1
+              ? `开闸时间：${fmtDateTime(meta.openedAt)}`
+              : '默认关闭（0 亚马逊写调用）';
+            tdVal.append(gateHint);
+          }
+        } else {
+          const valWrap = document.createElement('div');
+          valWrap.className = 'kb-unit-input';
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.className = 'kb-input kb-num-input';
+          input.min = String(def.min);
+          input.max = String(def.max);
+          input.step = String(def.step ?? (def.integer ? 1 : 0.5));
+          input.value = String(val);
+          input.dataset.gthInput = def.key;
+          input.setAttribute('aria-label', `${def.label}（全站值）`);
+          const unit = document.createElement('span');
+          unit.className = 'ads-subtle';
+          unit.textContent = def.unit;
+          valWrap.append(input, unit);
+          tdVal.append(valWrap);
+        }
 
         const tdDesc = document.createElement('td');
         tdDesc.textContent = def.description;
@@ -187,12 +213,24 @@ export function mountKbThresholds(root, { call, getStoreId, getCountryCode = nul
       if (!input) continue;
       values[def.key] = Number(input.value);
     }
+    const countryCode = activeCountry();
+    const wasExecutorOn = Number(data.globalValues?.executor_enabled ?? 0) === 1;
+    if (values.executor_enabled === 1 && !wasExecutorOn) {
+      const storeLabel = (typeof getStoreName === 'function' ? getStoreName() : '') || storeId;
+      const ok = typeof window === 'undefined' || window.confirm(
+        `打开后，你在 AI 提案工作台点的采纳会直接改亚马逊后台。确定打开 ${storeLabel} ${countryCode}？`,
+      );
+      if (!ok) {
+        const sel = root.querySelector('[data-gth-input="executor_enabled"]');
+        if (sel) sel.value = '0';
+        return;
+      }
+    }
     saving = true;
     el('save').disabled = true;
     el('error').hidden = true;
     el('status').textContent = '正在保存全站阈值并同步重算本周作战总表…';
     try {
-      const countryCode = activeCountry();
       const res = await call('/ads-auth/kb/thresholds/global', {
         method: 'POST',
         body: { storeId, countryCode, values },
