@@ -32,8 +32,10 @@
       ]
     },
     {
-      title: "亚马逊广告（SP 只读）",
+      title: "亚马逊广告",
       items: [
+        { key: "proposal-workbench", label: "AI 提案工作台", tab: "proposal-workbench", tag: "23期", href: "../ads-auth/?tab=proposal-workbench", icon: '<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 14l2 2 4-4"/>' },
+        { key: "negative-manager", label: "否词管理", tab: "negative-manager", href: "../ads-auth/?tab=negative-manager", icon: '<circle cx="12" cy="12" r="9"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/>' },
         { key: "ads-manage", label: "广告管理", tab: "ads-manage", tag: "8页签", href: "../ads-auth/?tab=ads-manage", icon: '<path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/>' },
         { key: "search-terms", label: "搜索词看板", tab: "search-terms", href: "../ads-auth/?tab=search-terms", icon: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>' },
         { key: "knowledge-base", label: "AI 广告知识库", tab: "knowledge-base", tag: "22期", href: "../ads-auth/?tab=knowledge-base", icon: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>' },
@@ -157,6 +159,8 @@
       "ads-manage": ["亚马逊广告", "广告管理（SP 8 页签）"],
       "search-terms": ["亚马逊广告", "搜索词分析看板"],
       "knowledge-base": ["亚马逊广告", "AI 广告知识库"],
+      "proposal-workbench": ["亚马逊广告", "AI 提案工作台"],
+      "negative-manager": ["亚马逊广告", "否词管理"],
       "kb-thresholds": ["系统设置", "全站判断阈值"]
     };
     highlightKey(tab);

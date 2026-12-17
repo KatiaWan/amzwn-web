@@ -3,6 +3,8 @@ import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261216-eu-s1';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-p23-s3';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261216-eu-s1';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261217-p23-s6';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261217-p23-s6';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 
@@ -36,6 +38,9 @@ const messages = {
   REFRESH_RATE_LIMITED: '刷新过于频繁，请 1 分钟后再试。', CAMPAIGN_NOT_FOUND: '未找到该广告活动。',
   DATE_RANGE_REQUIRED: '自定义日期需要同时选择开始和结束日期。', DATE_RANGE_TOO_WIDE: '单次查询日期跨度不能超过 366 天。',
   INVALID_DATE_PRESET: '日期预设无效，请重新选择。', ENTITY_SYNC_UNAVAILABLE: '即时刷新服务暂未开启，请等待每日自动同步。',
+  PROPOSAL_SCOPE_MISMATCH: '所选提案中包含不属于当前店铺或站点的记录，整批操作已拒绝。',
+  CANNOT_SWITCH_TO_EXACT_MISSING_AD_GROUP: '活动级对象缺少广告组编号，不能切换为广告组级否定精准。',
+  INVALID_TARGETS_OVERRIDE: '请至少保留 1 个有效的生效范围。',
 };
 const message = code => messages[code] ?? '操作未完成，请稍后刷新状态；上次有效数据会保留。';
 const dt = v => v ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(v)) : '—';
@@ -61,6 +66,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         <button type="button" role="tab" class="ads-tab" data-tab="ads-manage" aria-selected="false">广告管理</button>
         <button type="button" role="tab" class="ads-tab" data-tab="search-terms" aria-selected="false">搜索词分析看板</button>
         <button type="button" role="tab" class="ads-tab" data-tab="knowledge-base" aria-selected="false">AI 广告知识库</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="proposal-workbench" aria-selected="false">AI 提案工作台</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="negative-manager" aria-selected="false">否词管理</button>
         <button type="button" role="tab" class="ads-tab" data-tab="kb-thresholds" aria-selected="false">阈值设置</button>
       </nav>
     </div>
@@ -94,6 +101,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     <div data-view-campaign-detail class="ads-view-stack" hidden></div>
     <div data-view-search-terms class="ads-view-stack" hidden></div>
     <div data-view-knowledge-base class="ads-view-stack" hidden></div>
+    <div data-view-proposal-workbench class="ads-view-stack" hidden></div>
+    <div data-view-negative-manager class="ads-view-stack" hidden></div>
     <div data-view-kb-thresholds class="ads-view-stack" hidden></div>`;
 
   const el = k => root.querySelector(`[data-${k}]`), say = t => { if (!disposed) el('status').textContent = t; }, error = e => { if (disposed) return; el('error').hidden = !e; el('error').textContent = e ? message(e.code ?? e.message) : ''; };
@@ -133,7 +142,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   };
   const call = async (path, opts = {}) => (await callRaw(path, opts)).json();
 
-  let stView = null, amView = null, cdView = null, kbView = null, thView = null, detailOpen = false, returnSnapshot = null;
+  let stView = null, amView = null, cdView = null, kbView = null, thView = null, pwView = null, nmView = null, detailOpen = false, returnSnapshot = null;
   function setCountryCode(nextCode, { reload = true } = {}) {
     const cc = normalizeSiteCode(nextCode);
     if (cc === countryCode && !reload) return;
@@ -143,6 +152,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     stView?.resetForStore?.();
     kbView?.resetForStore?.();
     thView?.resetForStore?.();
+    pwView?.resetForStore?.();
+    nmView?.resetForStore?.();
     if (detailOpen) setTab('ads-manage', { reloadView: false });
     if (reload && storeId) refresh();
   }
@@ -152,6 +163,31 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   const ensureCdView = () => { if (!cdView) cdView = mountCampaignDetail(el('view-campaign-detail'), { call, getStoreId: () => storeId, onBack: () => closeCampaign(), onError: e => error(e) }); return cdView; };
   const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return kbView; };
   const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e) }); return thView; };
+  const ensurePwView = () => {
+    if (!pwView) {
+      pwView = mountProposalWorkbench(el('view-proposal-workbench'), {
+        call,
+        getStoreId: () => storeId,
+        getCountryCode: () => countryCode,
+        onError: e => error(e),
+        onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+        onOpenNegativeManager: sub => { setTab('negative-manager', { reloadView: false }); ensureNmView().openTab(sub || 'suggested'); },
+      });
+    }
+    return pwView;
+  };
+  const ensureNmView = () => {
+    if (!nmView) {
+      nmView = mountNegativeManager(el('view-negative-manager'), {
+        call,
+        getStoreId: () => storeId,
+        getCountryCode: () => countryCode,
+        onError: e => error(e),
+        onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+      });
+    }
+    return nmView;
+  };
 
   function syncNavHighlight(highlightTab) {
     for (const btn of root.querySelectorAll('[data-tab]')) {
@@ -162,12 +198,14 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   }
   function setTab(tab, { reloadView = true, clearCampaignUrl = true } = {}) {
     detailOpen = false;
-    activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'kb-thresholds') ? tab : 'overview';
+    activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'proposal-workbench' || tab === 'negative-manager' || tab === 'kb-thresholds') ? tab : 'overview';
     el('view-overview').hidden = activeTab !== 'overview';
     el('view-ads-manage').hidden = activeTab !== 'ads-manage';
     el('view-campaign-detail').hidden = true;
     el('view-search-terms').hidden = activeTab !== 'search-terms';
     el('view-knowledge-base').hidden = activeTab !== 'knowledge-base';
+    el('view-proposal-workbench').hidden = activeTab !== 'proposal-workbench';
+    el('view-negative-manager').hidden = activeTab !== 'negative-manager';
     el('view-kb-thresholds').hidden = activeTab !== 'kb-thresholds';
     syncNavHighlight(activeTab);
     if (clearCampaignUrl) syncCampaignUrl(null, { replace: true });
@@ -175,6 +213,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       if (activeTab === 'search-terms') { const view = ensureStView(); if (storeId) view.reload(); }
       if (activeTab === 'ads-manage') { const view = ensureAmView(); if (storeId) view.reload(); }
       if (activeTab === 'knowledge-base') { const view = ensureKbView(); if (storeId) view.reload(); }
+      if (activeTab === 'proposal-workbench') { const view = ensurePwView(); if (storeId) view.reload(); }
+      if (activeTab === 'negative-manager') { const view = ensureNmView(); if (storeId) view.reload(); }
       if (activeTab === 'kb-thresholds') { const view = ensureThView(); if (storeId) view.reload(); }
     }
   }
@@ -246,6 +286,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('view-ads-manage').hidden = true;
     el('view-search-terms').hidden = true;
     el('view-knowledge-base').hidden = true;
+    el('view-proposal-workbench').hidden = true;
+    el('view-negative-manager').hidden = true;
     el('view-kb-thresholds').hidden = true;
     el('view-campaign-detail').hidden = false;
     syncNavHighlight('ads-manage');
@@ -257,8 +299,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   function closeCampaign({ restoreScroll = true, syncUrl = true } = {}) {
     const snap = returnSnapshot;
     returnSnapshot = null;
-    const targetTab = snap?.fromTab && ['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'kb-thresholds'].includes(snap.fromTab) ? snap.fromTab : 'ads-manage';
-    const hasMountedTarget = (targetTab === 'search-terms' && !!stView) || (targetTab === 'ads-manage' && !!amView) || (targetTab === 'knowledge-base' && !!kbView) || (targetTab === 'kb-thresholds' && !!thView) || (targetTab === 'overview');
+    const targetTab = snap?.fromTab && ['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'proposal-workbench', 'negative-manager', 'kb-thresholds'].includes(snap.fromTab) ? snap.fromTab : 'ads-manage';
+    const hasMountedTarget = (targetTab === 'search-terms' && !!stView) || (targetTab === 'ads-manage' && !!amView) || (targetTab === 'knowledge-base' && !!kbView) || (targetTab === 'proposal-workbench' && !!pwView) || (targetTab === 'negative-manager' && !!nmView) || (targetTab === 'kb-thresholds' && !!thView) || (targetTab === 'overview');
     setTab(targetTab, { reloadView: !hasMountedTarget, clearCampaignUrl: syncUrl });
     if (restoreScroll && snap) {
       restoreScrollSnapshot(snap);
@@ -422,6 +464,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         else if (activeTab === 'search-terms') await ensureStView().reload();
         else if (activeTab === 'ads-manage') await ensureAmView().reload();
         else if (activeTab === 'knowledge-base') await ensureKbView().reload();
+        else if (activeTab === 'proposal-workbench') await ensurePwView().reload();
+        else if (activeTab === 'negative-manager') await ensureNmView().reload();
         else if (activeTab === 'kb-thresholds') await ensureThView().reload();
       }
       controls();
@@ -487,7 +531,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   el('store').addEventListener('change', () => {
     revision++; storeId = el('store').value; requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
     el('profiles').dataset.signature = ''; el('confirm-panel').hidden = true;
-    stView?.resetForStore(); amView?.resetForStore(); cdView?.resetForStore(); kbView?.resetForStore(); thView?.resetForStore();
+    stView?.resetForStore(); amView?.resetForStore(); cdView?.resetForStore(); kbView?.resetForStore(); pwView?.resetForStore(); nmView?.resetForStore(); thView?.resetForStore();
     if (detailOpen) setTab('ads-manage', { reloadView: false });
     error(null); refresh();
   });
