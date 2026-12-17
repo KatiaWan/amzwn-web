@@ -137,6 +137,10 @@ export function mountProposalWorkbench(root, {
   let ignoredPage = 1;
   let busy = false;
   let flashMsg = '';
+  let highlightedProposalId = null;
+  const expandedLogIds = new Set();
+  const rowLogsCache = new Map();
+  const rowLogsLoading = new Set();
 
   root.innerHTML = `
     <div class="pw-shell" data-pw-root>
@@ -351,6 +355,145 @@ export function mountProposalWorkbench(root, {
     }
   }
 
+  async function toggleRowLogs(proposalId) {
+    if (expandedLogIds.has(proposalId)) {
+      expandedLogIds.delete(proposalId);
+      renderLedger();
+      return;
+    }
+    expandedLogIds.add(proposalId);
+    if (!rowLogsCache.has(proposalId) && !rowLogsLoading.has(proposalId)) {
+      const storeId = getStoreId();
+      const cc = getCountryCode();
+      rowLogsLoading.add(proposalId);
+      renderLedger();
+      try {
+        const res = await call(`/ads-auth/proposals/${encodeURIComponent(proposalId)}/logs?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(cc)}`);
+        rowLogsCache.set(proposalId, { items: res.items || [], error: null });
+      } catch (e) {
+        rowLogsCache.set(proposalId, { items: [], error: e.code || e.message || '加载失败' });
+      } finally {
+        rowLogsLoading.delete(proposalId);
+      }
+    }
+    renderLedger();
+  }
+
+  function makeJsonDetails(summaryLabel, payload) {
+    const det = document.createElement('details');
+    det.className = 'pw-json-details';
+    const sum = document.createElement('summary');
+    sum.textContent = summaryLabel;
+    const pre = document.createElement('pre');
+    pre.className = 'pw-json-pre';
+    try {
+      pre.textContent = payload == null ? 'null' : JSON.stringify(payload, null, 2);
+    } catch {
+      pre.textContent = String(payload);
+    }
+    det.append(sum, pre);
+    return det;
+  }
+
+  function buildLedgerLogsRow(proposalId) {
+    const tr = document.createElement('tr');
+    tr.className = 'pw-log-row';
+    tr.dataset.pwLogRow = proposalId;
+    const td = document.createElement('td');
+    td.colSpan = 8;
+
+    const box = document.createElement('div');
+    box.className = 'pw-log-box';
+    if (rowLogsLoading.has(proposalId)) {
+      box.innerHTML = '<div class="ads-subtle">正在加载执行日志…</div>';
+      td.appendChild(box);
+      tr.appendChild(td);
+      return tr;
+    }
+    const cached = rowLogsCache.get(proposalId);
+    if (cached?.error) {
+      const err = document.createElement('div');
+      err.className = 'cd-log-err';
+      err.textContent = `执行日志加载失败：${cached.error}`;
+      box.appendChild(err);
+      td.appendChild(box);
+      tr.appendChild(td);
+      return tr;
+    }
+    const items = cached?.items || [];
+    const heading = document.createElement('div');
+    heading.className = 'pw-log-heading';
+    heading.textContent = `执行日志明细（共 ${items.length} 条，请求原文与响应原文默认折叠）`;
+    box.appendChild(heading);
+
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'ads-subtle pw-log-empty';
+      empty.textContent = '暂无亚马逊 API 写调用日志（可能为关闸手动采纳、写前查到已存在直接跳过，或尚未触发写调用）。';
+      box.appendChild(empty);
+    } else {
+      const wrap = document.createElement('div');
+      wrap.className = 'pw-log-table-wrap';
+      const subTbl = document.createElement('table');
+      subTbl.className = 'pw-log-table';
+      subTbl.innerHTML = `<thead><tr>
+        <th style="width:148px">时间</th>
+        <th style="width:76px">阶段</th>
+        <th style="width:136px">动作</th>
+        <th style="width:210px">对象</th>
+        <th style="width:76px">结果</th>
+        <th style="width:160px">错误信息</th>
+        <th style="min-width:220px">原文（默认折叠）</th>
+      </tr></thead>`;
+      const stb = document.createElement('tbody');
+      for (const lg of items) {
+        const ltr = document.createElement('tr');
+        const t1 = document.createElement('td');
+        t1.className = 'pw-mono';
+        t1.textContent = fmtDateTime(lg.createdAt);
+
+        const t2 = document.createElement('td');
+        const isRb = lg.phase === 'rollback';
+        t2.appendChild(makeBadge(isRb ? '回滚' : '执行', isRb ? 'pw-badge-warn' : 'pw-badge-run'));
+
+        const t3 = document.createElement('td');
+        t3.textContent = ACTION_LABELS[lg.action] || lg.action || '—';
+
+        const t4 = document.createElement('td');
+        t4.className = 'pw-wrap-text';
+        const agLabel = lg.target?.adGroupName ? `广告组：${lg.target.adGroupName}` : (lg.target?.campaignName ? `活动：${lg.target.campaignName}` : '—');
+        const kwTxt = lg.target?.keywordText ? ` · ${lg.target.keywordText}` : '';
+        t4.textContent = `${agLabel}${kwTxt}`;
+
+        const t5 = document.createElement('td');
+        t5.appendChild(makeBadge(lg.success ? '✓ 成功' : '✗ 失败', lg.success ? 'pw-badge-ok' : 'pw-badge-attn'));
+
+        const t6 = document.createElement('td');
+        t6.className = lg.errorMessage ? 'cd-log-err pw-wrap-text' : 'ads-subtle';
+        t6.textContent = lg.errorMessage || '—';
+
+        const t7 = document.createElement('td');
+        const rawWrap = document.createElement('div');
+        rawWrap.className = 'pw-json-stack';
+        rawWrap.append(
+          makeJsonDetails('请求原文', lg.requestPayload),
+          makeJsonDetails('响应原文', lg.responsePayload),
+        );
+        t7.appendChild(rawWrap);
+
+        ltr.append(t1, t2, t3, t4, t5, t6, t7);
+        stb.appendChild(ltr);
+      }
+      subTbl.appendChild(stb);
+      wrap.appendChild(subTbl);
+      box.appendChild(wrap);
+    }
+
+    td.appendChild(box);
+    tr.appendChild(td);
+    return tr;
+  }
+
   function renderLedger() {
     const body = el('body');
     body.innerHTML = '';
@@ -377,8 +520,8 @@ export function mountProposalWorkbench(root, {
       <th style="width:140px">动作</th>
       <th style="width:170px">状态</th>
       <th style="width:160px">处理人 / 时间</th>
-      <th style="min-width:260px">执行详情</th>
-      <th style="width:140px">操作</th>
+      <th style="min-width:240px">执行详情</th>
+      <th style="width:185px">操作</th>
     </tr></thead>`;
     const tb = document.createElement('tbody');
     const storeId = getStoreId();
@@ -387,6 +530,9 @@ export function mountProposalWorkbench(root, {
     for (const row of items) {
       const tr = document.createElement('tr');
       tr.dataset.pwLedgerId = row.id;
+      if (highlightedProposalId && row.id === highlightedProposalId) {
+        tr.classList.add('pw-row-highlight');
+      }
 
       const tdType = document.createElement('td');
       tdType.textContent = TYPE_LABELS[row.proposalType] || row.proposalType;
@@ -466,13 +612,21 @@ export function mountProposalWorkbench(root, {
         b2.textContent = '回滚 ↩';
         b2.addEventListener('click', () => doAction('rollback', [row.id], '执行器将撤下已挂上的部分并回读确认。确定回滚？'));
         opsWrap.append(b1, b2);
-      } else {
-        opsWrap.textContent = '—';
       }
+      const logBtn = document.createElement('button');
+      logBtn.type = 'button';
+      logBtn.className = 'ads-button pw-btn-sm';
+      logBtn.dataset.pwLogsToggle = row.id;
+      logBtn.textContent = expandedLogIds.has(row.id) ? '收起日志' : '日志';
+      logBtn.addEventListener('click', () => toggleRowLogs(row.id));
+      opsWrap.appendChild(logBtn);
       tdOps.appendChild(opsWrap);
 
       tr.append(tdType, tdVal, tdProd, tdAct, tdSt, tdWho, tdDet, tdOps);
       tb.appendChild(tr);
+      if (expandedLogIds.has(row.id)) {
+        tb.appendChild(buildLedgerLogsRow(row.id));
+      }
     }
     tbl.appendChild(tb);
     wrap.appendChild(tbl);
@@ -581,6 +735,7 @@ export function mountProposalWorkbench(root, {
     const cc = getCountryCode();
     if (!storeId) return;
     try {
+      rowLogsCache.clear();
       const qs = `storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(cc)}`;
       summaryData = await call(`/ads-auth/proposals/summary?${qs}`);
       if (subTab === 'ledger') {
@@ -613,12 +768,28 @@ export function mountProposalWorkbench(root, {
       ignoredData = null;
       ledgerPage = 1;
       ignoredPage = 1;
+      highlightedProposalId = null;
+      expandedLogIds.clear();
+      rowLogsCache.clear();
       showFlash('');
     },
     openSubTab(nextTab) {
       if (['pending', 'ledger', 'ignored'].includes(nextTab)) subTab = nextTab;
       syncSubtabButtons();
       return reload();
+    },
+    async openProposalInLedger(proposalId) {
+      subTab = 'ledger';
+      ledgerPage = 1;
+      highlightedProposalId = proposalId || null;
+      syncSubtabButtons();
+      await reload();
+      if (proposalId) {
+        const rowEl = root.querySelector(`[data-pw-ledger-id="${CSS.escape(String(proposalId))}"]`);
+        if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+          rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
     },
   };
 }

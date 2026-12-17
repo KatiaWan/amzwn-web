@@ -33,6 +33,27 @@ const MATCH_LABEL = Object.freeze({
   TARGETING_EXPRESSION: '商品/分类定向',
   TARGETING_EXPRESSION_PREDEFINED: '自动匹配',
 });
+const EXEC_ACTION_LABEL = Object.freeze({
+  add_ad_group_negative_exact: '广告组级否定精准',
+  add_campaign_negative_phrase: '活动级否定词组',
+  update_bid: '调整竞价',
+  update_placement: '调整广告位',
+  update_budget: '调整预算',
+  create_exact_campaign: '新建精准活动',
+});
+const fmtLogTime = iso => {
+  if (!iso) return '—';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', timeZone: 'Asia/Shanghai' }).format(new Date(iso));
+  } catch {
+    return String(iso);
+  }
+};
+const shortActor = u => {
+  if (!u) return '—';
+  const s = String(u);
+  return s.length > 10 ? `${s.slice(0, 8)}…` : s;
+};
 
 const intFmt = v => (v === null || v === undefined ? '—' : Number(v).toLocaleString('zh-CN'));
 const moneyFmt = (v, symbol = '$') => (v === null || v === undefined ? '—' : `${symbol}${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
@@ -248,7 +269,7 @@ function renderSimpleTable(container, { columns, rows, emptyText }) {
   container.append(tableWrap);
 }
 
-export function mountCampaignDetail(container, { call, getStoreId, onBack, onError }) {
+export function mountCampaignDetail(container, { call, getStoreId, onBack, onError, onOpenProposalLedger = null }) {
   container.innerHTML = `
     <section class="ads-panel cd-shell">
       <div class="ads-row cd-topbar">
@@ -269,6 +290,12 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
 
       <div class="cd-settings-grid" data-cd-settings></div>
 
+      <div class="cd-detail-tabs" role="tablist" aria-label="活动详情视图">
+        <button type="button" role="tab" class="cd-detail-tab cd-detail-tab-active" data-cd-tab="overview" aria-selected="true">活动明细</button>
+        <button type="button" role="tab" class="cd-detail-tab" data-cd-tab="execution-logs" aria-selected="false">操作日志 (<span data-cd-exec-log-cnt>0</span>)</button>
+      </div>
+
+      <div data-cd-panel="overview">
       <form class="am-filters cd-date-form" data-cd-date-form>
         <label class="st-field">时间范围
           <select data-cd-preset aria-label="详情时间范围">
@@ -331,18 +358,43 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
         <div class="cd-sec-head"><h3>6. 推广商品</h3><span class="ads-subtle" data-cd-count-products></span></div>
         <div data-cd-products></div>
       </section>
+      </div>
+
+      <div data-cd-panel="execution-logs" hidden>
+        <section class="cd-section">
+          <div class="cd-sec-head">
+            <h3>操作日志（只读审计）</h3>
+            <span class="ads-subtle" data-cd-count-execlogs>加载中…</span>
+          </div>
+          <p class="ads-subtle cd-log-readonly-hint">展示执行器对该活动发起的全部真实写操作记录（按时间倒序）。本页严格只读，不提供任何写入或回滚按钮；点击「对应变更单」可直达 AI 提案工作台台账查看详情。</p>
+          <div data-cd-execlogs></div>
+        </section>
+      </div>
     </section>
   `;
 
   const el = k => container.querySelector(`[data-cd-${k}]`);
   let currentCampaignId = null;
   let countryCode = 'US';
+  let activeDetailTab = 'overview';
   let preset = '7d';
   let startDate = '';
   let endDate = '';
   let reqSeq = 0;
   let refreshing = false;
   const autoRefreshedIds = new Set();
+
+  function setDetailTab(tabKey) {
+    activeDetailTab = tabKey === 'execution-logs' ? 'execution-logs' : 'overview';
+    for (const btn of container.querySelectorAll('[data-cd-tab]')) {
+      const on = btn.dataset.cdTab === activeDetailTab;
+      btn.setAttribute('aria-selected', String(on));
+      btn.classList.toggle('cd-detail-tab-active', on);
+    }
+    for (const panel of container.querySelectorAll('[data-cd-panel]')) {
+      panel.hidden = panel.dataset.cdPanel !== activeDetailTab;
+    }
+  }
 
   function showNotice(text, kind = 'info') {
     const box = el('notice');
@@ -472,6 +524,86 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
     } catch {
       if (seq !== reqSeq) return;
       el('count-searchterms').textContent = '搜索词加载失败';
+    }
+  }
+
+  async function loadExecutionLogsForCampaign(storeId, campaignId, seq) {
+    el('count-execlogs').textContent = '加载中…';
+    el('exec-log-cnt').textContent = '…';
+    try {
+      const qs = new URLSearchParams({ storeId, countryCode, limit: '200' });
+      const res = await call(`/ads-auth/manage/campaigns/${encodeURIComponent(campaignId)}/execution-logs?${qs}`);
+      if (seq !== reqSeq) return;
+      const items = res.items ?? [];
+      el('exec-log-cnt').textContent = String(items.length);
+      el('count-execlogs').textContent = `共 ${intFmt(items.length)} 条操作记录`;
+      renderSimpleTable(el('execlogs'), {
+        emptyText: '该活动暂无执行器操作日志。',
+        rows: items,
+        columns: [
+          { label: '时间', width: 155, render: r => {
+            const s = document.createElement('span');
+            s.className = 'pw-mono';
+            s.textContent = fmtLogTime(r.createdAt);
+            return s;
+          } },
+          { label: '阶段', width: 84, render: r => {
+            const b = document.createElement('span');
+            const isRb = r.phase === 'rollback';
+            b.className = `pw-badge ${isRb ? 'pw-badge-warn' : 'pw-badge-run'}`;
+            b.textContent = isRb ? '回滚' : '执行';
+            return b;
+          } },
+          { label: '动作', width: 145, render: r => EXEC_ACTION_LABEL[r.action] ?? (r.action || '—') },
+          { label: '对象（广告组 / 词）', width: 250, render: r => {
+            const box = document.createElement('div');
+            box.className = 'am-cell-stack';
+            const kw = document.createElement('strong');
+            kw.textContent = r.target?.keywordText || r.proposalValue || '—';
+            const sub = document.createElement('span');
+            sub.className = 'am-sync-ts am-ellipsis';
+            const ag = r.target?.adGroupName ? `广告组：${r.target.adGroupName}` : '活动级';
+            sub.textContent = ag;
+            sub.title = ag;
+            box.append(kw, sub);
+            return box;
+          } },
+          { label: '结果', width: 84, render: r => {
+            const b = document.createElement('span');
+            b.className = `pw-badge ${r.success ? 'pw-badge-ok' : 'pw-badge-attn'}`;
+            b.textContent = r.success ? '✓ 成功' : '✗ 失败';
+            return b;
+          } },
+          { label: '错误信息', width: 190, render: r => {
+            const s = document.createElement('span');
+            s.className = r.errorMessage ? 'cd-log-err' : 'ads-subtle';
+            s.textContent = r.errorMessage || '—';
+            return s;
+          } },
+          { label: '对应变更单', width: 155, render: r => {
+            if (!r.proposalId) return '—';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'cd-log-link';
+            btn.dataset.cdOpenProposal = r.proposalId;
+            btn.textContent = `台账 #${String(r.proposalId).slice(0, 8)} →`;
+            btn.title = `跳转到 AI 提案工作台台账查看变更单 ${r.proposalId}`;
+            btn.addEventListener('click', () => onOpenProposalLedger?.(r.proposalId));
+            return btn;
+          } },
+          { label: '批准人', width: 110, render: r => {
+            const s = document.createElement('span');
+            s.className = 'pw-mono';
+            s.textContent = shortActor(r.approvedBy || r.decidedBy);
+            s.title = r.approvedBy || r.decidedBy || '';
+            return s;
+          } },
+        ],
+      });
+    } catch {
+      if (seq !== reqSeq) return;
+      el('exec-log-cnt').textContent = '!';
+      el('count-execlogs').textContent = '操作日志加载失败';
     }
   }
 
@@ -606,6 +738,9 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
       // 4. Search terms (reusing Episode 16 API with campaignId filter)
       loadSearchTermsForCampaign(storeId, currentCampaignId, dr, seq);
 
+      // 7. Execution audit logs (Episode 23 Stage 8 read-only tab)
+      loadExecutionLogsForCampaign(storeId, currentCampaignId, seq);
+
       // 5. Negatives
       const negTotal = data.negatives?.total ?? 0;
       const negRows = data.negatives?.rows ?? [];
@@ -652,6 +787,9 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
 
   el('back').addEventListener('click', () => onBack?.());
   el('refresh').addEventListener('click', () => triggerRefresh({ isAuto: false }));
+  for (const btn of container.querySelectorAll('[data-cd-tab]')) {
+    btn.addEventListener('click', () => setDetailTab(btn.dataset.cdTab));
+  }
   el('preset').addEventListener('change', () => {
     const isCustom = el('preset').value === 'custom';
     el('custom-wrap').hidden = !isCustom;
@@ -666,9 +804,10 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
   });
 
   return {
-    open(campaignId, { countryCode: cc = 'US' } = {}) {
+    open(campaignId, { countryCode: cc = 'US', detailTab = 'overview' } = {}) {
       currentCampaignId = String(campaignId);
       countryCode = cc || 'US';
+      setDetailTab(detailTab);
       showNotice('', 'info');
       el('name').textContent = '正在加载活动详情…';
       el('preset').value = preset;

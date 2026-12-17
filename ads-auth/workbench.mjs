@@ -1,9 +1,9 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
 import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
-import { mountCampaignDetail } from './campaign-detail.mjs?v=20261216-eu-s1';
+import { mountCampaignDetail } from './campaign-detail.mjs?v=20261217-p23-s8';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-kb-cpa1';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261217-p23-s7';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261217-p23-s6b';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261217-p23-s8';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261217-p23-s6b';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
@@ -160,7 +160,21 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
 
   const ensureStView = () => { if (!stView) stView = mountSearchTermDashboard(el('view-search-terms'), { call, callRaw, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return stView; };
   const ensureAmView = () => { if (!amView) amView = mountAdsManage(el('view-ads-manage'), { call, callRaw, getStoreId: () => storeId, getCountryCode: () => countryCode, onCountryChange: cc => setCountryCode(cc, { reload: true }), onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return amView; };
-  const ensureCdView = () => { if (!cdView) cdView = mountCampaignDetail(el('view-campaign-detail'), { call, getStoreId: () => storeId, onBack: () => closeCampaign(), onError: e => error(e) }); return cdView; };
+  const ensureCdView = () => {
+    if (!cdView) {
+      cdView = mountCampaignDetail(el('view-campaign-detail'), {
+        call,
+        getStoreId: () => storeId,
+        onBack: () => closeCampaign(),
+        onError: e => error(e),
+        onOpenProposalLedger: proposalId => {
+          setTab('proposal-workbench', { reloadView: false });
+          ensurePwView().openProposalInLedger(proposalId);
+        },
+      });
+    }
+    return cdView;
+  };
   const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return kbView; };
   const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, onError: e => error(e) }); return thView; };
   const ensurePwView = () => {

@@ -822,3 +822,106 @@
 #ads-workbench .nm-batch-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 #ads-workbench .nm-batch-bar .ads-button { background: rgba(255, 255, 255, 0.14); color: #ffffff; border-color: rgba(255, 255, 255, 0.3); }
 #ads-workbench .nm-batch-bar .ads-button.ads-primary { background: #ffffff; color: var(--amz-brand, #173a39); border-color: #ffffff; font-weight: 700; }
+
+/* Stage 8: Campaign Detail「操作日志」tab + Workbench Ledger inline「日志」drawer */
+#ads-workbench .cd-detail-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 14px 0 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--amz-line, #e0e3de);
+  flex-wrap: wrap;
+}
+#ads-workbench .cd-detail-tab {
+  appearance: none;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+#ads-workbench .cd-detail-tab:hover {
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+}
+#ads-workbench .cd-detail-tab-active {
+  background: var(--amz-brand, #173a39);
+  border-color: var(--amz-brand, #173a39);
+  color: #ffffff !important;
+}
+#ads-workbench .cd-log-readonly-hint { margin: 0 0 10px; font-size: 12.5px; }
+#ads-workbench .cd-log-err { color: var(--amz-attn, #b42352); font-size: 12.5px; font-weight: 600; }
+#ads-workbench .cd-log-link {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--amz-brand, #173a39);
+  font-weight: 600;
+  font-size: 12.5px;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+#ads-workbench .cd-log-link:hover { color: #0f2928; }
+
+#ads-workbench .pw-row-highlight > td {
+  background: #eaf4f1 !important;
+  box-shadow: inset 0 2px 0 var(--amz-brand, #173a39), inset 0 -2px 0 var(--amz-brand, #173a39);
+}
+#ads-workbench .pw-log-row > td {
+  background: var(--amz-panel-2, #f7f8f6) !important;
+  padding: 12px 16px !important;
+}
+#ads-workbench .pw-log-box { display: flex; flex-direction: column; gap: 8px; }
+#ads-workbench .pw-log-heading { font-size: 12.5px; font-weight: 700; color: var(--amz-ink, #17201e); }
+#ads-workbench .pw-log-empty { margin: 0; font-size: 12.5px; }
+#ads-workbench .pw-log-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 8px;
+  background: var(--amz-panel, #ffffff);
+}
+#ads-workbench .pw-log-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+#ads-workbench .pw-log-table thead th {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+  font-weight: 600;
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--amz-line-2, #cfd4ce);
+  white-space: nowrap;
+}
+#ads-workbench .pw-log-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--amz-line, #e0e3de);
+  vertical-align: top;
+}
+#ads-workbench .pw-log-table tbody tr:last-child td { border-bottom: none; }
+#ads-workbench .pw-json-stack { display: flex; flex-direction: column; gap: 4px; }
+#ads-workbench .pw-json-details summary {
+  cursor: pointer;
+  color: var(--amz-brand, #173a39);
+  font-size: 12px;
+  font-weight: 600;
+  user-select: none;
+}
+#ads-workbench .pw-json-pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #142221;
+  color: #e6f2ef;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
