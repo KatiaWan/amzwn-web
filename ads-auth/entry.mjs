@@ -1,4 +1,4 @@
-import { mountAdsWorkbench } from './workbench.mjs?v=20261217-kb-ux1';
+import { mountAdsWorkbench } from './workbench.mjs?v=20261217-p23-s3';
 
 const ALLOWED_TABS = new Set(['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'kb-thresholds']);
 

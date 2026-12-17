@@ -399,3 +399,128 @@
   position: static;
   box-shadow: none;
 }
+
+
+/* Stage 23.3: Collapsible Product Profile panel in Knowledge Base (deep-pine fusion tokens only) */
+#ads-workbench .kb-profile-card { padding: 0; overflow: hidden; }
+#ads-workbench .kb-profile-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  cursor: pointer;
+  background: var(--amz-panel-2, #f7f8f6);
+  border-bottom: 1px solid transparent;
+  user-select: none;
+}
+#ads-workbench .kb-profile-summary::-webkit-details-marker { display: none; }
+#ads-workbench .kb-profile-card[open] .kb-profile-summary { border-bottom-color: var(--amz-line, #e0e3de); }
+#ads-workbench .kb-profile-summary-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#ads-workbench .kb-profile-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--amz-panel, #ffffff);
+  border: 1px solid var(--amz-line, #e0e3de);
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .kb-profile-badge.is-ok {
+  background: var(--amz-ok-soft, #e2f1e8);
+  border-color: var(--amz-ok, #2a7f53);
+  color: var(--amz-ok, #2a7f53);
+}
+#ads-workbench .kb-profile-badge.is-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  border-color: var(--amz-money, #9a5d12);
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .kb-profile-badge.is-empty {
+  background: var(--amz-attn-soft, #fbe7ee);
+  border-color: var(--amz-attn, #d63d6c);
+  color: var(--amz-attn, #d63d6c);
+}
+#ads-workbench .kb-profile-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
+#ads-workbench .kb-profile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#ads-workbench .kb-profile-asins { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#ads-workbench .kb-profile-asin-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--amz-line, #e0e3de);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-sub, #56605c);
+  font-family: var(--amz-mono, ui-monospace, monospace);
+  font-size: 12px;
+  cursor: pointer;
+}
+#ads-workbench .kb-profile-asin-btn.is-active {
+  background: var(--amz-brand-soft, #e2ebe9);
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+  font-weight: 600;
+}
+#ads-workbench .kb-profile-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#ads-workbench .kb-profile-regen-btn {
+  border-color: var(--amz-money, #9a5d12);
+  color: var(--amz-money, #9a5d12);
+  background: var(--amz-money-soft, #fbf1e1);
+}
+#ads-workbench .kb-profile-regen-btn:hover:not(:disabled) {
+  filter: brightness(0.97);
+}
+#ads-workbench .kb-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--amz-line, #e0e3de);
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 10px;
+  overflow: hidden;
+}
+@media (max-width: 760px) {
+  #ads-workbench .kb-profile-grid { grid-template-columns: minmax(0, 1fr); }
+}
+#ads-workbench .kb-profile-cell {
+  background: var(--amz-panel, #ffffff);
+  padding: 11px 14px;
+  min-width: 0;
+}
+#ads-workbench .kb-profile-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amz-sub, #56605c);
+  margin-bottom: 4px;
+}
+#ads-workbench .kb-profile-val {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--amz-ink, #17201e);
+  word-break: break-word;
+}
+#ads-workbench .kb-profile-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+#ads-workbench .kb-profile-manual-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#ads-workbench .kb-profile-manual-title { font-size: 13px; font-weight: 600; color: var(--amz-ink, #17201e); }
+#ads-workbench .kb-profile-priority-note { font-size: 12px; color: var(--amz-brand, #173a39); font-weight: 500; }
+#ads-workbench .kb-profile-textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 70px; }
+#ads-workbench .kb-profile-manual-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

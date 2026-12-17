@@ -1,7 +1,7 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
 import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261216-eu-s1';
-import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-kb-ux1';
+import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-p23-s3';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261216-eu-s1';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';

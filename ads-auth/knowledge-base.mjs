@@ -51,6 +51,11 @@ function formatKbError(err) {
     INVALID_THRESHOLD_VALUE: `阈值「${d?.key ?? ''}」格式无效，请填写数字。`,
     KEYWORD_TOO_LONG: `关键词长度不能超过 80 个字符（${d?.keyword ?? ''}）。`,
     KEYWORD_CANNOT_BE_ASIN: `名单中不能填写 ASIN（${d?.keyword ?? ''}）。`,
+    SP_API_STORE_NOT_ALLOWED: '该店铺未开放私有 SP-API 目录查询权限（按防关联规则仅限授权本店使用）。',
+    SP_API_NOT_CONFIGURED: '服务器尚未配置 SP-API 目录查询凭据。',
+    AI_AUTH_COOLDOWN: '大模型密钥鉴权失败已触发 10 分钟熔断，请检查服务器 .env 的 ARK_API_KEY。',
+    AI_AUTH_FAILED: '大模型密钥鉴权失败，请检查服务器 .env 的 ARK_API_KEY。',
+    MANUAL_NOTES_TOO_LONG: '人工补充定位说明不能超过 4000 字。',
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -92,6 +97,104 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   let competitorInputs = ['', '', ''];
   let nameManuallyEdited = false;
   let saving = false;
+  let profileMap = new Map();
+  let selectedProfileAsin = '';
+  let profileBusy = false;
+
+  function formatProfileTime(iso) {
+    if (!iso) return '尚未自动建档';
+    try {
+      return `生成于 ${new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(iso))}`;
+    } catch {
+      return `生成于 ${String(iso).slice(0, 16)}`;
+    }
+  }
+
+  function renderProductProfile() {
+    const kb = kbs.find(x => x.id === selectedId) || null;
+    if (!kb) return;
+    const ownList = [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])];
+    if (!selectedProfileAsin || !ownList.includes(selectedProfileAsin)) {
+      selectedProfileAsin = ownList[0] || '';
+    }
+    const asinsHost = el('profile-asins');
+    asinsHost.replaceChildren();
+    for (const asin of ownList) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = asin === selectedProfileAsin ? 'kb-profile-asin-btn is-active' : 'kb-profile-asin-btn';
+      btn.textContent = (kb.heroAsins || []).includes(asin) ? `★ ${asin}` : asin;
+      btn.addEventListener('click', () => {
+        selectedProfileAsin = asin;
+        renderProductProfile();
+      });
+      asinsHost.append(btn);
+    }
+
+    const prof = profileMap.get(selectedProfileAsin) || null;
+    const sum = prof?.aiSummary || null;
+    const hasManual = Boolean(prof?.manualNotes && prof.manualNotes.trim());
+    const badge = el('profile-badge');
+    if (sum) {
+      badge.className = 'kb-profile-badge is-ok';
+      badge.textContent = hasManual ? '已建档 · 含人工补充' : '已自动建档';
+    } else if (prof?.generatedAt) {
+      badge.className = 'kb-profile-badge is-warn';
+      badge.textContent = hasManual ? '已存原文（待重提炼）· 含人工补充' : '已存原文（待重提炼）';
+    } else {
+      badge.className = 'kb-profile-badge is-empty';
+      badge.textContent = hasManual ? '未自动建档 · 含人工补充' : '尚未建档';
+    }
+
+    el('profile-time').textContent = selectedProfileAsin
+      ? `${selectedProfileAsin} · ${formatProfileTime(prof?.generatedAt)}${prof?.isFresh ? '（30天缓存有效）' : ''}`
+      : '无可用自家 ASIN';
+    el('profile-positioning').textContent = sum?.positioning || '尚未生成，点右侧「重新生成」即可从官方 Listing 自动提炼。';
+    el('profile-audience').textContent = sum?.audience || '—';
+    el('profile-compat').textContent = sum?.compat || '—';
+    el('profile-negrule').textContent = sum?.negRule || '—';
+    el('profile-manual').value = prof?.manualNotes || '';
+    el('profile-manual-status').textContent = prof?.manualUpdatedAt
+      ? `人工说明保存于 ${formatProfileTime(prof.manualUpdatedAt).replace(/^生成于\s*/, '')}`
+      : '';
+    el('profile-regen').disabled = profileBusy || !selectedProfileAsin;
+    el('profile-manual-save').disabled = profileBusy || !selectedProfileAsin;
+  }
+
+  async function loadProductProfiles() {
+    const storeId = getStoreId();
+    const kb = kbs.find(x => x.id === selectedId) || null;
+    if (!storeId || !kb) return;
+    const ownList = [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])];
+    profileMap = new Map();
+    selectedProfileAsin = ownList[0] || '';
+    el('profile-error').hidden = true;
+    el('profile-badge').className = 'kb-profile-badge';
+    el('profile-badge').textContent = '加载中…';
+    if (!ownList.length) {
+      renderProductProfile();
+      return;
+    }
+    try {
+      const q = new URLSearchParams({
+        storeId,
+        countryCode,
+        asins: ownList.join(','),
+      });
+      const res = await call(`/ads-auth/proposals/product-profiles?${q.toString()}`);
+      if (disposed || selectedId !== kb.id) return;
+      for (const p of res?.profiles || []) {
+        profileMap.set(p.asin, p);
+      }
+      renderProductProfile();
+    } catch (e) {
+      if (!disposed && selectedId === kb.id) {
+        el('profile-error').hidden = false;
+        el('profile-error').textContent = formatKbError(e);
+        renderProductProfile();
+      }
+    }
+  }
 
   root.innerHTML = `
     <div class="kb-layout" data-kb-layout>
@@ -137,6 +240,55 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           <div class="kb-tags-row" data-kb-tags></div>
           <div class="kb-history-banner" data-kb-history-banner hidden></div>
           <div class="kb-weekly-banner" data-kb-weekly-banner hidden></div>
+
+          <details class="kb-card kb-profile-card" data-kb-profile-card>
+            <summary class="kb-profile-summary">
+              <div class="kb-profile-summary-left">
+                <span class="kb-card-title">🧠 产品理解（Listing 自动建档）</span>
+                <span class="kb-profile-badge" data-kb-profile-badge>加载中…</span>
+              </div>
+              <span class="ads-subtle kb-profile-toggle-hint">展开查看 / 编辑人工补充 ▾</span>
+            </summary>
+            <div class="kb-profile-body">
+              <div class="kb-profile-bar">
+                <div class="kb-profile-asins" data-kb-profile-asins></div>
+                <div class="kb-profile-actions">
+                  <span class="ads-subtle" data-kb-profile-time></span>
+                  <button type="button" class="ads-button kb-profile-regen-btn" data-kb-profile-regen title="重新拉取官方 Listing 并调用大模型提炼四句话（消耗 1 次豆包调用）">重新生成</button>
+                </div>
+              </div>
+              <p class="ads-error" data-kb-profile-error role="alert" hidden></p>
+              <div class="kb-profile-grid" data-kb-profile-grid>
+                <div class="kb-profile-cell">
+                  <div class="kb-profile-label">定位</div>
+                  <div class="kb-profile-val" data-kb-profile-positioning>—</div>
+                </div>
+                <div class="kb-profile-cell">
+                  <div class="kb-profile-label">人群场景</div>
+                  <div class="kb-profile-val" data-kb-profile-audience>—</div>
+                </div>
+                <div class="kb-profile-cell">
+                  <div class="kb-profile-label">兼容清单</div>
+                  <div class="kb-profile-val" data-kb-profile-compat>—</div>
+                </div>
+                <div class="kb-profile-cell">
+                  <div class="kb-profile-label">判断规则</div>
+                  <div class="kb-profile-val" data-kb-profile-negrule>—</div>
+                </div>
+              </div>
+              <div class="kb-profile-manual">
+                <div class="kb-profile-manual-head">
+                  <label for="kb-profile-manual-input" class="kb-profile-manual-title">人工补充定位说明</label>
+                  <span class="kb-profile-priority-note">人工补充说明优先级最高，与自动提炼冲突时以人工为准。</span>
+                </div>
+                <textarea id="kb-profile-manual-input" class="kb-textarea kb-profile-textarea" rows="3" maxlength="4000" data-kb-profile-manual placeholder="例如：本款仅支持 Windows / Linux / HDMI 2.0 / USB4，不兼容 Mac/Apple 配件，可承接游戏/剪辑/办公多屏场景…"></textarea>
+                <div class="kb-profile-manual-foot">
+                  <button type="button" class="ads-button ads-primary" data-kb-profile-manual-save>保存说明</button>
+                  <span class="ads-subtle" data-kb-profile-manual-status></span>
+                </div>
+              </div>
+            </div>
+          </details>
 
           <section class="kb-card" data-kb-margin-card>
             <div class="kb-card-head">
@@ -1623,6 +1775,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     battleFilter = 'all';
     selectedWeek = null;
     expandedKwCampaigns.clear();
+    loadProductProfiles();
     loadMargins(null);
     loadBattle(null);
     loadSettings();
@@ -2028,6 +2181,71 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       overrides[def.key] = raw === '' ? null : Number(raw);
     }
     saveKbThresholdOverrides(overrides);
+  });
+
+  el('profile-regen').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    if (!storeId || !selectedProfileAsin || profileBusy) return;
+    profileBusy = true;
+    el('profile-error').hidden = true;
+    el('profile-regen').disabled = true;
+    el('profile-manual-save').disabled = true;
+    el('profile-time').textContent = `${selectedProfileAsin} · 正在拉取官方 Listing 并提炼产品定位（约 5–15 秒）…`;
+    try {
+      const res = await call('/ads-auth/proposals/product-profiles/generate', {
+        method: 'POST',
+        body: { storeId, countryCode, asins: [selectedProfileAsin], force: true },
+        timeoutMs: 90000,
+      });
+      if (disposed) return;
+      const item = res?.items?.[0];
+      if (item && item.status === 'failed') {
+        el('profile-error').hidden = false;
+        el('profile-error').textContent = formatKbError({ code: item.errorCode || 'GENERATE_FAILED' });
+      }
+      await loadProductProfiles();
+    } catch (e) {
+      if (!disposed) {
+        el('profile-error').hidden = false;
+        el('profile-error').textContent = formatKbError(e);
+      }
+    } finally {
+      profileBusy = false;
+      if (!disposed) renderProductProfile();
+    }
+  });
+
+  el('profile-manual-save').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    if (!storeId || !selectedProfileAsin || profileBusy) return;
+    profileBusy = true;
+    el('profile-error').hidden = true;
+    el('profile-manual-save').disabled = true;
+    el('profile-manual-status').textContent = '正在保存人工补充说明…';
+    try {
+      const res = await call('/ads-auth/proposals/product-profiles/manual-notes', {
+        method: 'POST',
+        body: {
+          storeId,
+          countryCode,
+          asin: selectedProfileAsin,
+          manualNotes: el('profile-manual').value,
+        },
+      });
+      if (disposed) return;
+      if (res?.profile) profileMap.set(res.profile.asin, res.profile);
+      renderProductProfile();
+      el('profile-manual-status').textContent = '已保存（最高优先级，自动建档永不覆盖）';
+    } catch (e) {
+      if (!disposed) {
+        el('profile-error').hidden = false;
+        el('profile-error').textContent = formatKbError(e);
+        el('profile-manual-status').textContent = '';
+      }
+    } finally {
+      profileBusy = false;
+      if (!disposed) renderProductProfile();
+    }
   });
 
   el('lists-save').addEventListener('click', async () => {
