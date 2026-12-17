@@ -647,12 +647,15 @@ html.amz-collapsed .amz-health { justify-content: center; padding: 8px 0; }
 /* ============================================================================
    4. /ads-auth/ 全面统一（去彩虹糖 KPI + 统一第 22 期知识库蓝灰为深松绿）
    ============================================================================ */
-#ads-workbench {
+#ads-workbench,
+#ads-workbench.tool-shell {
   color: var(--amz-ink) !important;
   gap: 16px !important;
-  max-width: 1360px !important;
-  width: 100%;
-  padding: 20px clamp(16px, 2.4vw, 28px) 56px !important;
+  max-width: none !important;
+  width: 100% !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  padding: 20px clamp(14px, 2vw, 24px) 56px !important;
 }
 #ads-workbench h1 {
   font-size: 21px !important;

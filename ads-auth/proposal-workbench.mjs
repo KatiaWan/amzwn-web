@@ -1,5 +1,5 @@
 import { createCampaignLink } from './campaign-link.mjs';
-import { siteInfo } from './sites.mjs?v=20261217-p23-s6';
+import { siteInfo } from './sites.mjs?v=20261217-p23-s6b';
 
 const STATUS_META = {
   pending:        { label: '待处理', cls: 'pw-badge-muted' },
@@ -426,7 +426,8 @@ export function mountProposalWorkbench(root, {
       tdDet.textContent = formatExecDetail(row);
 
       const tdOps = document.createElement('td');
-      tdOps.className = 'pw-ops-cell';
+      const opsWrap = document.createElement('div');
+      opsWrap.className = 'pw-ops-wrap';
       if (row.status === 'approved') {
         const b = document.createElement('button');
         b.type = 'button';
@@ -434,7 +435,7 @@ export function mountProposalWorkbench(root, {
         b.dataset.pwRevoke = row.id;
         b.textContent = '撤回';
         b.addEventListener('click', () => doAction('revoke', [row.id], '确定撤回这张排队中的单子？将回到待处理并从否词库移除。'));
-        tdOps.appendChild(b);
+        opsWrap.appendChild(b);
       } else if (row.status === 'adopted_manual') {
         const b = document.createElement('button');
         b.type = 'button';
@@ -442,7 +443,7 @@ export function mountProposalWorkbench(root, {
         b.dataset.pwRevoke = row.id;
         b.textContent = '撤销';
         b.addEventListener('click', () => doAction('revoke', [row.id], '将回到待处理并从否词库移除，若已手动在后台挂了需要自己去删。确定撤销？'));
-        tdOps.appendChild(b);
+        opsWrap.appendChild(b);
       } else if (row.status === 'executed' || row.status === 'applied') {
         const b = document.createElement('button');
         b.type = 'button';
@@ -450,7 +451,7 @@ export function mountProposalWorkbench(root, {
         b.dataset.pwRollback = row.id;
         b.textContent = '回滚 ↩';
         b.addEventListener('click', () => doAction('rollback', [row.id], '执行器将撤下已挂的否定并回读确认。确定发起回滚？'));
-        tdOps.appendChild(b);
+        opsWrap.appendChild(b);
       } else if (row.status === 'failed') {
         const b1 = document.createElement('button');
         b1.type = 'button';
@@ -464,10 +465,11 @@ export function mountProposalWorkbench(root, {
         b2.dataset.pwRollback = row.id;
         b2.textContent = '回滚 ↩';
         b2.addEventListener('click', () => doAction('rollback', [row.id], '执行器将撤下已挂上的部分并回读确认。确定回滚？'));
-        tdOps.append(b1, b2);
+        opsWrap.append(b1, b2);
       } else {
-        tdOps.textContent = '—';
+        opsWrap.textContent = '—';
       }
+      tdOps.appendChild(opsWrap);
 
       tr.append(tdType, tdVal, tdProd, tdAct, tdSt, tdWho, tdDet, tdOps);
       tb.appendChild(tr);

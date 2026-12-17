@@ -1,5 +1,5 @@
 import { createCampaignLink } from './campaign-link.mjs';
-import { siteInfo } from './sites.mjs?v=20261217-p23-s6';
+import { siteInfo } from './sites.mjs?v=20261217-p23-s6b';
 
 const CAND_TYPE_LABEL = {
   exact_term: '具体词',
@@ -440,7 +440,7 @@ export function mountNegativeManager(root, {
     const box = document.createElement('div');
     box.className = 'nm-expand-box';
 
-    // Left: targets checkboxes
+    // Left: targets aligned mini-table (matching parent column order: 点击 / 订单 / 花费)
     const left = document.createElement('div');
     left.className = 'nm-expand-targets';
     const lh = document.createElement('div');
@@ -448,12 +448,23 @@ export function mountNegativeManager(root, {
     lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
     left.appendChild(lh);
 
-    const list = document.createElement('div');
-    list.className = 'nm-expand-list';
+    const listWrap = document.createElement('div');
+    listWrap.className = 'nm-expand-table-wrap';
+    const miniTbl = document.createElement('table');
+    miniTbl.className = 'nm-expand-table';
+    miniTbl.innerHTML = `<thead><tr>
+      <th style="width:34px">选</th>
+      <th>广告活动 / 广告组</th>
+      <th class="ads-number" style="width:68px">点击</th>
+      <th class="ads-number" style="width:62px">订单</th>
+      <th class="ads-number" style="width:92px">花费</th>
+    </tr></thead>`;
+    const miniTb = document.createElement('tbody');
     origTargets.forEach((t, idx) => {
       const k = targetKey(t, idx);
-      const item = document.createElement('label');
-      item.className = 'nm-expand-target-item';
+      const mtr = document.createElement('tr');
+
+      const tdC = document.createElement('td');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = st.selectedTargetKeys.has(k);
@@ -463,29 +474,42 @@ export function mountNegativeManager(root, {
         else st.selectedTargetKeys.delete(k);
         renderTable();
       });
-      item.appendChild(cb);
-      item.appendChild(createCampaignLink({
+      tdC.appendChild(cb);
+
+      const tdName = document.createElement('td');
+      tdName.className = 'nm-expand-name-cell';
+      tdName.appendChild(createCampaignLink({
         campaignId: t.campaignId,
         campaignName: t.campaignName,
         storeId,
         countryCode: cc,
         onOpenCampaign,
       }));
-      if (t.adGroupName) {
+      if (t.adGroupName && t.adGroupName !== t.campaignName) {
         const ag = document.createElement('span');
         ag.className = 'ads-subtle';
         ag.textContent = ` › ${t.adGroupName}`;
-        item.appendChild(ag);
+        tdName.appendChild(ag);
       }
-      if (t.clicks != null || t.cost != null) {
-        const stat = document.createElement('span');
-        stat.className = 'pw-mono ads-subtle nm-target-stat';
-        stat.textContent = `${fmtNum(t.clicks)} 点 / ${fmtMoney(t.cost, sym)} / ${fmtNum(t.orders ?? 0)} 单`;
-        item.appendChild(stat);
-      }
-      list.appendChild(item);
+
+      const tdClk = document.createElement('td');
+      tdClk.className = 'ads-number pw-mono';
+      tdClk.textContent = t.clicks != null ? fmtNum(t.clicks) : '—';
+
+      const tdOrd = document.createElement('td');
+      tdOrd.className = 'ads-number pw-mono';
+      tdOrd.textContent = t.orders != null ? fmtNum(t.orders) : '—';
+
+      const tdCst = document.createElement('td');
+      tdCst.className = 'ads-number pw-mono';
+      tdCst.textContent = t.cost != null ? fmtMoney(t.cost, sym) : '—';
+
+      mtr.append(tdC, tdName, tdClk, tdOrd, tdCst);
+      miniTb.appendChild(mtr);
     });
-    left.appendChild(list);
+    miniTbl.appendChild(miniTb);
+    listWrap.appendChild(miniTbl);
+    left.appendChild(listWrap);
 
     // Right: matchType dropdown + freshness + phrase members/dedup info
     const right = document.createElement('div');
@@ -563,7 +587,8 @@ export function mountNegativeManager(root, {
 
     if (isSuggested) {
       const thCheck = document.createElement('th');
-      thCheck.style.width = '38px';
+      thCheck.style.width = '40px';
+      thCheck.className = 'nm-sticky-col-1';
       const allCb = document.createElement('input');
       allCb.type = 'checkbox';
       allCb.setAttribute('aria-label', '全选当前页');
@@ -580,20 +605,23 @@ export function mountNegativeManager(root, {
       trH.appendChild(thCheck);
     }
 
+    const thTerm = makeSortableTh('搜索词', 'value', { width: '185px' });
+    thTerm.classList.add(isSuggested ? 'nm-sticky-col-2' : 'nm-sticky-col-1-only');
+
     trH.append(
-      makeSortableTh('搜索词', 'value', { width: '175px' }),
-      makeSortableTh('类型', 'candidateType', { width: '80px' }),
+      thTerm,
+      makeSortableTh('类型', 'candidateType', { width: '76px' }),
       makeSortableTh('否定方式', 'matchType', { width: '132px' }),
-      makeSortableTh('挂在哪', null, { width: '165px' }),
+      makeSortableTh('挂在哪', null, { width: '150px' }),
       makeSortableTh('产品', 'asin', { width: '175px' }),
-      makeSortableTh('点击', 'clicks', { width: '70px', isNum: true }),
-      makeSortableTh('订单', 'orders', { width: '64px', isNum: true }),
-      makeSortableTh('转化率', 'cvr', { width: '78px', isNum: true }),
+      makeSortableTh('点击', 'clicks', { width: '68px', isNum: true }),
+      makeSortableTh('订单', 'orders', { width: '60px', isNum: true }),
+      makeSortableTh('转化率', 'cvr', { width: '74px', isNum: true }),
       makeSortableTh('花费', 'cost', { width: '92px', isNum: true }),
-      makeSortableTh('紧急程度', 'urgency', { width: '88px' }),
-      makeSortableTh('相关性', 'relevance', { width: '136px' }),
-      makeSortableTh('建议否的原因', null, { width: '280px' }),
-      makeSortableTh('操作', null, { width: isSuggested ? '156px' : '90px' }),
+      makeSortableTh('紧急程度', 'urgency', { width: '86px' }),
+      makeSortableTh('相关性', 'relevance', { width: '138px' }),
+      makeSortableTh('建议否的原因', null, { width: '250px' }),
+      makeSortableTh('操作', null, { width: isSuggested ? '176px' : '88px' }),
     );
     thead.appendChild(trH);
     tbl.appendChild(thead);
@@ -608,6 +636,7 @@ export function mountNegativeManager(root, {
 
       if (isSuggested) {
         const tdCb = document.createElement('td');
+        tdCb.className = 'nm-sticky-col-1';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.dataset.nmCheck = row.id;
@@ -621,8 +650,9 @@ export function mountNegativeManager(root, {
         tr.appendChild(tdCb);
       }
 
-      // 搜索词
+      // 搜索词 (sticky-locked on left so scrolling right never hides the keyword!)
       const tdTerm = document.createElement('td');
+      tdTerm.className = isSuggested ? 'nm-sticky-col-2' : 'nm-sticky-col-1-only';
       const strong = document.createElement('strong');
       strong.textContent = row.value;
       if (row.candidateType === 'phrase' && row.evidence?.memberSamples?.length) {
@@ -681,31 +711,33 @@ export function mountNegativeManager(root, {
         u === 'urgent' ? 'pw-badge-attn' : u === 'warn' ? 'pw-badge-warn' : 'pw-badge-muted',
       ));
 
-      // 相关性
+      // 相关性 (keep <td> native table-cell so row background fills 100% seamlessly!)
       const tdRel = document.createElement('td');
-      tdRel.className = 'nm-rel-cell';
+      const relWrap = document.createElement('div');
+      relWrap.className = 'nm-rel-wrap';
       if (row.relevance === 'related') {
-        tdRel.appendChild(makeBadge(
+        relWrap.appendChild(makeBadge(
           '🔗 关联流量·慎否',
           'pw-badge-ok',
           '人群场景匹配，只是窗口内未转化，误否会伤流量',
         ));
       } else if (row.relevance === 'borderline') {
-        tdRel.appendChild(makeBadge('边缘', 'pw-badge-warn'));
+        relWrap.appendChild(makeBadge('边缘', 'pw-badge-warn'));
       } else if (row.relevance === 'unrelated') {
         const s = document.createElement('span');
         s.className = 'ads-subtle';
         s.textContent = '无关';
-        tdRel.appendChild(s);
+        relWrap.appendChild(s);
       } else {
-        tdRel.textContent = '—';
+        relWrap.textContent = '—';
       }
       if (row.evidence.allowlistBadge) {
-        tdRel.append(' ', makeBadge('放行名单', 'pw-badge-money', row.evidence.allowlistNote || '命中放行名单'));
+        relWrap.appendChild(makeBadge('放行名单', 'pw-badge-money', row.evidence.allowlistNote || '命中放行名单'));
       }
       if (!row.product?.hasProfile) {
-        tdRel.append(' ', makeBadge('⚠️ 未建档', 'pw-badge-warn', '该 ASIN 尚未生成产品理解档案'));
+        relWrap.appendChild(makeBadge('⚠️ 未建档', 'pw-badge-warn', '该 ASIN 尚未生成产品理解档案'));
       }
+      tdRel.appendChild(relWrap);
 
       // 建议否的原因
       const tdReason = document.createElement('td');
@@ -718,9 +750,10 @@ export function mountNegativeManager(root, {
         tdReason.appendChild(stTag);
       }
 
-      // 操作
+      // 操作 (inner flex wrapper so <td> keeps seamless table-cell row background & single-line buttons!)
       const tdOps = document.createElement('td');
-      tdOps.className = 'pw-ops-cell';
+      const opsWrap = document.createElement('div');
+      opsWrap.className = 'pw-ops-wrap';
       if (isSuggested) {
         const btnAdopt = document.createElement('button');
         btnAdopt.type = 'button';
@@ -749,7 +782,7 @@ export function mountNegativeManager(root, {
           else { ensureEditState(row); expandedIds.add(row.id); }
           renderTable();
         });
-        tdOps.append(btnAdopt, btnIgnore, btnExpand);
+        opsWrap.append(btnAdopt, btnIgnore, btnExpand);
       } else {
         const btnRestore = document.createElement('button');
         btnRestore.type = 'button';
@@ -757,8 +790,9 @@ export function mountNegativeManager(root, {
         btnRestore.dataset.nmRestore = row.id;
         btnRestore.textContent = '恢复';
         btnRestore.addEventListener('click', () => submitAction('restore', [row.id]));
-        tdOps.appendChild(btnRestore);
+        opsWrap.appendChild(btnRestore);
       }
+      tdOps.appendChild(opsWrap);
 
       tr.append(tdTerm, tdType, tdMatch, tdWhere, tdProd, tdClicks, tdOrders, tdCvr, tdCost, tdUrg, tdRel, tdReason, tdOps);
       tb.appendChild(tr);
@@ -788,8 +822,10 @@ export function mountNegativeManager(root, {
     tbl.className = 'pw-table nm-table';
     const thead = document.createElement('thead');
     const trH = document.createElement('tr');
+    const thAppliedVal = makeSortableTh('否词', 'value', { width: '190px' });
+    thAppliedVal.classList.add('nm-sticky-col-1-only');
     trH.append(
-      makeSortableTh('否词', 'value', { width: '185px' }),
+      thAppliedVal,
       makeSortableTh('匹配方式', 'matchType', { width: '132px' }),
       makeSortableTh('挂在哪', null, { width: '190px' }),
       makeSortableTh('产品', null, { width: '175px' }),
@@ -809,6 +845,7 @@ export function mountNegativeManager(root, {
       tr.dataset.nmAppliedRow = row.id;
 
       const tdVal = document.createElement('td');
+      tdVal.className = 'nm-sticky-col-1-only';
       const strong = document.createElement('strong');
       strong.textContent = row.value || '—';
       tdVal.appendChild(strong);
