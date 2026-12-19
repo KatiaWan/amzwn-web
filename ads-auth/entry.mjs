@@ -1,6 +1,6 @@
-import { mountAdsWorkbench } from './workbench.mjs?v=20261217-p19-a1';
+import { mountAdsWorkbench } from './workbench.mjs?v=20261219-p24-s6';
 
-const ALLOWED_TABS = new Set(['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'proposal-workbench', 'negative-manager', 'kb-thresholds']);
+const ALLOWED_TABS = new Set(['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'proposal-workbench', 'negative-manager', 'ops-cards', 'kb-thresholds']);
 
 function initialTabFromUrl() {
   try {

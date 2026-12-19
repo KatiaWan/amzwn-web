@@ -18,8 +18,14 @@ const ACTION_LABELS = {
   add_ad_group_negative_exact: '广告组级否定精准',
   add_campaign_negative_phrase: '活动级否定词组',
   update_bid: '调整竞价',
-  update_placement: '调整广告位',
-  update_budget: '调整预算',
+  update_keyword_bid: '调整关键词竞价',
+  update_target_bid: '调整定向竞价',
+  pause_target: '暂停投放',
+  enable_target: '恢复投放',
+  update_placement: '调整广告位加成',
+  update_budget: '调整日预算',
+  pause_campaign: '暂停活动',
+  enable_campaign: '恢复活动',
   create_exact_campaign: '新建精准活动',
 };
 
@@ -28,7 +34,14 @@ const TYPE_LABELS = {
   bid_adjust: '竞价',
   placement_adjust: '广告位',
   budget_adjust: '预算',
+  manual: '人工',
   keyword_promote: '转正',
+};
+
+const OPS_DIR_META = {
+  boost: { text: '加码', cls: 'pw-badge-ok' },
+  cut: { text: '降价/收预算', cls: 'pw-badge-warn' },
+  pause: { text: '有关闭选项', cls: 'pw-badge-attn' },
 };
 
 const fmtDateTime = v => {
@@ -53,29 +66,86 @@ function shortUser(u) {
   return s.length > 10 ? `${s.slice(0, 8)}…` : s;
 }
 
-function formatExecDetail(row) {
+function formatOpsVal(action, val, sym = '$') {
+  if (!val || typeof val !== 'object') return '—';
+  if (action === 'update_budget' || val.budget != null) {
+    return val.budget != null && Number.isFinite(Number(val.budget)) ? `${fmtMoney(val.budget, sym)}/日` : '—';
+  }
+  if (action === 'update_keyword_bid' || action === 'update_target_bid' || action === 'update_bid' || val.bid != null) {
+    return val.bid != null && Number.isFinite(Number(val.bid)) ? fmtMoney(val.bid, sym) : '—';
+  }
+  if (action === 'pause_campaign' || action === 'enable_campaign' || action === 'pause_target' || action === 'enable_target' || val.state != null) {
+    const s = String(val.state || '').toUpperCase();
+    if (s === 'ENABLED') return '启用';
+    if (s === 'PAUSED') return '暂停';
+    return s || '—';
+  }
+  if (action === 'update_placement' || val.placements != null) {
+    const pl = val.placements || {};
+    const t = Number(pl.PLACEMENT_TOP ?? 0);
+    const r = Number(pl.PLACEMENT_REST_OF_SEARCH ?? 0);
+    const p = Number(pl.PLACEMENT_PRODUCT_PAGE ?? 0);
+    return `TOS ${t}% / ROS ${r}% / PP ${p}%`;
+  }
+  return '—';
+}
+
+function getRowDisplayObject(row) {
+  if (row.proposalType === 'negative_keyword') return row.value;
+  const t0 = Array.isArray(row.targets) ? row.targets[0] : null;
+  if (row.targetLevel === 'campaign') {
+    return t0?.campaignName || row.evidence?.campaignName || row.value;
+  }
+  return t0?.targetText || t0?.keywordText || row.value;
+}
+
+function formatExecDetail(row, sym = '$') {
   const log = row.executionLog || {};
   const parts = [];
-  const totalTargets = Array.isArray(row.targets) ? row.targets.length : 0;
-  if (log.createdCount != null || log.existedCount != null) {
-    parts.push(`执行对象 ${totalTargets} 个（新建 ${log.createdCount ?? 0} / 已存在跳过 ${log.existedCount ?? 0}）`);
-  } else if (totalTargets > 0) {
-    parts.push(`执行对象 ${totalTargets} 个`);
+  const isNeg = row.proposalType === 'negative_keyword';
+
+  if (!isNeg) {
+    const curStr = formatOpsVal(row.action, row.currentValue, sym);
+    const propStr = formatOpsVal(row.action, row.proposedValue, sym);
+    const origProp = log.operatorEdits?.originalProposedValue || log.operatorEdits?.original?.proposedValue;
+    let chain = `${curStr} → ${propStr}`;
+    if (origProp) {
+      const origStr = formatOpsVal(row.action, origProp, sym);
+      if (origStr !== propStr) {
+        chain = `${curStr} → ${propStr}（运营改：原 ${origStr}）`;
+      }
+    }
+    if (log.readbackValue) {
+      chain += ` → 回读 ${formatOpsVal(row.action, log.readbackValue, sym)}`;
+    }
+    parts.push(chain);
+  } else {
+    const totalTargets = Array.isArray(row.targets) ? row.targets.length : 0;
+    if (log.createdCount != null || log.existedCount != null) {
+      parts.push(`执行对象 ${totalTargets} 个（新建 ${log.createdCount ?? 0} / 已存在跳过 ${log.existedCount ?? 0}）`);
+    } else if (totalTargets > 0) {
+      parts.push(`执行对象 ${totalTargets} 个`);
+    }
   }
+
   if (log.readbackSummary) {
     parts.push(`回读验证 ${log.readbackSummary}`);
   }
   if (log.rollbackSummary) {
     parts.push(`回滚：${log.rollbackSummary}`);
   }
-  if (log.operatorEdits?.changedFields?.length) {
+  if (isNeg && log.operatorEdits?.changedFields?.length) {
     parts.push(`运营微调：${log.operatorEdits.changedFields.join('/')}`);
+  }
+  if (log.autoIgnoredBy) {
+    parts.push(log.autoIgnoredBy === 'pause_campaign_adopted' ? '二选一自动忽略（已选暂停活动）' : '二选一自动忽略（已选收预算）');
   }
   if (log.lastError) {
     parts.push(`错误：${log.lastError}`);
   }
-  if (!parts.length && row.status === 'adopted_manual') {
-    return '执行器关闭 · 已记入否词库，请手动到后台挂否';
+  if (row.status === 'adopted_manual') {
+    if (isNeg && !parts.length) return '执行器关闭 · 已记入否词库，请手动到后台挂否';
+    if (!isNeg) parts.push('执行器关闭 · 请手动到后台修改');
   }
   return parts.join(' · ') || '—';
 }
@@ -127,6 +197,7 @@ export function mountProposalWorkbench(root, {
   getCountryCode = () => 'US',
   onError = () => {},
   onOpenNegativeManager = () => {},
+  onOpenOpsCards = () => {},
   onOpenCampaign = null,
 }) {
   let subTab = 'pending'; // 'pending' | 'ledger' | 'ignored'
@@ -209,7 +280,7 @@ export function mountProposalWorkbench(root, {
       pill.textContent = '执行器：关（采纳后需手动去后台挂）';
       pill.className = 'pw-exec-pill pw-exec-off';
       el('kpi-exec').textContent = '关闭（手动记账）';
-      el('kpi-exec-sub').textContent = '第 7 段开闸前零亚马逊写调用';
+      el('kpi-exec-sub').textContent = '执行器关闭时零亚马逊写调用';
     }
   }
 
@@ -258,10 +329,21 @@ export function mountProposalWorkbench(root, {
       const left = document.createElement('div');
       const h3 = document.createElement('h3');
       h3.className = 'pw-section-title';
-      h3.textContent = `${sec.label} · 待处理 ${sec.pendingCount} 条`;
-      if (sec.urgentCount > 0) {
-        const uBadge = makeBadge(`紧急 ${sec.urgentCount} 条`, 'pw-badge-attn');
-        h3.append(' ', uBadge);
+      const isOpsSec = sec.proposalType === 'activity_ops';
+      if (isOpsSec) {
+        const campCnt = sec.pendingCampaignCount ?? sec.pendingCount ?? 0;
+        const propCnt = sec.pendingProposalCount ?? 0;
+        const urgCamp = sec.urgentCampaignCount ?? sec.urgentCount ?? 0;
+        h3.textContent = `${sec.label} · 待处理 ${campCnt} 个活动（共 ${propCnt} 条建议）`;
+        if (urgCamp > 0) {
+          h3.append(' ', makeBadge(`紧急 ${urgCamp} 个`, 'pw-badge-attn'));
+        }
+      } else {
+        h3.textContent = `${sec.label} · 待处理 ${sec.pendingCount} 条`;
+        if (sec.urgentCount > 0) {
+          const uBadge = makeBadge(`紧急 ${sec.urgentCount} 条`, 'pw-badge-attn');
+          h3.append(' ', uBadge);
+        }
       }
       const desc = document.createElement('p');
       desc.className = 'ads-subtle pw-section-desc';
@@ -271,11 +353,98 @@ export function mountProposalWorkbench(root, {
       const goBtn = document.createElement('button');
       goBtn.type = 'button';
       goBtn.className = 'ads-button ads-primary';
-      goBtn.dataset.pwGotoNegatives = '1';
-      goBtn.textContent = '去否词管理批量处理 →';
-      goBtn.addEventListener('click', () => onOpenNegativeManager('suggested'));
+      if (isOpsSec) {
+        goBtn.dataset.pwGotoOpsCards = '1';
+        goBtn.textContent = '去活动操作卡 →';
+        goBtn.addEventListener('click', () => onOpenOpsCards());
+      } else {
+        goBtn.dataset.pwGotoNegatives = '1';
+        goBtn.textContent = '去否词管理批量处理 →';
+        goBtn.addEventListener('click', () => onOpenNegativeManager('suggested'));
+      }
       head.append(left, goBtn);
       card.appendChild(head);
+
+      if (isOpsSec) {
+        const topCamps = sec.topCampaigns || [];
+        if (!topCamps.length) {
+          const p = document.createElement('p');
+          p.className = 'ads-subtle';
+          p.textContent = '当前没有待处理的活动操作卡（竞价 / 广告位 / 预算）。';
+          card.appendChild(p);
+        } else {
+          const subCaption = document.createElement('p');
+          subCaption.className = 'ads-subtle pw-mini-caption';
+          subCaption.textContent = `近 7 天花费最高的前 ${topCamps.length} 个活动（逐卡微调终值、看三个广告位与有效出价请进「活动操作卡」）`;
+          card.appendChild(subCaption);
+
+          const wrap = document.createElement('div');
+          wrap.className = 'ads-table-wrap pw-table-wrap';
+          const tbl = document.createElement('table');
+          tbl.className = 'pw-table';
+          tbl.innerHTML = `<thead><tr>
+            <th style="width:260px">广告活动</th>
+            <th style="width:220px">产品</th>
+            <th class="ads-number" style="width:105px">7天花费</th>
+            <th class="ads-number" style="width:82px">7天订单</th>
+            <th class="ads-number" style="width:92px">待处理项</th>
+            <th style="width:180px">调整方向</th>
+          </tr></thead>`;
+          const tb = document.createElement('tbody');
+          const storeId = getStoreId();
+          const cc = getCountryCode();
+          for (const cp of topCamps) {
+            const tr = document.createElement('tr');
+            if (cp.urgentCount > 0) tr.className = 'pw-row-urgent';
+
+            const tdCamp = document.createElement('td');
+            tdCamp.appendChild(createCampaignLink({
+              campaignId: cp.campaignId,
+              campaignName: cp.campaignName,
+              storeId,
+              countryCode: cc,
+              onOpenCampaign,
+            }));
+            if (cp.urgentCount > 0) {
+              tdCamp.append(' ', makeBadge(`紧急 ${cp.urgentCount}`, 'pw-badge-attn'));
+            }
+
+            const tdProd = document.createElement('td');
+            tdProd.appendChild(makeProductCell({ asin: cp.asin, product: cp.product }));
+
+            const tdCost = document.createElement('td');
+            tdCost.className = 'ads-number pw-mono';
+            tdCost.textContent = fmtMoney(cp.cost7d, sym);
+
+            const tdOrd = document.createElement('td');
+            tdOrd.className = 'ads-number pw-mono';
+            tdOrd.textContent = fmtNum(cp.orders7d);
+
+            const tdCnt = document.createElement('td');
+            tdCnt.className = 'ads-number pw-mono';
+            tdCnt.textContent = `${cp.proposalCount} 条`;
+
+            const tdDir = document.createElement('td');
+            const dirs = cp.directions || [];
+            if (!dirs.length) {
+              tdDir.textContent = '—';
+            } else {
+              for (const d of dirs) {
+                const dm = OPS_DIR_META[d];
+                if (dm) tdDir.append(makeBadge(dm.text, dm.cls), ' ');
+              }
+            }
+
+            tr.append(tdCamp, tdProd, tdCost, tdOrd, tdCnt, tdDir);
+            tb.appendChild(tr);
+          }
+          tbl.appendChild(tb);
+          wrap.appendChild(tbl);
+          card.appendChild(wrap);
+        }
+        body.appendChild(card);
+        continue;
+      }
 
       if (!sec.topItems?.length) {
         const p = document.createElement('p');
@@ -503,7 +672,7 @@ export function mountProposalWorkbench(root, {
     if (!items.length) {
       const p = document.createElement('p');
       p.className = 'ads-subtle';
-      p.textContent = '台账为空：您在「否词管理」采纳提案后，这里会全程记录状态、执行详情与撤销/回滚入口。';
+      p.textContent = '台账为空：您在「否词管理」或「活动操作卡」采纳提案后，这里会全程记录状态、执行详情与撤销/回滚入口。';
       panel.appendChild(p);
       body.appendChild(panel);
       return;
@@ -514,18 +683,19 @@ export function mountProposalWorkbench(root, {
     const tbl = document.createElement('table');
     tbl.className = 'pw-table pw-ledger-table';
     tbl.innerHTML = `<thead><tr>
-      <th style="width:72px">类型</th>
-      <th style="width:190px">否词</th>
+      <th style="width:78px">类型</th>
+      <th style="width:210px">对象 / 关键词</th>
       <th style="width:200px">产品</th>
       <th style="width:140px">动作</th>
-      <th style="width:170px">状态</th>
-      <th style="width:160px">处理人 / 时间</th>
-      <th style="min-width:240px">执行详情</th>
+      <th style="width:168px">状态</th>
+      <th style="width:155px">处理人 / 时间</th>
+      <th style="min-width:260px">执行详情</th>
       <th style="width:185px">操作</th>
     </tr></thead>`;
     const tb = document.createElement('tbody');
     const storeId = getStoreId();
     const cc = getCountryCode();
+    const sym = siteInfo(cc).symbol || '$';
 
     for (const row of items) {
       const tr = document.createElement('tr');
@@ -535,18 +705,24 @@ export function mountProposalWorkbench(root, {
       }
 
       const tdType = document.createElement('td');
-      tdType.textContent = TYPE_LABELS[row.proposalType] || row.proposalType;
+      tdType.appendChild(makeBadge(TYPE_LABELS[row.proposalType] || row.proposalType, row.proposalType === 'manual' ? 'pw-badge-run' : 'pw-badge-muted'));
+      if (Number(row.round) > 1) {
+        const rEl = document.createElement('div');
+        rEl.className = 'ads-subtle pw-subline';
+        rEl.textContent = `第 ${row.round} 轮`;
+        tdType.appendChild(rEl);
+      }
 
       const tdVal = document.createElement('td');
       const strong = document.createElement('strong');
-      strong.textContent = row.value;
+      strong.textContent = getRowDisplayObject(row);
       tdVal.appendChild(strong);
-      if (row.targets?.length === 1 && row.targets[0]?.campaignId) {
+      if (row.targets?.length >= 1 && row.targets[0]?.campaignId) {
         const br = document.createElement('div');
         br.className = 'pw-subline';
         br.appendChild(createCampaignLink({
           campaignId: row.targets[0].campaignId,
-          campaignName: row.targets[0].campaignName,
+          campaignName: row.targets[0].campaignName || row.targets[0].campaignId,
           storeId,
           countryCode: cc,
           onOpenCampaign,
@@ -569,18 +745,25 @@ export function mountProposalWorkbench(root, {
 
       const tdDet = document.createElement('td');
       tdDet.className = 'pw-wrap-text';
-      tdDet.textContent = formatExecDetail(row);
+      tdDet.textContent = formatExecDetail(row, sym);
 
       const tdOps = document.createElement('td');
       const opsWrap = document.createElement('div');
       opsWrap.className = 'pw-ops-wrap';
+      const isNeg = row.proposalType === 'negative_keyword';
+      const isManual = row.proposalType === 'manual';
       if (row.status === 'approved') {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'ads-button pw-btn-sm';
         b.dataset.pwRevoke = row.id;
         b.textContent = '撤回';
-        b.addEventListener('click', () => doAction('revoke', [row.id], '确定撤回这张排队中的单子？将回到待处理并从否词库移除。'));
+        const msg = isNeg
+          ? '确定撤回这张排队中的单子？将回到待处理并从否词库移除。'
+          : (isManual
+            ? '确定撤回这条排队中的人工单？将直接标记为已忽略，不会下发亚马逊。'
+            : '确定撤回这张排队中的单子？将回到待处理，不会下发亚马逊。');
+        b.addEventListener('click', () => doAction('revoke', [row.id], msg));
         opsWrap.appendChild(b);
       } else if (row.status === 'adopted_manual') {
         const b = document.createElement('button');
@@ -588,7 +771,10 @@ export function mountProposalWorkbench(root, {
         b.className = 'ads-button pw-btn-sm';
         b.dataset.pwRevoke = row.id;
         b.textContent = '撤销';
-        b.addEventListener('click', () => doAction('revoke', [row.id], '将回到待处理并从否词库移除，若已手动在后台挂了需要自己去删。确定撤销？'));
+        const msg = isNeg
+          ? '将回到待处理并从否词库移除，若已手动在后台挂了需要自己去删。确定撤销？'
+          : '将回到待处理，若已手动在后台修改需要自己去还原。确定撤销？';
+        b.addEventListener('click', () => doAction('revoke', [row.id], msg));
         opsWrap.appendChild(b);
       } else if (row.status === 'executed' || row.status === 'applied') {
         const b = document.createElement('button');
@@ -596,7 +782,10 @@ export function mountProposalWorkbench(root, {
         b.className = 'ads-button pw-btn-sm pw-btn-money';
         b.dataset.pwRollback = row.id;
         b.textContent = '回滚 ↩';
-        b.addEventListener('click', () => doAction('rollback', [row.id], '执行器将撤下已挂的否定并回读确认。确定发起回滚？'));
+        const msg = isNeg
+          ? '执行器将撤下已挂的否定并回读确认。确定发起回滚？'
+          : '执行器将把线上数值/状态恢复回修改前的原值并回读确认。确定发起回滚？';
+        b.addEventListener('click', () => doAction('rollback', [row.id], msg));
         opsWrap.appendChild(b);
       } else if (row.status === 'failed') {
         const b1 = document.createElement('button');
@@ -610,7 +799,10 @@ export function mountProposalWorkbench(root, {
         b2.className = 'ads-button pw-btn-sm pw-btn-money';
         b2.dataset.pwRollback = row.id;
         b2.textContent = '回滚 ↩';
-        b2.addEventListener('click', () => doAction('rollback', [row.id], '执行器将撤下已挂上的部分并回读确认。确定回滚？'));
+        const msg = isNeg
+          ? '执行器将撤下已挂上的部分并回读确认。确定回滚？'
+          : '执行器将尝试把线上数值/状态恢复回原值并回读确认。确定回滚？';
+        b2.addEventListener('click', () => doAction('rollback', [row.id], msg));
         opsWrap.append(b1, b2);
       }
       const logBtn = document.createElement('button');
@@ -656,42 +848,68 @@ export function mountProposalWorkbench(root, {
     const tbl = document.createElement('table');
     tbl.className = 'pw-table';
     tbl.innerHTML = `<thead><tr>
-      <th style="width:200px">搜索词 / 词组</th>
-      <th style="width:200px">产品</th>
-      <th class="ads-number" style="width:90px">点击</th>
-      <th class="ads-number" style="width:100px">花费</th>
-      <th style="width:100px">状态</th>
-      <th style="min-width:240px">理由</th>
-      <th style="width:100px">操作</th>
+      <th style="width:76px">类型</th>
+      <th style="width:210px">对象 / 关键词</th>
+      <th style="width:190px">产品</th>
+      <th style="width:128px">动作</th>
+      <th style="width:96px">状态</th>
+      <th style="min-width:250px">理由 / 详情</th>
+      <th style="width:96px">操作</th>
     </tr></thead>`;
     const tb = document.createElement('tbody');
+    const storeId = getStoreId();
+    const cc = getCountryCode();
     for (const row of items) {
       const tr = document.createElement('tr');
+      const tdType = document.createElement('td');
+      tdType.appendChild(makeBadge(TYPE_LABELS[row.proposalType] || row.proposalType, row.proposalType === 'manual' ? 'pw-badge-run' : 'pw-badge-muted'));
+
       const tdVal = document.createElement('td');
-      tdVal.textContent = row.value;
+      const strong = document.createElement('strong');
+      strong.textContent = getRowDisplayObject(row);
+      tdVal.appendChild(strong);
+      if (row.targets?.length >= 1 && row.targets[0]?.campaignId) {
+        const br = document.createElement('div');
+        br.className = 'pw-subline';
+        br.appendChild(createCampaignLink({
+          campaignId: row.targets[0].campaignId,
+          campaignName: row.targets[0].campaignName || row.targets[0].campaignId,
+          storeId,
+          countryCode: cc,
+          onOpenCampaign,
+        }));
+        tdVal.appendChild(br);
+      }
+
       const tdProd = document.createElement('td');
       tdProd.appendChild(makeProductCell(row));
-      const tdClicks = document.createElement('td');
-      tdClicks.className = 'ads-number pw-mono';
-      tdClicks.textContent = fmtNum(row.evidence.clicks);
-      const tdCost = document.createElement('td');
-      tdCost.className = 'ads-number pw-mono';
-      tdCost.textContent = fmtMoney(row.evidence.cost, sym);
+
+      const tdAct = document.createElement('td');
+      tdAct.textContent = ACTION_LABELS[row.action] || row.action;
+
       const tdSt = document.createElement('td');
       const sm = STATUS_META[row.status] || { label: row.status, cls: 'pw-badge-muted' };
       tdSt.appendChild(makeBadge(sm.label, sm.cls));
+
       const tdReason = document.createElement('td');
       tdReason.className = 'pw-wrap-text';
-      tdReason.textContent = row.aiReason || `零转化：${row.evidence.clicks} 次点击 / 花费 ${fmtMoney(row.evidence.cost, sym)}`;
+      const detailTail = row.proposalType !== 'negative_keyword' ? `（${formatExecDetail(row, sym)}）` : '';
+      tdReason.textContent = (row.aiReason || `零转化：${row.evidence.clicks} 次点击 / 花费 ${fmtMoney(row.evidence.cost, sym)}`) + detailTail;
+
       const tdOp = document.createElement('td');
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ads-button pw-btn-sm';
-      btn.dataset.pwRestore = row.id;
-      btn.textContent = '恢复';
-      btn.addEventListener('click', () => doAction('restore', [row.id]));
-      tdOp.appendChild(btn);
-      tr.append(tdVal, tdProd, tdClicks, tdCost, tdSt, tdReason, tdOp);
+      if (row.proposalType !== 'manual') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ads-button pw-btn-sm';
+        btn.dataset.pwRestore = row.id;
+        btn.textContent = '恢复';
+        btn.addEventListener('click', () => doAction('restore', [row.id]));
+        tdOp.appendChild(btn);
+      } else {
+        tdOp.className = 'ads-subtle';
+        tdOp.textContent = '已撤回';
+      }
+      tr.append(tdType, tdVal, tdProd, tdAct, tdSt, tdReason, tdOp);
       tb.appendChild(tr);
     }
     tbl.appendChild(tb);
@@ -741,7 +959,7 @@ export function mountProposalWorkbench(root, {
       if (subTab === 'ledger') {
         ledgerData = await call(`/ads-auth/proposals/ledger?${qs}&page=${ledgerPage}&pageSize=50`);
       } else if (subTab === 'ignored') {
-        ignoredData = await call(`/ads-auth/proposals/negatives?${qs}&tab=ignored&page=${ignoredPage}&pageSize=50`);
+        ignoredData = await call(`/ads-auth/proposals/ledger?${qs}&status=ignored_expired&page=${ignoredPage}&pageSize=50`);
       }
       renderHeader();
       syncSubtabButtons();

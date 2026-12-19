@@ -37,8 +37,14 @@ const EXEC_ACTION_LABEL = Object.freeze({
   add_ad_group_negative_exact: '广告组级否定精准',
   add_campaign_negative_phrase: '活动级否定词组',
   update_bid: '调整竞价',
-  update_placement: '调整广告位',
-  update_budget: '调整预算',
+  update_keyword_bid: '调整关键词竞价',
+  update_target_bid: '调整定向竞价',
+  pause_target: '暂停投放',
+  enable_target: '恢复投放',
+  update_placement: '调整广告位加成',
+  update_budget: '调整日预算',
+  pause_campaign: '暂停活动',
+  enable_campaign: '恢复活动',
   create_exact_campaign: '新建精准活动',
 });
 const fmtLogTime = iso => {
