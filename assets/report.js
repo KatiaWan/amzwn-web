@@ -601,7 +601,7 @@
       if (!result.data) {
         setStatus("失败");
         reportTime.textContent = "没有访问权限或任务不存在";
-        showState("找不到这份报告", "请确认你登录的是提交这条任务的账号。", {
+        showState("找不到这份报告", "请确认你的账号仍在职且已获得该任务所属店铺的访问权限。", {
           label: "返回任务列表",
           handler: () => window.location.assign("../tool/")
         });

@@ -59,6 +59,14 @@
       </div>
 
       <form class="task-form module3-path-panel" id="task-form" data-module3-panel="new" novalidate>
+        <label class="field" id="store-select-field">
+          <span>所属店铺</span>
+          <select id="store-select" name="store_id" required>
+            <option value="">正在加载已授权店铺…</option>
+          </select>
+          <small id="store-select-hint">任务与报告将在所选店铺的在职运营之间共享查看。</small>
+        </label>
+
         <label class="field field--large">
           <span>目标 ASIN</span>
           <input id="asin-input" type="text" name="asin" inputmode="text" autocomplete="off" placeholder="例如 B09V366BDY" maxlength="10" required pattern="B0[A-Z0-9]{8}">
@@ -199,7 +207,7 @@
       <div class="section-heading">
         <div class="submit-card__intro submit-card__intro--compact">
           <span class="section-number section-number--lavender">02</span>
-          <div><h2 id="history-title">最近任务</h2><p>这里显示最近 10 条，处理中任务会自动刷新。</p></div>
+          <div><h2 id="history-title">最近任务</h2><p>这里显示你所属店铺最近 20 条共享任务，处理中任务会自动刷新。</p></div>
         </div>
         <button class="secondary-button" id="refresh-button" type="button">刷新状态</button>
       </div>
@@ -227,7 +235,7 @@
   <script src="../assets/module4-set-packet.js"></script>
   <script src="../assets/module4-retained.js?v=reading-20260916"></script>
   <script src="../assets/module4-form.js?v=20260905-module4-review-v2"></script>
-  <script src="../assets/tool.js?v=20260905-module4-flow-v1"></script>
+  <script src="../assets/tool.js?v=20261220-p19-b1"></script>
   <script type="module" src="../assets/amzwn-shell.mjs?v=20261219-p24-s6"></script>
   <script type="module" src="../assets/tool-stage2.mjs?v=20261216-fusion-s2d"></script>
 </body>

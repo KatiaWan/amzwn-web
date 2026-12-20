@@ -6,6 +6,8 @@
   const accountEmail = document.querySelector("#account-email");
   const logoutButton = document.querySelector("#logout-button");
   const form = document.querySelector("#task-form");
+  const storeSelect = document.querySelector("#store-select");
+  const storeSelectHint = document.querySelector("#store-select-hint");
   const asinInput = document.querySelector("#asin-input");
   const fileInput = document.querySelector("#report-file");
   const fileDrop = document.querySelector("#file-drop");
@@ -44,6 +46,8 @@
   let authEventSeen = false;
   let pollTimer = null;
   let latestTasks = [];
+  let authorizedStores = [];
+  let storeNameById = new Map();
   let currentModule3 = null;
   let currentMediaDigest = null;
   let currentMediaBlockers = [];
@@ -254,9 +258,12 @@
       pill.textContent = task.status;
       pill.dataset.status = task.status;
       const detail = fragment.querySelector(".task-detail");
-      detail.textContent = task.status === "失败"
+      const storeLabel = task.store_id && storeNameById.get(task.store_id)
+        ? `[${storeNameById.get(task.store_id)}] `
+        : "";
+      detail.textContent = storeLabel + (task.status === "失败"
         ? (task.failure_reason || statusCopy[task.status])
-        : statusCopy[task.status];
+        : statusCopy[task.status]);
       const action = fragment.querySelector(".task-action");
       if (task.status === "已完成" && task.report_url) {
         action.href = `../report/?task=${encodeURIComponent(task.id)}`;
@@ -275,6 +282,49 @@
     }
   }
 
+  async function loadAuthorizedStores() {
+    if (!storeSelect || !session?.user?.id) return;
+    const owner = session.user.id, version = sessionVersion;
+    try {
+      const result = await app.client
+        .from("stores")
+        .select("id,name,active")
+        .eq("active", true)
+        .order("name", { ascending: true });
+      if (version !== sessionVersion || session?.user?.id !== owner) return;
+      if (result.error) throw result.error;
+      authorizedStores = result.data || [];
+      storeNameById = new Map(authorizedStores.map((s) => [s.id, s.name]));
+      const previous = storeSelect.value;
+      storeSelect.replaceChildren();
+      if (!authorizedStores.length) {
+        storeSelect.append(new Option("暂无已授权店铺", ""));
+        storeSelect.disabled = true;
+        submitButton.disabled = true;
+        if (storeSelectHint) storeSelectHint.textContent = "当前账号未分配可用店铺，请联系管理员授权。";
+        return;
+      }
+      storeSelect.disabled = false;
+      submitButton.disabled = false;
+      if (authorizedStores.length === 1) {
+        const only = authorizedStores[0];
+        storeSelect.append(new Option(only.name, only.id));
+        storeSelect.value = only.id;
+        if (storeSelectHint) storeSelectHint.textContent = `已自动默认选中你负责的店铺「${only.name}」，同店在职运营可共享查看。`;
+      } else {
+        storeSelect.append(new Option("请选择所属店铺", ""));
+        for (const s of authorizedStores) storeSelect.append(new Option(s.name, s.id));
+        if (authorizedStores.some((s) => s.id === previous)) storeSelect.value = previous;
+        if (storeSelectHint) storeSelectHint.textContent = "请选择本次任务所属店铺；同店在职运营可共享查看报告。";
+      }
+    } catch (error) {
+      if (version !== sessionVersion) return;
+      storeSelect.replaceChildren(new Option("店铺列表读取失败", ""));
+      storeSelect.disabled = true;
+      if (storeSelectHint) storeSelectHint.textContent = app.messageFor(error, "店铺列表加载失败，请刷新重试。");
+    }
+  }
+
   async function loadTasks() {
     if (!session?.user?.id) return;
     const owner = session.user.id, version = sessionVersion, request = ++taskLoadSequence;
@@ -283,15 +333,15 @@
     try {
       const result = await app.client
         .from("keyword_tasks")
-        .select("id,asin,status,report_url,failure_reason,created_at,updated_at")
-        .eq("user_id", owner)
+        .select("id,user_id,store_id,asin,status,report_url,failure_reason,created_at,updated_at")
         .order("created_at", { ascending: false })
-        .limit(10);
+        .limit(20);
       if (request !== taskLoadSequence || version !== sessionVersion || session?.user?.id !== owner) return;
       if (result.error) throw result.error;
       latestTasks = result.data || [];
       renderTasks(latestTasks);
-      fillTaskSelect(existingTaskSelect, latestTasks, true);
+      const ownTasks = latestTasks.filter((t) => String(t.user_id || "").toLowerCase() === String(owner).toLowerCase());
+      fillTaskSelect(existingTaskSelect, ownTasks, true);
       fillTaskSelect(module3TaskSelect, latestTasks, true);
       window.dispatchEvent(new CustomEvent("amzwn:tasks-loaded", { detail: { tasks: latestTasks, session } }));
     } catch (error) {
@@ -348,11 +398,18 @@
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const selectedStoreId = storeSelect ? String(storeSelect.value || "").trim() : "";
     const asin = asinInput.value.trim().toUpperCase();
     const file = fileInput.files[0];
     const extension = file?.name.split(".").pop()?.toLowerCase();
     let competitorAsins;
     let coreKeyword;
+
+    if (storeSelect && !selectedStoreId) {
+      setTaskMessage("请先选择任务所属店铺。", "error");
+      storeSelect.focus();
+      return;
+    }
 
     if (!/^B0[A-Z0-9]{8}$/.test(asin)) {
       setTaskMessage("ASIN 格式不正确：需要 10 位，并以 B0 开头。", "error");
@@ -395,11 +452,13 @@
         p_report_file_path: objectPath,
         p_competitor_asins: competitorAsins,
         p_core_keyword: coreKeyword,
-        p_site: "US"
+        p_site: "US",
+        p_store_id: selectedStoreId || null
       });
       if (insert.error) throw insert.error;
 
       form.reset();
+      if (storeSelect && selectedStoreId) storeSelect.value = selectedStoreId;
       resetFileLabel();
       resetCompetitors(newCompetitors);
       setTaskMessage("任务提交成功。工人会在约 30 秒内领取，完成后可在下方查看报告。", "success");
@@ -590,6 +649,7 @@
         accountEmail.textContent = next.user.email || "已登录";
         shell.classList.remove("is-loading");
         shell.setAttribute("aria-busy", "false");
+        await loadAuthorizedStores();
         await loadTasks();
       } catch (error) {
         if (version !== sessionVersion) return;
