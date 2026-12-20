@@ -85,6 +85,7 @@ export function mountOpsCards(root, {
           </div>
           <div class="pw-header-right">
             <span class="pw-exec-pill" data-oc-exec-pill>执行器：加载中…</span>
+            <button type="button" class="ads-button" data-oc-recalc hidden>按当前阈值重算建议</button>
             <button type="button" class="ads-button" data-oc-refresh>刷新卡片</button>
           </div>
         </div>
@@ -140,6 +141,7 @@ export function mountOpsCards(root, {
   function renderTopHeader() {
     const d = cardsData || {};
     const exec = d.executor || {};
+    el('recalc').hidden = !d.canManage;
     el('kpi-camps').textContent = fmtNum(d.totalAllPendingCampaigns ?? d.totalCampaigns ?? 0);
     el('kpi-urgent').textContent = `其中紧急 ${fmtNum(d.urgentAllPendingCampaigns ?? d.urgentCampaigns ?? 0)} 个`;
     el('kpi-props').textContent = fmtNum(d.totalProposals ?? 0);
@@ -160,11 +162,32 @@ export function mountOpsCards(root, {
     }
   }
 
+  function setCardLiveFail(card, errLabel, seq) {
+    const cardEl = root.querySelector(`[data-oc-card="${CSS.escape(card.campaignId)}"]`);
+    const badge = cardEl?.querySelector('[data-oc-live-badge]');
+    if (!badge) return;
+    const syncStr = card.syncedAt ? fmtMonthDayHm(card.syncedAt) : '未知时间';
+    badge.className = 'oc-live-badge oc-live-fail';
+    badge.replaceChildren(
+      document.createTextNode(`⚠️ 现查失败（${errLabel || '请求超时'}），当前值是 ${syncStr} 同步的`),
+    );
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'oc-retry-btn';
+    retryBtn.textContent = '重试';
+    retryBtn.addEventListener('click', () => {
+      badge.className = 'oc-live-badge oc-live-loading';
+      badge.textContent = '⏳ 正在现查线上值…';
+      checkSingleCard(card, seq);
+    });
+    badge.append(' ', retryBtn);
+  }
+
   /**
    * Non-destructively patches ONLY the card's live-check header badge and any mismatched proposal row.
    * Strictly NEVER re-renders the card or overwrites any value the operator is typing in inputs.
    */
-  function applyLiveCheckResult(res) {
+  function applyLiveCheckResult(res, card, seq) {
     const cardEl = root.querySelector(`[data-oc-card="${CSS.escape(res.campaignId)}"]`);
     if (!cardEl) return;
     const badge = cardEl.querySelector('[data-oc-live-badge]');
@@ -173,9 +196,7 @@ export function mountOpsCards(root, {
         badge.className = 'oc-live-badge oc-live-ok';
         badge.textContent = `✓ 已现查 ${fmtTimeHm(res.checkedAt)}${res.cached ? '（10分钟缓存）' : ''}`;
       } else {
-        badge.className = 'oc-live-badge oc-live-fail';
-        const syncStr = res.syncedAt ? fmtMonthDayHm(res.syncedAt) : '未知时间';
-        badge.textContent = `⚠️ 现查失败（${res.errorMessage || '网络/限流'}），当前值是 ${syncStr} 同步的`;
+        setCardLiveFail({ ...card, syncedAt: res.syncedAt || card?.syncedAt }, res.errorMessage || '网络/限流', seq);
       }
     }
 
@@ -203,32 +224,41 @@ export function mountOpsCards(root, {
     }
   }
 
-  async function runLiveCheckForPage(campaignIds, seq) {
-    if (!campaignIds.length) return;
+  async function checkSingleCard(card, seq) {
     const storeId = getStoreId();
     const cc = getCountryCode();
-    if (!storeId) return;
+    if (!storeId || seq !== loadSeq) return;
     try {
       const data = await call('/ads-auth/ops/cards/live-check', {
         method: 'POST',
-        body: { storeId, countryCode: cc, campaignIds },
-        timeoutMs: 60000,
+        body: { storeId, countryCode: cc, campaignIds: [card.campaignId] },
+        timeoutMs: 25000,
       });
       if (seq !== loadSeq) return;
-      for (const res of (data.results || [])) {
-        applyLiveCheckResult(res);
-      }
+      const res = (data.results || [])[0];
+      if (res) applyLiveCheckResult(res, card, seq);
+      else setCardLiveFail(card, '未返回结果', seq);
     } catch (e) {
       if (seq !== loadSeq) return;
-      for (const cid of campaignIds) {
-        const cardEl = root.querySelector(`[data-oc-card="${CSS.escape(cid)}"]`);
-        const badge = cardEl?.querySelector('[data-oc-live-badge]');
-        if (badge) {
-          badge.className = 'oc-live-badge oc-live-fail';
-          badge.textContent = `⚠️ 现查失败（${e.code || '请求超时'}），仍按缓存当前值展示`;
-        }
-      }
+      setCardLiveFail(card, e?.code || '请求超时', seq);
     }
+  }
+
+  /**
+   * Checks cards one-by-one with concurrency = 2 so each request finishes in ~3-4s
+   * (never hitting the 30s gateway timeout) and cards light up progressively.
+   */
+  async function runLiveCheckForPage(cards, seq) {
+    if (!cards.length) return;
+    let idx = 0;
+    const concurrency = Math.min(2, cards.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (idx < cards.length && seq === loadSeq) {
+        const card = cards[idx++];
+        await checkSingleCard(card, seq);
+      }
+    });
+    await Promise.all(workers);
   }
 
   function buildCard(card) {
@@ -1259,10 +1289,10 @@ export function mountOpsCards(root, {
       if (seq !== loadSeq) return;
       renderTopHeader();
       renderCardsList();
-      // Immediately kick off non-destructive live-check for the current page's cards!
-      const campIds = (cardsData.items || []).map(c => c.campaignId);
-      if (campIds.length > 0) {
-        runLiveCheckForPage(campIds, seq);
+      // Immediately kick off progressive 2-concurrency live-check for the current page's cards!
+      const pageCards = cardsData.items || [];
+      if (pageCards.length > 0) {
+        runLiveCheckForPage(pageCards, seq);
       }
     } catch (e) {
       onError(e);
@@ -1298,6 +1328,37 @@ export function mountOpsCards(root, {
     reload();
   });
   el('refresh').addEventListener('click', () => reload());
+  el('recalc').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    const cc = getCountryCode();
+    if (!storeId) return;
+    const btn = el('recalc');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = '重算中（约 5–10 秒）…';
+    showFlash('正在按最新全站/知识库阈值重算本站点活动操作卡（只读报表与当前设置，0 亚马逊写调用）…', 'info');
+    try {
+      const res = await call('/ads-auth/ops/inspection/run', {
+        method: 'POST',
+        body: { storeId, countryCode: cc, force: true },
+        timeoutMs: 28000,
+      });
+      const p = res?.persistence || {};
+      page = 1;
+      await reload();
+      showFlash(
+        `已按最新阈值重算完成：新建 ${p.createdCount ?? 0} 条、更新 ${p.updatedCount ?? 0} 条、清理旧单 ${p.cleanedCount ?? 0} 条。`,
+        'ok',
+      );
+    } catch (e) {
+      onError(e);
+      showFlash(`重算失败（${e?.code || '请求超时'}），请稍后重试。`, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  });
 
   return {
     reload,
