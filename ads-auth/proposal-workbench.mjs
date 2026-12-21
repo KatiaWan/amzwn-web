@@ -27,6 +27,8 @@ const ACTION_LABELS = {
   pause_campaign: '暂停活动',
   enable_campaign: '恢复活动',
   create_exact_campaign: '新建精准活动',
+  create_keyword: '新建关键词',
+  observe_only: '观察提醒（只读）',
 };
 
 const TYPE_LABELS = {
@@ -35,7 +37,8 @@ const TYPE_LABELS = {
   placement_adjust: '广告位',
   budget_adjust: '预算',
   manual: '人工',
-  keyword_promote: '转正',
+  keyword_promote: '转正/词组',
+  observation_alert: '观察提醒',
 };
 
 const OPS_DIR_META = {
@@ -68,6 +71,11 @@ function shortUser(u) {
 
 function formatOpsVal(action, val, sym = '$') {
   if (!val || typeof val !== 'object') return '—';
+  if (action === 'create_keyword' || val.keywordText != null) {
+    const mt = String(val.matchType || '').toUpperCase() === 'EXACT' ? '精准' : '词组';
+    const bidStr = val.bid != null ? fmtMoney(val.bid, sym) : '—';
+    return `${val.keywordText || '—'}（${mt} · ${bidStr}）`;
+  }
   if (action === 'update_budget' || val.budget != null) {
     return val.budget != null && Number.isFinite(Number(val.budget)) ? `${fmtMoney(val.budget, sym)}/日` : '—';
   }
@@ -198,6 +206,7 @@ export function mountProposalWorkbench(root, {
   onError = () => {},
   onOpenNegativeManager = () => {},
   onOpenOpsCards = () => {},
+  onOpenKeywordPromote = () => {},
   onOpenCampaign = null,
 }) {
   let subTab = 'pending'; // 'pending' | 'ledger' | 'ignored'
@@ -330,6 +339,7 @@ export function mountProposalWorkbench(root, {
       const h3 = document.createElement('h3');
       h3.className = 'pw-section-title';
       const isOpsSec = sec.proposalType === 'activity_ops';
+      const isPromoteSec = sec.proposalType === 'keyword_promote';
       if (isOpsSec) {
         const campCnt = sec.pendingCampaignCount ?? sec.pendingCount ?? 0;
         const propCnt = sec.pendingProposalCount ?? 0;
@@ -357,6 +367,10 @@ export function mountProposalWorkbench(root, {
         goBtn.dataset.pwGotoOpsCards = '1';
         goBtn.textContent = '去活动操作卡 →';
         goBtn.addEventListener('click', () => onOpenOpsCards());
+      } else if (isPromoteSec) {
+        goBtn.dataset.pwGotoPromote = '1';
+        goBtn.textContent = '去转正 / 词组放量 →';
+        goBtn.addEventListener('click', () => onOpenKeywordPromote('pending'));
       } else {
         goBtn.dataset.pwGotoNegatives = '1';
         goBtn.textContent = '去否词管理批量处理 →';
@@ -364,6 +378,68 @@ export function mountProposalWorkbench(root, {
       }
       head.append(left, goBtn);
       card.appendChild(head);
+
+      if (isPromoteSec) {
+        const topProm = sec.topItems || [];
+        if (!topProm.length) {
+          const p = document.createElement('p');
+          p.className = 'ads-subtle';
+          p.textContent = '当前没有待处理的转正 / 词组放量建议。';
+          card.appendChild(p);
+        } else {
+          const wrap = document.createElement('div');
+          wrap.className = 'ads-table-wrap pw-table-wrap';
+          const tbl = document.createElement('table');
+          tbl.className = 'pw-table';
+          tbl.innerHTML = `<thead><tr>
+            <th style="width:220px">词根 / 关键词</th>
+            <th style="width:110px">匹配方式</th>
+            <th class="ads-number" style="width:90px">30天订单</th>
+            <th class="ads-number" style="width:95px">合计 CPA</th>
+            <th class="ads-number" style="width:95px">建议竞价</th>
+            <th>落地广告组</th>
+          </tr></thead>`;
+          const tb = document.createElement('tbody');
+          for (const it of topProm) {
+            const tr = document.createElement('tr');
+            const pv = it.proposedValue || {};
+            const ev = it.evidence || {};
+            const t0 = Array.isArray(it.targets) ? it.targets[0] : {};
+            const mt = String(pv.matchType || 'PHRASE').toUpperCase();
+
+            const tdKw = document.createElement('td');
+            const st = document.createElement('strong');
+            st.textContent = pv.keywordText || ev.stem || it.value;
+            tdKw.appendChild(st);
+
+            const tdMt = document.createElement('td');
+            tdMt.appendChild(makeBadge(mt === 'EXACT' ? '🎯 精准' : '⭐ 词组', mt === 'EXACT' ? 'kp-match-exact' : 'kp-match-phrase'));
+
+            const tdOrd = document.createElement('td');
+            tdOrd.className = 'ads-number pw-mono';
+            tdOrd.textContent = `${fmtNum(ev.totalOrders)} 单（${fmtNum(ev.termCount)}词）`;
+
+            const tdCpa = document.createElement('td');
+            tdCpa.className = 'ads-number pw-mono';
+            tdCpa.textContent = fmtMoney(ev.cpa, sym);
+
+            const tdBid = document.createElement('td');
+            tdBid.className = 'ads-number pw-mono';
+            tdBid.textContent = fmtMoney(pv.bid, sym);
+
+            const tdAg = document.createElement('td');
+            tdAg.textContent = `${t0?.campaignName || '—'} / ${t0?.adGroupName || '—'}`;
+
+            tr.append(tdKw, tdMt, tdOrd, tdCpa, tdBid, tdAg);
+            tb.appendChild(tr);
+          }
+          tbl.appendChild(tb);
+          wrap.appendChild(tbl);
+          card.appendChild(wrap);
+        }
+        body.appendChild(card);
+        continue;
+      }
 
       if (isOpsSec) {
         const topCamps = sec.topCampaigns || [];
@@ -522,6 +598,113 @@ export function mountProposalWorkbench(root, {
       }
       body.appendChild(card);
     }
+
+    // Ep 25 Stage 8 Item 4: 「📌 观察提醒（只提醒，不改广告）」 section below type summaries (excluded from pending count!)
+    const obsData = summaryData?.observations || { totalCount: 0, remainingCount: 0, items: [] };
+    const obsCard = document.createElement('section');
+    obsCard.className = 'ads-panel pw-obs-section';
+    obsCard.dataset.pwObservations = '1';
+
+    const obsHead = document.createElement('div');
+    obsHead.className = 'pw-section-head';
+    const obsLeft = document.createElement('div');
+    const obsH3 = document.createElement('h3');
+    obsH3.className = 'pw-section-title';
+    obsH3.textContent = '📌 观察提醒（只提醒，不改广告）';
+    const obsCntBadge = makeBadge(`当前 ${obsData.totalCount || 0} 条 · 不计待审批`, 'pw-badge-muted');
+    obsH3.append(' ', obsCntBadge);
+    const obsDesc = document.createElement('p');
+    obsDesc.className = 'ads-subtle pw-section-desc';
+    obsDesc.textContent = '跑满假象与自然单走势观察提示；点「已处理 ✓」即标为已手动处理并隐藏，不会触发执行器写亚马逊。';
+    obsLeft.append(obsH3, obsDesc);
+    obsHead.appendChild(obsLeft);
+    obsCard.appendChild(obsHead);
+
+    const obsList = document.createElement('div');
+    obsList.className = 'pw-obs-list';
+    const obsItems = Array.isArray(obsData.items) ? obsData.items : [];
+    if (!obsItems.length) {
+      const emptyObs = document.createElement('p');
+      emptyObs.className = 'ads-subtle';
+      emptyObs.textContent = '当前站点暂无需要人工复核的观察提醒。';
+      obsList.appendChild(emptyObs);
+    } else {
+      const storeId = getStoreId();
+      const cc = getCountryCode();
+      for (const ob of obsItems.slice(0, 20)) {
+        const row = document.createElement('div');
+        row.className = 'pw-obs-row';
+        row.dataset.pwObsId = ob.id;
+
+        const metaCol = document.createElement('div');
+        metaCol.className = 'pw-obs-meta';
+        const kindBadge = makeBadge(
+          ob.kindLabel || (ob.kind === 'organic_trend' ? '自然单走势' : '跑满假象'),
+          ob.kind === 'organic_trend' ? 'kp-match-exact' : 'pw-badge-warn',
+        );
+        const siteBadge = makeBadge(`${ob.storeName || '当前店铺'} · ${ob.countryCode || cc}`, 'pw-badge-muted');
+        const targetSpan = document.createElement('span');
+        targetSpan.className = 'pw-obs-target';
+        if (ob.campaignId) {
+          targetSpan.appendChild(createCampaignLink({
+            campaignId: ob.campaignId,
+            campaignName: ob.campaignName || ob.campaignId,
+            storeId,
+            countryCode: cc,
+            onOpenCampaign,
+          }));
+        } else {
+          targetSpan.classList.add('pw-mono');
+          targetSpan.textContent = ob.asin || ob.value || '—';
+        }
+        metaCol.append(kindBadge, siteBadge, targetSpan);
+
+        const reasonCol = document.createElement('div');
+        reasonCol.className = 'pw-obs-reason';
+        reasonCol.textContent = ob.aiReason || '';
+
+        const doneBtn = document.createElement('button');
+        doneBtn.type = 'button';
+        doneBtn.className = 'ads-button pw-obs-done-btn';
+        doneBtn.textContent = '已处理 ✓';
+        doneBtn.addEventListener('click', async () => {
+          if (busy) return;
+          doneBtn.disabled = true;
+          doneBtn.textContent = '处理中…';
+          try {
+            await call('/ads-auth/proposals/action', {
+              method: 'POST',
+              body: { storeId, countryCode: cc, action: 'adopt', ids: [ob.id] },
+            });
+            row.remove();
+            obsData.totalCount = Math.max(0, (obsData.totalCount || 1) - 1);
+            obsCntBadge.textContent = `当前 ${obsData.totalCount} 条 · 不计待审批`;
+            if (obsList.querySelectorAll('.pw-obs-row').length === 0) {
+              const p = document.createElement('p');
+              p.className = 'ads-subtle';
+              p.textContent = '当前站点暂无需要人工复核的观察提醒。';
+              obsList.appendChild(p);
+            }
+            showFlash('已标记为「已处理 ✓」（记为已采纳·手动，不触发执行器，次日不复现）。');
+          } catch (e) {
+            doneBtn.disabled = false;
+            doneBtn.textContent = '已处理 ✓';
+            onError(e);
+          }
+        });
+
+        row.append(metaCol, reasonCol, doneBtn);
+        obsList.appendChild(row);
+      }
+      if ((obsData.remainingCount || 0) > 0) {
+        const more = document.createElement('p');
+        more.className = 'ads-subtle pw-obs-more';
+        more.textContent = `还有 ${obsData.remainingCount} 条`;
+        obsList.appendChild(more);
+      }
+    }
+    obsCard.appendChild(obsList);
+    body.appendChild(obsCard);
   }
 
   async function toggleRowLogs(proposalId) {

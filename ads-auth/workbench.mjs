@@ -3,9 +3,10 @@ import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261217-kb-cpa1';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261217-p19-a1';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261219-p24-s6';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261221-p25-s8';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261217-p23-s6b';
-import { mountOpsCards } from './ops-cards.mjs?v=20261220-p24-s6b';
+import { mountOpsCards } from './ops-cards.mjs?v=20261221-p25-s8';
+import { mountKeywordPromote } from './keyword-promote.mjs?v=20261221-p25-s8';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 
@@ -82,6 +83,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         <button type="button" role="tab" class="ads-tab" data-tab="proposal-workbench" aria-selected="false">AI 提案工作台</button>
         <button type="button" role="tab" class="ads-tab" data-tab="negative-manager" aria-selected="false">否词管理</button>
         <button type="button" role="tab" class="ads-tab" data-tab="ops-cards" aria-selected="false">活动操作卡</button>
+        <button type="button" role="tab" class="ads-tab" data-tab="keyword-promote" aria-selected="false">转正/词组</button>
         <button type="button" role="tab" class="ads-tab" data-tab="kb-thresholds" aria-selected="false">阈值设置</button>
       </nav>
     </div>
@@ -118,6 +120,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     <div data-view-proposal-workbench class="ads-view-stack" hidden></div>
     <div data-view-negative-manager class="ads-view-stack" hidden></div>
     <div data-view-ops-cards class="ads-view-stack" hidden></div>
+    <div data-view-keyword-promote class="ads-view-stack" hidden></div>
     <div data-view-kb-thresholds class="ads-view-stack" hidden></div>`;
 
   const el = k => root.querySelector(`[data-${k}]`), say = t => { if (!disposed) el('status').textContent = t; }, error = e => { if (disposed) return; el('error').hidden = !e; el('error').textContent = e ? message(e.code ?? e.message) : ''; };
@@ -157,7 +160,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   };
   const call = async (path, opts = {}) => (await callRaw(path, opts)).json();
 
-  let stView = null, amView = null, cdView = null, kbView = null, thView = null, pwView = null, nmView = null, ocView = null, detailOpen = false, returnSnapshot = null;
+  let stView = null, amView = null, cdView = null, kbView = null, thView = null, pwView = null, nmView = null, ocView = null, kpView = null, detailOpen = false, returnSnapshot = null;
   function setCountryCode(nextCode, { reload = true } = {}) {
     const cc = normalizeSiteCode(nextCode);
     if (cc === countryCode && !reload) return;
@@ -170,6 +173,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     pwView?.resetForStore?.();
     nmView?.resetForStore?.();
     ocView?.resetForStore?.();
+    kpView?.resetForStore?.();
     if (detailOpen) setTab('ads-manage', { reloadView: false });
     if (reload && storeId) refresh();
   }
@@ -203,6 +207,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onOpenNegativeManager: sub => { setTab('negative-manager', { reloadView: false }); ensureNmView().openTab(sub || 'suggested'); },
         onOpenOpsCards: () => setTab('ops-cards'),
+        onOpenKeywordPromote: sub => { setTab('keyword-promote', { reloadView: false }); ensureKpView().openTab(sub || 'pending'); },
       });
     }
     return pwView;
@@ -231,6 +236,18 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     }
     return ocView;
   };
+  const ensureKpView = () => {
+    if (!kpView) {
+      kpView = mountKeywordPromote(el('view-keyword-promote'), {
+        call,
+        getStoreId: () => storeId,
+        getCountryCode: () => countryCode,
+        onError: e => error(e),
+        onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+      });
+    }
+    return kpView;
+  };
 
   function syncNavHighlight(highlightTab) {
     for (const btn of root.querySelectorAll('[data-tab]')) {
@@ -241,7 +258,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   }
   function setTab(tab, { reloadView = true, clearCampaignUrl = true } = {}) {
     detailOpen = false;
-    activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'proposal-workbench' || tab === 'negative-manager' || tab === 'ops-cards' || tab === 'kb-thresholds') ? tab : 'overview';
+    activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'proposal-workbench' || tab === 'negative-manager' || tab === 'ops-cards' || tab === 'keyword-promote' || tab === 'kb-thresholds') ? tab : 'overview';
     el('view-overview').hidden = activeTab !== 'overview';
     el('view-ads-manage').hidden = activeTab !== 'ads-manage';
     el('view-campaign-detail').hidden = true;
@@ -250,6 +267,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('view-proposal-workbench').hidden = activeTab !== 'proposal-workbench';
     el('view-negative-manager').hidden = activeTab !== 'negative-manager';
     el('view-ops-cards').hidden = activeTab !== 'ops-cards';
+    el('view-keyword-promote').hidden = activeTab !== 'keyword-promote';
     el('view-kb-thresholds').hidden = activeTab !== 'kb-thresholds';
     syncNavHighlight(activeTab);
     if (clearCampaignUrl) syncCampaignUrl(null, { replace: true });
@@ -260,6 +278,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       if (activeTab === 'proposal-workbench') { const view = ensurePwView(); if (storeId) view.reload(); }
       if (activeTab === 'negative-manager') { const view = ensureNmView(); if (storeId) view.reload(); }
       if (activeTab === 'ops-cards') { const view = ensureOcView(); if (storeId) view.reload(); }
+      if (activeTab === 'keyword-promote') { const view = ensureKpView(); if (storeId) view.reload(); }
       if (activeTab === 'kb-thresholds') { const view = ensureThView(); if (storeId) view.reload(); }
     }
   }
@@ -334,6 +353,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('view-proposal-workbench').hidden = true;
     el('view-negative-manager').hidden = true;
     el('view-ops-cards').hidden = true;
+    el('view-keyword-promote').hidden = true;
     el('view-kb-thresholds').hidden = true;
     el('view-campaign-detail').hidden = false;
     syncNavHighlight('ads-manage');
@@ -513,6 +533,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         else if (activeTab === 'proposal-workbench') await ensurePwView().reload();
         else if (activeTab === 'negative-manager') await ensureNmView().reload();
         else if (activeTab === 'ops-cards') await ensureOcView().reload();
+        else if (activeTab === 'keyword-promote') await ensureKpView().reload();
         else if (activeTab === 'kb-thresholds') await ensureThView().reload();
       }
       controls();
@@ -578,7 +599,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   el('store').addEventListener('change', () => {
     revision++; storeId = el('store').value; requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
     el('profiles').dataset.signature = ''; el('confirm-panel').hidden = true;
-    stView?.resetForStore(); amView?.resetForStore(); cdView?.resetForStore(); kbView?.resetForStore(); pwView?.resetForStore(); nmView?.resetForStore(); ocView?.resetForStore(); thView?.resetForStore();
+    stView?.resetForStore(); amView?.resetForStore(); cdView?.resetForStore(); kbView?.resetForStore(); pwView?.resetForStore(); nmView?.resetForStore(); ocView?.resetForStore(); kpView?.resetForStore(); thView?.resetForStore();
     if (detailOpen) setTab('ads-manage', { reloadView: false });
     error(null); refresh();
   });

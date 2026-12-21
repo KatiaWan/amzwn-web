@@ -37,6 +37,7 @@
         { key: "proposal-workbench", label: "AI 提案工作台", tab: "proposal-workbench", tag: "23期", href: "../ads-auth/?tab=proposal-workbench", icon: '<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 14l2 2 4-4"/>' },
         { key: "negative-manager", label: "否词管理", tab: "negative-manager", href: "../ads-auth/?tab=negative-manager", icon: '<circle cx="12" cy="12" r="9"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/>' },
         { key: "ops-cards", label: "活动操作卡", tab: "ops-cards", tag: "24期", href: "../ads-auth/?tab=ops-cards", icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h5M7 13h10M7 17h6M15 9h2"/>' },
+        { key: "keyword-promote", label: "转正 / 词组放量", tab: "keyword-promote", tag: "25期", href: "../ads-auth/?tab=keyword-promote", icon: '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>' },
         { key: "ads-manage", label: "广告管理", tab: "ads-manage", tag: "8页签", href: "../ads-auth/?tab=ads-manage", icon: '<path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/>' },
         { key: "search-terms", label: "搜索词看板", tab: "search-terms", href: "../ads-auth/?tab=search-terms", icon: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>' },
         { key: "knowledge-base", label: "AI 广告知识库", tab: "knowledge-base", tag: "22期", href: "../ads-auth/?tab=knowledge-base", icon: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>' },

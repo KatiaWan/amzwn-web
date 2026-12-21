@@ -346,8 +346,170 @@ export function mountOpsCards(root, {
     liveBadge.textContent = '⏳ 正在现查线上值…';
     headStats.append(statsLeft, liveBadge);
 
+const SPECIAL_TAG_META = {
+  price_floor:   { label: '🧪 回到原价', cls: 'oc-special-badge oc-tag-price-floor', rowCls: 'oc-row-special oc-row-price-floor' },
+  scale_review:  { label: '🔍 退回上一步', cls: 'oc-special-badge oc-tag-scale-review', rowCls: 'oc-row-special oc-row-scale-review' },
+  rank_recovery: { label: '🔁 掉位追回', cls: 'oc-special-badge oc-tag-rank-recovery', rowCls: 'oc-row-special oc-row-rank-recovery' },
+};
+
+function getSpecialTagMeta(prop) {
+  if (!prop) return null;
+  const tag = prop.specialTag
+    || (prop.evidence?.priceFloor ? 'price_floor' : null)
+    || (prop.evidence?.scaleReview ? 'scale_review' : null)
+    || (prop.evidence?.rankRecovery ? 'rank_recovery' : null);
+  return tag ? (SPECIAL_TAG_META[tag] || null) : null;
+}
+
+function buildRetroDiagnosisBlock(retro, sym) {
+  if (!retro || !retro.summary) return null;
+  const wrap = document.createElement('div');
+  wrap.className = `oc-retro-bar${retro.diagnosisCode === 'position_drift' ? ' oc-retro-drift' : ''}`;
+
+  const top = document.createElement('div');
+  top.className = 'oc-retro-top';
+
+  const left = document.createElement('div');
+  left.className = 'oc-retro-copy';
+  const badge = document.createElement('span');
+  badge.className = `pw-badge ${retro.diagnosisCode === 'position_drift' ? 'pw-badge-attn' : (retro.diagnosisCode === 'not_placement_issue' ? 'pw-badge-muted' : 'pw-badge-warn')}`;
+  badge.textContent = `🩺 病因：${retro.diagnosisLabel || retro.diagnosisCode || '回溯诊断'}`;
+  const text = document.createElement('span');
+  text.className = 'oc-retro-summary';
+  text.textContent = retro.summary;
+  left.append(badge, text);
+  top.appendChild(left);
+
+  const canExpand = retro.expandable !== false
+    && retro.diagnosisCode !== 'not_placement_issue'
+    && Array.isArray(retro.weeks8)
+    && retro.weeks8.length > 0;
+
+  let tableWrap = null;
+  if (canExpand) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ads-button oc-retro-toggle';
+    btn.setAttribute('aria-expanded', 'false');
+    btn.textContent = '展开 8 周 ▾';
+
+    tableWrap = document.createElement('div');
+    tableWrap.className = 'ads-table-wrap oc-retro-table-wrap';
+    tableWrap.hidden = true;
+
+    const tbl = document.createElement('table');
+    tbl.className = 'oc-mini-table oc-retro-table';
+    tbl.innerHTML = `<thead><tr>
+      <th style="width:140px">周次 / 日期</th>
+      <th>TOS（点击·单·CPC·CVR·占比）</th>
+      <th>ROS（点击·单·CPC·CVR·占比）</th>
+      <th>PP（点击·单·CPC·CVR·占比）</th>
+      <th class="ads-number" style="width:92px">整周 CPA</th>
+      <th style="width:145px">当时加成</th>
+    </tr></thead>`;
+    const tb = document.createElement('tbody');
+    const fmtPlCell = p => {
+      if (!p || !p.clicks) return '—';
+      const cpc = p.cpc != null ? fmtMoney(p.cpc, sym) : '—';
+      const cvr = p.cvrPct != null ? `${p.cvrPct}%` : '0%';
+      const share = p.clickSharePct != null ? `${p.clickSharePct}%` : '0%';
+      return `${p.clicks}点/${p.orders}单 · ${cpc} · ${cvr} · 占${share}`;
+    };
+    const fmtAdj = adj => {
+      if (!adj) return '—';
+      const t = adj.PLACEMENT_TOP != null ? `${adj.PLACEMENT_TOP}%` : '—';
+      const r = adj.PLACEMENT_REST_OF_SEARCH != null ? `${adj.PLACEMENT_REST_OF_SEARCH}%` : '—';
+      const p = adj.PLACEMENT_PRODUCT_PAGE != null ? `${adj.PLACEMENT_PRODUCT_PAGE}%` : '—';
+      return `TOS ${t} / ROS ${r} / PP ${p}`;
+    };
+
+    for (const w of retro.weeks8) {
+      const tr = document.createElement('tr');
+      if (w.isGoodPeriod) tr.className = 'oc-retro-good-row';
+      else if (w.weekIndex === 0) tr.className = 'oc-retro-curr-row';
+
+      const tdW = document.createElement('td');
+      tdW.className = 'pw-mono';
+      tdW.textContent = w.label || `${w.startDate}~${w.endDate}`;
+      if (w.isGoodPeriod) tdW.append(' ', makeBadge('★ 好时段', 'pw-badge-ok'));
+      else if (w.weekIndex === 0) tdW.append(' ', makeBadge('本周', 'pw-badge-run'));
+      if (w.hasDealDay) tdW.append(' ', makeBadge('秒杀', 'pw-badge-warn'));
+
+      const tdT = document.createElement('td');
+      tdT.className = 'pw-mono oc-retro-cell';
+      tdT.textContent = fmtPlCell(w.placements?.PLACEMENT_TOP);
+
+      const tdR = document.createElement('td');
+      tdR.className = 'pw-mono oc-retro-cell';
+      tdR.textContent = fmtPlCell(w.placements?.PLACEMENT_REST_OF_SEARCH);
+
+      const tdP = document.createElement('td');
+      tdP.className = 'pw-mono oc-retro-cell';
+      tdP.textContent = fmtPlCell(w.placements?.PLACEMENT_PRODUCT_PAGE);
+
+      const tdCpa = document.createElement('td');
+      tdCpa.className = 'ads-number pw-mono';
+      tdCpa.textContent = w.cpa != null ? fmtMoney(w.cpa, sym) : (w.totalClicks > 0 ? '零转化' : '—');
+
+      const tdAdj = document.createElement('td');
+      tdAdj.className = 'pw-mono oc-retro-cell';
+      tdAdj.textContent = fmtAdj(w.snapshotAvgPlacements);
+
+      tr.append(tdW, tdT, tdR, tdP, tdCpa, tdAdj);
+      tb.appendChild(tr);
+    }
+    tbl.appendChild(tb);
+    tableWrap.appendChild(tbl);
+
+    btn.addEventListener('click', () => {
+      const open = tableWrap.hidden;
+      tableWrap.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+      btn.textContent = open ? '收起 8 周 ▴' : '展开 8 周 ▾';
+    });
+    top.appendChild(btn);
+  }
+
+  wrap.appendChild(top);
+  if (tableWrap) wrap.appendChild(tableWrap);
+  return wrap;
+}
+
     header.append(headTop, headStats);
     article.appendChild(header);
+
+    // Ep 25 Stage 8 Item 1: Retroactive diagnosis bar right below card header
+    const retroBlock = buildRetroDiagnosisBlock(card.retroDiagnosis, sym);
+    if (retroBlock) article.appendChild(retroBlock);
+
+    // Ep 25 Stage 8 Item 2: Surface any special-tagged (回到原价 / 退回上一步 / 掉位追回) rows right above normal sections!
+    const specialSummaryItems = [];
+    for (const p of [card.proposals.budget, card.proposals.placement, ...(card.proposals.bidding || [])]) {
+      const meta = getSpecialTagMeta(p);
+      if (meta) specialSummaryItems.push({ proposal: p, meta });
+    }
+    if (specialSummaryItems.length > 0) {
+      const spBox = document.createElement('div');
+      spBox.className = 'oc-special-banner';
+      for (const { proposal: sp, meta } of specialSummaryItems) {
+        const spLine = document.createElement('div');
+        spLine.className = `oc-special-inline-row ${meta.rowCls}`;
+        const tagEl = document.createElement('span');
+        tagEl.className = meta.cls;
+        tagEl.textContent = meta.label;
+        const objEl = document.createElement('strong');
+        objEl.className = 'oc-special-obj';
+        objEl.textContent = sp.action === 'update_budget'
+          ? '预算'
+          : (sp.action === 'update_placement' ? '广告位加成' : (sp.targetText || '投放竞价'));
+        const reasonEl = document.createElement('span');
+        reasonEl.className = 'oc-special-reason';
+        reasonEl.textContent = sp.aiReason || '';
+        spLine.append(tagEl, objEl, reasonEl);
+        spBox.appendChild(spLine);
+      }
+      article.appendChild(spBox);
+    }
 
     // ------------------------------------------------------------------------
     // Section ① 预算（含暂停活动二选一）
@@ -507,8 +669,9 @@ export function mountOpsCards(root, {
       pairWrap.append(optBud, optPause);
       secBudget.appendChild(pairWrap);
     } else if (budProp) {
+      const budSpecial = getSpecialTagMeta(budProp);
       const row = document.createElement('div');
-      row.className = 'oc-item-row oc-row-ai';
+      row.className = `oc-item-row oc-row-ai${budSpecial ? ` ${budSpecial.rowCls}` : ''}`;
       row.dataset.ocPropRow = budProp.id;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -538,7 +701,14 @@ export function mountOpsCards(root, {
       const statusSlot = document.createElement('span');
       statusSlot.className = 'oc-row-status';
       statusSlot.dataset.ocRowStatus = budProp.id;
-      line.append(cb, curSpan, inp, document.createTextNode('/日'), statusSlot);
+      line.appendChild(cb);
+      if (budSpecial) {
+        const spTag = document.createElement('span');
+        spTag.className = budSpecial.cls;
+        spTag.textContent = budSpecial.label;
+        line.appendChild(spTag);
+      }
+      line.append(curSpan, inp, document.createTextNode('/日'), statusSlot);
       const reason = document.createElement('div');
       reason.className = 'oc-reason';
       reason.textContent = budProp.aiReason;
@@ -670,8 +840,9 @@ export function mountOpsCards(root, {
     plHead.innerHTML = `<strong>② 广告位</strong><span class="ads-subtle oc-sec-hint">策略 ${card.biddingStrategy || '—'} · ${refHint}</span>`;
     secPl.appendChild(plHead);
 
+    const plSpecial = getSpecialTagMeta(plProp);
     const plBox = document.createElement('div');
-    plBox.className = `oc-pl-box${plProp ? ' oc-row-ai' : ''}`;
+    plBox.className = `oc-pl-box${plProp ? ' oc-row-ai' : ''}${plSpecial ? ` ${plSpecial.rowCls}` : ''}`;
     if (plProp) plBox.dataset.ocPropRow = plProp.id;
 
     const plTopCtrl = document.createElement('div');
@@ -687,8 +858,14 @@ export function mountOpsCards(root, {
     const plStatusSlot = document.createElement('span');
     plStatusSlot.className = 'oc-row-status';
     if (plProp) plStatusSlot.dataset.ocRowStatus = plProp.id;
+    plTopCtrl.appendChild(plCb);
+    if (plSpecial) {
+      const spTag = document.createElement('span');
+      spTag.className = plSpecial.cls;
+      spTag.textContent = plSpecial.label;
+      plTopCtrl.appendChild(spTag);
+    }
     plTopCtrl.append(
-      plCb,
       document.createTextNode(plProp ? '采纳广告位加成调整' : (execEnabled ? '手动修改广告位加成（改数自动勾选）' : '广告位当前加成（执行器没开，请去后台改）')),
       plManTag,
       plStatusSlot,
@@ -881,8 +1058,9 @@ export function mountOpsCards(root, {
     tgtList.className = 'oc-tgt-list';
 
     for (const bp of card.proposals.bidding) {
+      const bpSpecial = getSpecialTagMeta(bp);
       const row = document.createElement('div');
-      row.className = 'oc-item-row oc-row-ai';
+      row.className = `oc-item-row oc-row-ai${bpSpecial ? ` ${bpSpecial.rowCls}` : ''}`;
       row.dataset.ocPropRow = bp.id;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -902,10 +1080,18 @@ export function mountOpsCards(root, {
       const statusSlot = document.createElement('span');
       statusSlot.className = 'oc-row-status';
       statusSlot.dataset.ocRowStatus = bp.id;
+      const spBadge = bpSpecial ? (() => {
+        const s = document.createElement('span');
+        s.className = bpSpecial.cls;
+        s.textContent = bpSpecial.label;
+        return s;
+      })() : null;
 
       let getValFn;
       if (bp.action === 'pause_target') {
-        line.append(cb, txtStrong);
+        line.appendChild(cb);
+        if (spBadge) line.appendChild(spBadge);
+        line.appendChild(txtStrong);
         if (mtBadge) line.appendChild(mtBadge);
         line.append(makeBadge('启用 → 暂停 (PAUSED)', 'pw-badge-attn'), statusSlot);
         getValFn = () => ({ state: 'PAUSED' });
@@ -926,20 +1112,29 @@ export function mountOpsCards(root, {
         const curSpan = document.createElement('span');
         curSpan.className = 'pw-mono';
         curSpan.textContent = `${fmtMoney(bp.currentValue?.bid, sym)} → ${sym}`;
-        line.append(cb, txtStrong);
+        line.appendChild(cb);
+        if (spBadge) line.appendChild(spBadge);
+        line.appendChild(txtStrong);
         if (mtBadge) line.appendChild(mtBadge);
         line.append(curSpan, inp, statusSlot);
         getValFn = () => ({ bid: round2(Number(inp.value)) });
       }
 
       const reason = document.createElement('div');
-      reason.className = 'oc-reason';
+      reason.className = bpSpecial ? 'oc-reason oc-reason-inline' : 'oc-reason';
       reason.textContent = bp.aiReason;
       const mismatch = document.createElement('div');
       mismatch.className = 'oc-mismatch-banner';
       mismatch.dataset.ocMismatch = bp.id;
       mismatch.hidden = true;
-      main.append(line, reason, mismatch);
+      if (bpSpecial) {
+        const flexRow = document.createElement('div');
+        flexRow.className = 'oc-special-flex';
+        flexRow.append(line, reason);
+        main.append(flexRow, mismatch);
+      } else {
+        main.append(line, reason, mismatch);
+      }
       row.appendChild(main);
 
       aiEntries.set(bp.id, {
