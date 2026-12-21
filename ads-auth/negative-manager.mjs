@@ -524,7 +524,11 @@ export function mountNegativeManager(root, {
     sel.dataset.nmMatchSelect = row.id;
     const optExact = document.createElement('option');
     optExact.value = 'NEGATIVE_EXACT';
-    optExact.textContent = canBeExact ? '否定精准（广告组级）' : '否定精准（广告组级 · 缺少广告组编号不可选）';
+    optExact.textContent = canBeExact
+      ? '否定精准（广告组级）'
+      : (row.candidateType === 'phrase'
+        ? '否定精准（词组为多词按活动汇总，仅支持否定词组）'
+        : '否定精准（广告组级 · 缺少广告组编号不可选）');
     optExact.disabled = !canBeExact;
     optExact.selected = st.matchType === 'NEGATIVE_EXACT';
 
@@ -541,12 +545,30 @@ export function mountNegativeManager(root, {
     });
     right.appendChild(sel);
 
+    if (row.candidateType === 'phrase') {
+      const tip = document.createElement('div');
+      tip.className = 'ads-subtle nm-fresh-note';
+      tip.textContent = '说明：本行为包含该词根的多条搜索词按活动合并数据（左侧可取消勾选不想否的活动）；若不想一刀切词组、只想精准否单个词，可先忽略本词组并筛「类型 = 具体词」。';
+      right.appendChild(tip);
+    }
+
     const fresh = document.createElement('div');
     fresh.className = 'ads-subtle nm-fresh-note';
     fresh.textContent = `保鲜：证据有效至 ${fmtDate(row.expiresAt)} · 统计窗口 ${row.evidence?.windowStart || '—'} ~ ${row.evidence?.windowEnd || '—'}`;
     right.appendChild(fresh);
 
-    if (row.candidateType === 'phrase' && Array.isArray(row.evidence?.memberSamples) && row.evidence.memberSamples.length) {
+    if (row.candidateType === 'phrase' && Array.isArray(row.evidence?.memberDetails) && row.evidence.memberDetails.length) {
+      const topDetails = row.evidence.memberDetails.slice(0, 8).map(md => {
+        const parts = [];
+        if (md.clicks != null) parts.push(`${fmtNum(md.clicks)}点`);
+        if (md.cost != null) parts.push(fmtMoney(md.cost, sym));
+        return parts.length ? `${md.term} (${parts.join('/')})` : md.term;
+      });
+      const m = document.createElement('div');
+      m.className = 'ads-subtle nm-fresh-note';
+      m.textContent = `主要成员词（共 ${row.evidence.memberCount || row.evidence.memberDetails.length} 个）：${topDetails.join('、')}`;
+      right.appendChild(m);
+    } else if (row.candidateType === 'phrase' && Array.isArray(row.evidence?.memberSamples) && row.evidence.memberSamples.length) {
       const m = document.createElement('div');
       m.className = 'ads-subtle nm-fresh-note';
       m.textContent = `成员词样例（共 ${row.evidence.memberCount || row.evidence.memberSamples.length} 个）：${row.evidence.memberSamples.join('、')}`;
