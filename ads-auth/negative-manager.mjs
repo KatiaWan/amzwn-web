@@ -272,6 +272,7 @@ export function mountNegativeManager(root, {
       ], v => { urgency = v; }));
       host.appendChild(makeSelect('data-nm-filter-relevance', relevance, [
         ['', '全部相关性'],
+        ['blocklist', '🔴 必否词根命中'],
         ['unrelated', '无关'],
         ['borderline', '边缘'],
         ['related', '🔗 关联流量'],
@@ -737,7 +738,13 @@ export function mountNegativeManager(root, {
       const tdRel = document.createElement('td');
       const relWrap = document.createElement('div');
       relWrap.className = 'nm-rel-wrap';
-      if (row.relevance === 'related') {
+      if (row.evidence.blocklistBadge) {
+        relWrap.appendChild(makeBadge(
+          `🔴 必否词根：${row.evidence.blocklistHit || '命中'}`,
+          'pw-badge-blocklist',
+          row.evidence.blocklistNote || '命中知识库必否词根（优先通道，跳过全站点击门槛）',
+        ));
+      } else if (row.relevance === 'related') {
         relWrap.appendChild(makeBadge(
           '🔗 关联流量·慎否',
           'pw-badge-ok',

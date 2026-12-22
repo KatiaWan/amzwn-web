@@ -576,7 +576,13 @@ export function mountProposalWorkbench(root, {
           tdUrg.appendChild(makeBadge(um.text, um.cls));
 
           const tdRel = document.createElement('td');
-          if (it.relevance === 'related') {
+          if (it.evidence.blocklistBadge) {
+            tdRel.appendChild(makeBadge(
+              `🔴 必否词根：${it.evidence.blocklistHit || '命中'}`,
+              'pw-badge-blocklist',
+              it.evidence.blocklistNote || '命中知识库必否词根（优先通道）',
+            ));
+          } else if (it.relevance === 'related') {
             tdRel.appendChild(makeBadge('🔗 关联流量·慎否', 'pw-badge-ok'));
           } else if (it.relevance === 'borderline') {
             tdRel.appendChild(makeBadge('边缘', 'pw-badge-warn'));

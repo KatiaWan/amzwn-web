@@ -286,6 +286,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                   <button type="button" class="ads-button ads-primary" data-kb-profile-manual-save>保存说明</button>
                   <span class="ads-subtle" data-kb-profile-manual-status></span>
                 </div>
+                <div class="kb-blocklist-sync-bar" data-kb-blocklist-sync hidden></div>
               </div>
             </div>
           </details>
@@ -398,7 +399,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           <section class="kb-card" data-kb-settings-card>
             <div class="kb-card-head">
               <div>
-                <h3 class="kb-card-title">⚙️ 判断阈值与两份名单</h3>
+                <h3 class="kb-card-title">⚙️ 判断阈值与三份名单</h3>
                 <p class="ads-subtle kb-card-meta" data-kb-settings-meta>留空 = 跟随全站默认值；本知识库单独改过的值高亮显示，可一键恢复跟随全站。</p>
               </div>
               <div class="kb-card-actions">
@@ -431,9 +432,14 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <label for="kb-allowlist-input"><strong>关联词放行名单</strong> <span class="ads-subtle">（一行一个词；作战总表标「放行」，后续否词功能永不建议否定）</span></label>
                 <textarea id="kb-allowlist-input" class="kb-textarea" rows="5" placeholder="每行输入一个看似不相关但实际能出单的词" data-kb-allowlist></textarea>
               </div>
+              <div class="kb-list-box">
+                <label for="kb-blocklist-input"><strong>🔴 必否词根名单（优先通道）</strong> <span class="ads-subtle">（一行一个英文词根；命中后跳过全站点击门槛，按「必否词根点击门槛」优先提醒否词，0 额外 AI 费用）</span></label>
+                <textarea id="kb-blocklist-input" class="kb-textarea" rows="5" placeholder="每行输入一个本产品明确不要的英文词根，例如：&#10;gaming&#10;mac&#10;tablet&#10;used" data-kb-blocklist></textarea>
+              </div>
             </div>
             <div class="kb-lists-foot">
-              <button type="button" class="ads-button ads-primary" data-kb-lists-save>保存两份名单并重算</button>
+              <button type="button" class="ads-button ads-primary" data-kb-lists-save>保存三份名单并重算</button>
+              <button type="button" class="ads-button" data-kb-neg-refresh title="立即按最新必否词根名单与阈值重算本站否词建议">立即刷新否词建议</button>
               <span class="ads-subtle" data-kb-lists-status></span>
             </div>
           </section>
@@ -1709,6 +1715,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
     el('manual-core').value = (settingsData.manualCoreKeywords || []).join('\n');
     el('allowlist').value = (settingsData.allowlistKeywords || []).join('\n');
+    el('blocklist').value = (settingsData.blocklistKeywords || []).join('\n');
   }
 
   async function loadSettings() {
@@ -2229,13 +2236,123 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
+  async function triggerNegativeRefresh(statusEl, triggerBtn = null) {
+    const storeId = getStoreId();
+    if (!storeId) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在按最新知识库与必否词根重算本站否词建议…';
+    try {
+      const res = await call('/ads-auth/proposals/negatives/generate', {
+        method: 'POST',
+        body: { storeId, countryCode, force: true },
+      });
+      if (disposed) return;
+      if (res?.skipped) {
+        if (statusEl) statusEl.textContent = '本站否词建议正在计算中，请稍候刷新「否词管理」查看。';
+      } else {
+        const ins = Number(res?.inserted ?? 0);
+        const upd = Number(res?.updated ?? 0);
+        if (statusEl) statusEl.textContent = `已刷新本站否词建议（新增 ${ins} 条、更新 ${upd} 条），可前往「否词管理」直接验收！`;
+      }
+    } catch (e) {
+      if (!disposed && statusEl) {
+        statusEl.textContent = `刷新否词建议失败：${formatKbError(e)}`;
+      }
+    } finally {
+      if (!disposed && triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function renderBlocklistSyncBar(sync) {
+    const bar = el('blocklist-sync');
+    if (!bar) return;
+    bar.classList.remove('is-done');
+    bar.replaceChildren();
+    const newKws = Array.isArray(sync?.newKeywords) ? sync.newKeywords : [];
+    const kbId = sync?.kbId || selectedId;
+    if (!newKws.length || !kbId) {
+      bar.hidden = true;
+      return;
+    }
+    const left = document.createElement('div');
+    const srcText = sync?.source === 'ai' ? 'AI 自动识别' : '规则识别';
+    left.append(document.createTextNode(`💡 已从你的定位说明中${srcText}出排除词根：`));
+    const chips = document.createElement('span');
+    chips.className = 'kb-blocklist-sync-chips';
+    for (const kw of newKws) {
+      const chip = document.createElement('span');
+      chip.className = 'kb-blocklist-chip';
+      chip.textContent = kw;
+      chips.appendChild(chip);
+    }
+    left.appendChild(chips);
+    left.append(document.createTextNode('（加入后将绕过全站点击门槛，优先提醒否词）'));
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '8px';
+    actions.style.flexWrap = 'wrap';
+
+    const btnAdd = document.createElement('button');
+    btnAdd.type = 'button';
+    btnAdd.className = 'ads-button ads-primary';
+    btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
+    btnAdd.addEventListener('click', async () => {
+      const storeId = getStoreId();
+      if (!storeId) return;
+      btnAdd.disabled = true;
+      btnAdd.textContent = '正在写入必否词根名单…';
+      try {
+        const currentList = (settingsData?.blocklistKeywords || sync?.existingBlocklist || []);
+        const merged = [...new Set([...currentList, ...newKws])];
+        const saveRes = await call(`/ads-auth/kb/${encodeURIComponent(kbId)}/keyword-lists`, {
+          method: 'POST',
+          body: { storeId, countryCode, blocklistKeywords: merged },
+        });
+        if (disposed) return;
+        if (kbId === selectedId && saveRes?.settings) {
+          settingsData = saveRes.settings;
+          renderSettings();
+        }
+        bar.classList.add('is-done');
+        bar.replaceChildren();
+        const doneMsg = document.createElement('span');
+        doneMsg.textContent = `✅ 已加入必否词根名单：${newKws.join('、')}（当前共 ${merged.length} 个词根）`;
+        const btnNow = document.createElement('button');
+        btnNow.type = 'button';
+        btnNow.className = 'ads-button';
+        btnNow.textContent = '立即刷新否词建议';
+        btnNow.addEventListener('click', () => triggerNegativeRefresh(doneMsg, btnNow));
+        bar.append(doneMsg, btnNow);
+      } catch (e) {
+        if (!disposed) {
+          btnAdd.disabled = false;
+          btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
+          el('profile-error').hidden = false;
+          el('profile-error').textContent = formatKbError(e);
+        }
+      }
+    });
+
+    const btnDismiss = document.createElement('button');
+    btnDismiss.type = 'button';
+    btnDismiss.className = 'ads-button';
+    btnDismiss.textContent = '暂不加入';
+    btnDismiss.addEventListener('click', () => { bar.hidden = true; });
+
+    actions.append(btnAdd, btnDismiss);
+    bar.append(left, actions);
+    bar.hidden = false;
+  }
+
   el('profile-manual-save').addEventListener('click', async () => {
     const storeId = getStoreId();
     if (!storeId || !selectedProfileAsin || profileBusy) return;
     profileBusy = true;
     el('profile-error').hidden = true;
     el('profile-manual-save').disabled = true;
-    el('profile-manual-status').textContent = '正在保存人工补充说明…';
+    el('profile-manual-status').textContent = '正在保存人工补充说明并扫描排除词根…';
+    el('blocklist-sync').hidden = true;
     try {
       const res = await call('/ads-auth/proposals/product-profiles/manual-notes', {
         method: 'POST',
@@ -2249,7 +2366,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (disposed) return;
       if (res?.profile) profileMap.set(res.profile.asin, res.profile);
       renderProductProfile();
-      el('profile-manual-status').textContent = '已保存（最高优先级，自动建档永不覆盖）';
+      const newCount = res?.blocklistSync?.newKeywords?.length || 0;
+      el('profile-manual-status').textContent = newCount > 0
+        ? `已保存（最高优先级，自动建档永不覆盖），并识别出 ${newCount} 个可一键同步的必否词根`
+        : '已保存（最高优先级，自动建档永不覆盖）';
+      renderBlocklistSyncBar(res?.blocklistSync || null);
     } catch (e) {
       if (!disposed) {
         el('profile-error').hidden = false;
@@ -2262,12 +2383,16 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
+  el('neg-refresh').addEventListener('click', () => {
+    triggerNegativeRefresh(el('lists-status'), el('neg-refresh'));
+  });
+
   el('lists-save').addEventListener('click', async () => {
     const storeId = getStoreId();
     if (!storeId || !selectedId) return;
     el('lists-save').disabled = true;
     el('settings-error').hidden = true;
-    el('lists-status').textContent = '正在保存两份名单并重算…';
+    el('lists-status').textContent = '正在保存三份名单并重算…';
     try {
       const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/keyword-lists`, {
         method: 'POST',
@@ -2276,6 +2401,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           countryCode,
           manualCoreKeywords: el('manual-core').value,
           allowlistKeywords: el('allowlist').value,
+          blocklistKeywords: el('blocklist').value,
         },
       });
       if (disposed) return;
@@ -2284,7 +2410,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       renderSettings();
       const mcCount = (res.settings?.manualCoreKeywords || []).length;
       const alCount = (res.settings?.allowlistKeywords || []).length;
-      el('lists-status').textContent = `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}`;
+      const blCount = (res.settings?.blocklistKeywords || []).length;
+      el('lists-status').textContent = `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个、必否词根 ${blCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}；可点「立即刷新否词建议」马上生效`;
     } catch (e) {
       if (!disposed) {
         el('settings-error').hidden = false;
