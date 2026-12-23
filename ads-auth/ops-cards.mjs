@@ -85,7 +85,7 @@ export function mountOpsCards(root, {
           </div>
           <div class="pw-header-right">
             <span class="pw-exec-pill" data-oc-exec-pill>执行器：加载中…</span>
-            <button type="button" class="ads-button" data-oc-recalc hidden>按当前阈值重算建议</button>
+            <button type="button" class="ads-button" data-oc-recalc>按当前阈值重算建议</button>
             <button type="button" class="ads-button" data-oc-refresh>刷新卡片</button>
           </div>
         </div>
@@ -141,7 +141,7 @@ export function mountOpsCards(root, {
   function renderTopHeader() {
     const d = cardsData || {};
     const exec = d.executor || {};
-    el('recalc').hidden = !d.canManage;
+    el('recalc').hidden = false;
     el('kpi-camps').textContent = fmtNum(d.totalAllPendingCampaigns ?? d.totalCampaigns ?? 0);
     el('kpi-urgent').textContent = `其中紧急 ${fmtNum(d.urgentAllPendingCampaigns ?? d.urgentCampaigns ?? 0)} 个`;
     el('kpi-props').textContent = fmtNum(d.totalProposals ?? 0);

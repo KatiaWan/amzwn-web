@@ -70,6 +70,7 @@ export function mountKeywordPromote(root, {
           </div>
           <div class="pw-header-right">
             <span class="pw-exec-pill" data-kp-exec-pill>执行器：加载中…</span>
+            <button type="button" class="ads-button" data-kp-recalc title="按当前最新阈值重算本站词组放量与操作卡建议（只读重算、绝不自动改亚马逊后台）">按最新阈值重算</button>
             <button type="button" class="ads-button" data-kp-refresh>刷新</button>
           </div>
         </div>
@@ -513,6 +514,37 @@ export function mountKeywordPromote(root, {
     });
   }
   el('refresh').addEventListener('click', () => reload());
+  el('recalc').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    const countryCode = getCountryCode();
+    if (!storeId || busy) return;
+    const recalcBtn = el('recalc');
+    const refreshBtn = el('refresh');
+    busy = true;
+    if (recalcBtn) { recalcBtn.disabled = true; recalcBtn.textContent = '重算中…'; }
+    if (refreshBtn) refreshBtn.disabled = true;
+    showFlash('正在按最新阈值重算本站词组放量与巡检建议（只读重算，绝不自动改亚马逊后台）…', 'info');
+    try {
+      const res = await call('/ads-auth/ops/inspection/run', {
+        method: 'POST',
+        body: { storeId, countryCode, force: true, skipBudgetApi: true },
+      });
+      await reload();
+      if (res?.skipped) {
+        showFlash('本站建议正在后台计算中，已刷新当前列表，请稍候再点「刷新」查看。', 'info');
+      } else {
+        const p = res?.persist || {};
+        showFlash(`已按最新阈值重算完成：新建 ${p.createdCount ?? 0} 条、更新 ${p.updatedCount ?? 0} 条、清理 ${p.cleanedCount ?? 0} 条。`, 'ok');
+      }
+    } catch (e) {
+      showFlash(`重算失败（${e?.code || e?.message || '请稍后重试'}）`, 'err');
+      onError(e);
+    } finally {
+      busy = false;
+      if (recalcBtn) { recalcBtn.disabled = false; recalcBtn.textContent = '按最新阈值重算'; }
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  });
   el('match').addEventListener('change', () => {
     matchTypeFilter = el('match').value;
     page = 1;
