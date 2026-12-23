@@ -55,6 +55,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
         </div>
         <div class="kb-card-actions">
           <button type="button" class="ads-button" data-gth-reload>刷新</button>
+          <button type="button" class="ads-button" data-gth-recalc-neg title="按当前全站阈值立即重算本站否词建议（默认次日凌晨自动重算）">立即重算否词建议</button>
           <button type="button" class="ads-button ads-primary" data-gth-save>保存全站阈值</button>
         </div>
       </div>
@@ -274,7 +275,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       if (disposed) return;
       data = res;
       render();
-      el('status').textContent = `已保存全站阈值${res.rebuiltKbs ? `（已按新阈值重算 ${res.rebuiltKbs} 份本周作战总表）` : ''}`;
+      el('status').textContent = `已保存全站阈值${res.rebuiltKbs ? `（已重算 ${res.rebuiltKbs} 份本周作战总表）` : ''}；否词建议默认次日自动重算，如需立刻生效请点上方「立即重算否词建议」。`;
     } catch (e) {
       if (!disposed) {
         el('error').hidden = false;
@@ -284,6 +285,48 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
     } finally {
       saving = false;
       if (!disposed) el('save').disabled = false;
+    }
+  });
+
+  el('recalc-neg').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    if (!storeId || saving) return;
+    const countryCode = activeCountry();
+    const sInfo = siteInfo(countryCode);
+    const btn = el('recalc-neg');
+    saving = true;
+    btn.disabled = true;
+    btn.textContent = '重算中…';
+    el('save').disabled = true;
+    el('error').hidden = true;
+    el('status').textContent = `正在按最新阈值重算 ${sInfo.shortLabel} 否词建议，请稍候…`;
+    try {
+      const res = await call('/ads-auth/proposals/negatives/generate', {
+        method: 'POST',
+        body: { storeId, countryCode, force: true },
+      });
+      if (disposed) return;
+      if (res?.skipped) {
+        el('status').textContent = `${sInfo.shortLabel} 否词建议正在后台计算中，请稍候前往「否词管理」查看。`;
+      } else {
+        const ins = Number(res?.inserted ?? 0);
+        const upd = Number(res?.updated ?? 0);
+        const cln = Number(res?.cleaned ?? 0);
+        el('status').textContent = `已按最新阈值重算 ${sInfo.shortLabel} 否词建议（新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条），可切到「否词管理」查看最新列表！`;
+      }
+    } catch (e) {
+      if (!disposed) {
+        el('error').hidden = false;
+        el('error').textContent = formatThresholdError(e);
+        el('status').textContent = '';
+      }
+    } finally {
+      saving = false;
+      if (!disposed) {
+        btn.disabled = false;
+        btn.textContent = '立即重算否词建议';
+        el('save').disabled = false;
+      }
     }
   });
 

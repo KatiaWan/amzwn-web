@@ -133,6 +133,7 @@ export function mountNegativeManager(root, {
           </div>
           <div class="pw-header-right">
             <span class="pw-exec-pill" data-nm-exec-pill>执行器：加载中…</span>
+            <button type="button" class="ads-button" data-nm-recalc title="按当前最新阈值与知识库重新计算本站否词建议（默认每日凌晨自动重算）">按最新阈值重算</button>
             <button type="button" class="ads-button" data-nm-refresh>刷新</button>
           </div>
         </div>
@@ -1027,6 +1028,39 @@ export function mountNegativeManager(root, {
     });
   }
   el('refresh').addEventListener('click', () => reload());
+  el('recalc').addEventListener('click', async () => {
+    const storeId = getStoreId();
+    const cc = getCountryCode();
+    if (!storeId || busy) return;
+    const recalcBtn = el('recalc');
+    const refreshBtn = el('refresh');
+    busy = true;
+    if (recalcBtn) { recalcBtn.disabled = true; recalcBtn.textContent = '重算中…'; }
+    if (refreshBtn) refreshBtn.disabled = true;
+    showFlash('正在按当前最新阈值与知识库重算本站否词建议，请稍候…');
+    try {
+      const res = await call('/ads-auth/proposals/negatives/generate', {
+        method: 'POST',
+        body: { storeId, countryCode: cc, force: true },
+      });
+      await reload();
+      if (res?.skipped) {
+        showFlash('本站否词建议正在后台计算中，已刷新当前列表，请稍候再点「刷新」查看。');
+      } else {
+        const ins = Number(res?.inserted ?? 0);
+        const upd = Number(res?.updated ?? 0);
+        const cln = Number(res?.cleaned ?? 0);
+        showFlash(`已按最新阈值重算本站否词建议（新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条）。`);
+      }
+    } catch (e) {
+      showFlash(`重算否词建议失败：${e?.message || e?.code || '请稍后重试'}`);
+      onError(e);
+    } finally {
+      busy = false;
+      if (recalcBtn) { recalcBtn.disabled = false; recalcBtn.textContent = '按最新阈值重算'; }
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  });
   el('batch-clear').addEventListener('click', () => { selectedIds.clear(); updateBatchBar(); renderTable(); });
   el('batch-ignore').addEventListener('click', () => submitAction('ignore', [...selectedIds]));
   el('batch-adopt').addEventListener('click', () => {
