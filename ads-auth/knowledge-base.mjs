@@ -47,6 +47,33 @@ function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '' } = {}
   }
 }
 
+function shiftIsoDate(iso, deltaDays) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d) + deltaDays * 86400000);
+  return dt.toISOString().slice(0, 10);
+}
+
+function fmtShortWeek(iso) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+  return `${iso.slice(5)}周`;
+}
+
+function renderWeekHeaderCell(th, titleText, subText, tooltip = '') {
+  th.classList.add('kb-week-th');
+  const mainEl = document.createElement('div');
+  mainEl.className = 'kb-week-th-main';
+  mainEl.textContent = titleText;
+  th.append(mainEl);
+  if (subText) {
+    const subEl = document.createElement('div');
+    subEl.className = 'kb-week-th-sub';
+    subEl.textContent = subText;
+    th.append(subEl);
+  }
+  if (tooltip) th.title = tooltip;
+}
+
 function formatKbError(err) {
   const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
   const d = err?.details ?? null;
@@ -398,7 +425,20 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
               </div>
             </div>
             <p class="ads-subtle kb-reverse-meta" data-kb-reverse-meta></p>
-            <p class="ads-subtle kb-source-note">自然位来自西柚反查，只算自然搜索位；词流量是估算的相对值，不等于搜索量；第一次反查没有上周数据，走势要等第二周才有。</p>
+            <div class="kb-source-row">
+              <p class="ads-subtle kb-source-note">自然位来自西柚「近 7 天」反查，只算纯自然搜索位；词流量是估算相对值，不等于搜索量；首次反查无前一周快照，走势需第二周才出现。</p>
+              <details class="kb-guide-details" data-kb-rank-guide>
+                <summary class="kb-guide-summary">抓取逻辑与「本周 / 上周」说明</summary>
+                <div class="kb-guide-body">
+                  <ul class="kb-guide-list">
+                    <li><strong>数据口径（不是单日单点）</strong>：调用西柚 <code>get_asin_keywords</code>（近 7 天口径），反查主推与竞品 ASIN 流量前 200 词，仅记录纯自然搜索位（<code>or</code>，不含广告位和推荐位）。某词显示 <code>—</code> 表示自家主推当前未进入该词自然位前 200 词，不是漏抓。</li>
+                    <li><strong>每周抓取节奏与意义</strong>：按各站点当地时间<strong>每周六 04:00</strong> 自动反查一次（带 <strong>6 天防重跑保护</strong>，距上次成功不满 6 天自动跳过防重复扣点）。按周而不是按天查，是为了过滤自然位日级噪音、对齐广告 7 天归因周期，并按周永久留存快照不覆盖，用来判断「掉位 / 稳定 / 上升」走势与后续回溯诊断。</li>
+                    <li><strong>「本周 / 上周」怎么对应</strong>：按站点当地时间每周一切新周。若本周尚未反查，表格会自动展示最近一版已查快照（表头会标为「自己本版 / 前一周」及对应周一日期）；首次反查因更早一周没有快照，「前一周」会显示 <code>—</code>。</li>
+                    <li><strong>想提前看两周对比</strong>：可随时点右上角「<strong>立即反查</strong>」生成本周新快照（同一周内重复触发会自动复用快照、不重复扣点）；生成后，上一版排名会自动挪进「上周」列并算出涨跌变化。</li>
+                  </ul>
+                </div>
+              </details>
+            </div>
             <p class="ads-error" data-kb-battle-error role="alert" hidden></p>
             <div class="kb-filter-bar" data-kb-battle-filters role="tablist" aria-label="作战总表分组筛选"></div>
             <div class="ads-table-wrap kb-battle-table-wrap kb-matrix-wrap">
@@ -1219,7 +1259,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       banner.textContent = `⚠️ 最近一次更新失败（${lr.errorMessage || '部分 ASIN 失败'}），将在下次周更自动重试。`;
     } else {
       banner.className = 'kb-weekly-banner kb-banner-pending';
-      banner.textContent = '⏳ 本周尚未更新（每周六美西凌晨 04:00 由 kb-worker 自动执行，也可点下方「立即反查」立即生成）。';
+      const curWk = battleData.currentWeekStart ? `（${battleData.currentWeekStart} 周）` : '';
+      const hasPrevSnap = Boolean(
+        battleData.availableWeeks?.length
+        && battleData.weekStart
+        && battleData.currentWeekStart
+        && battleData.weekStart !== battleData.currentWeekStart,
+      );
+      const showingText = hasPrevSnap
+        ? `当前展示最近一版（${battleData.weekStart} 周）快照；`
+        : '';
+      banner.textContent = `⏳ 本周${curWk}尚未反查，${showingText}系统按站点当地时间每周六 04:00 自动反查（距上次成功不满 6 天自动跳过），也可点右上角「立即反查」立即生成本周并产生周对比。`;
     }
   }
 
@@ -1258,7 +1308,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     // Reverse run status line
     const lr = battleData.lastRun;
     const parts = [];
-    parts.push(battleData.hasCurrentWeekRun ? `本周（${battleData.currentWeekStart}）已查` : `本周（${battleData.currentWeekStart}）未反查`);
+    if (battleData.hasCurrentWeekRun) {
+      parts.push(`本周（${battleData.currentWeekStart}）已查`);
+    } else if (battleData.availableWeeks?.length && battleData.weekStart && battleData.weekStart !== battleData.currentWeekStart) {
+      parts.push(`本周（${battleData.currentWeekStart}）未反查（当前表格为 ${battleData.weekStart} 周快照）`);
+    } else {
+      parts.push(`本周（${battleData.currentWeekStart}）未反查`);
+    }
     if (lr) {
       parts.push(`上次反查：${fmtDateTime(lr.finishedAt || lr.startedAt)}`);
       parts.push(`本次花费：${lr.totalCredits ?? 0} 点${lr.asinsReused ? `（复用 ${lr.asinsReused}/${lr.asinsRequested} 个 ASIN）` : ''}`);
@@ -1290,22 +1346,51 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       filtersWrap.append(btn);
     }
 
-    // Battle Table Head (dynamic competitor columns)
+    // Battle Table Head (dynamic competitor columns + dynamic week labels)
     bThead.replaceChildren();
     const hTr = document.createElement('tr');
+    const shownWeek = battleData.weekStart || battleData.currentWeekStart || '';
+    const prevShownWeek = shiftIsoDate(shownWeek, -7);
+    const isViewingCurrentWeek = Boolean(
+      battleData.currentWeekStart && shownWeek === battleData.currentWeekStart,
+    );
+    const ownCurrLabel = isViewingCurrentWeek ? '自己本周' : '自己本版';
+    const ownPrevLabel = isViewingCurrentWeek ? '上周' : '前一周';
+    const ownCurrSub = fmtShortWeek(shownWeek);
+    const ownPrevSub = fmtShortWeek(prevShownWeek);
     const baseCols = [
       { label: '关键词', w: 210, num: false },
       { label: '标签', w: 122, num: false },
       { label: '词流量(估)', w: 94, num: true },
-      { label: '自己本周', w: 78, num: true },
-      { label: '上周', w: 68, num: true },
+      {
+        label: ownCurrLabel,
+        sub: ownCurrSub,
+        title: shownWeek
+          ? `当前表格展示的是 ${shownWeek} 周的主推 ASIN 自然搜索位${isViewingCurrentWeek ? '' : '（本周尚未反查或正在查看历史周）'}`
+          : '',
+        w: 88,
+        num: true,
+      },
+      {
+        label: ownPrevLabel,
+        sub: ownPrevSub,
+        title: prevShownWeek
+          ? `对比的是前一周（${prevShownWeek} 周）的主推 ASIN 自然搜索位；首次反查前无快照时显示 —`
+          : '',
+        w: 80,
+        num: true,
+      },
       { label: '变化', w: 72, num: true },
     ];
     for (const col of baseCols) {
       const th = document.createElement('th');
       th.style.width = `${col.w}px`;
       if (col.num) th.className = 'ads-number';
-      th.textContent = col.label;
+      if (col.sub) {
+        renderWeekHeaderCell(th, col.label, col.sub, col.title);
+      } else {
+        th.textContent = col.label;
+      }
       hTr.append(th);
     }
     for (const ca of comps) {
