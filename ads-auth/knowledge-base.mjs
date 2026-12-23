@@ -3,6 +3,48 @@ import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
+const MAX_COMPETITOR_LABEL_LENGTH = 40;
+
+function getCompLabel(labels, asin) {
+  if (!labels || !asin) return '';
+  const raw = labels[asin] ?? labels[String(asin).toUpperCase()] ?? '';
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function formatCompDisplay(labels, asin) {
+  const label = getCompLabel(labels, asin);
+  return label ? `${label}（${asin}）` : String(asin || '');
+}
+
+function formatRuleJudgementWithLabels(text, comps, labels) {
+  let out = String(text || '—');
+  if (!labels || !comps?.length) return out;
+  for (const ca of comps) {
+    const label = getCompLabel(labels, ca);
+    if (!label) continue;
+    const re = new RegExp(`\\b${ca}\\b`, 'g');
+    out = out.replace(re, `${label}（${ca}）`);
+  }
+  return out;
+}
+
+function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '' } = {}) {
+  const cleanLabel = String(label || '').trim();
+  if (cleanLabel) {
+    const nameEl = document.createElement('div');
+    nameEl.className = 'kb-comp-th-name';
+    nameEl.textContent = isBenchmark ? `★ ${cleanLabel}` : cleanLabel;
+    const asinEl = document.createElement('div');
+    asinEl.className = 'kb-comp-th-asin';
+    asinEl.textContent = asin;
+    th.append(nameEl, asinEl);
+    th.title = isBenchmark ? `本周标杆竞品 · ${cleanLabel}（${asin}）` : `${cleanLabel}（${asin}）`;
+  } else {
+    th.classList.add('kb-mono');
+    th.textContent = isBenchmark ? `★ ${asin}` : asin;
+    if (isBenchmark) th.title = '本周标杆竞品';
+  }
+}
 
 function formatKbError(err) {
   const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
@@ -30,6 +72,8 @@ function formatKbError(err) {
     INVALID_HERO_ASINS: '请至少勾选 1 个主推 ASIN。',
     HERO_MUST_BE_IN_OWN_ASINS: '主推必须从已选自家 ASIN 中勾选。',
     INVALID_COMPETITOR_ASINS: `竞品 ASIN 格式不正确${d?.asin ? `（${d.asin}）` : ''}：需以 B0 开头、共 10 位字母或数字。`,
+    INVALID_COMPETITOR_LABELS: '竞品自定义名称格式不正确，请重新填写。',
+    COMPETITOR_LABEL_TOO_LONG: `竞品自定义名称过长${d?.asin ? `（${d.asin}）` : ''}：最多 ${d?.maxLength ?? MAX_COMPETITOR_LABEL_LENGTH} 字。`,
     KB_NOT_FOUND: '未找到该知识库，请刷新列表。',
     FORBIDDEN: '没有该店铺的访问权限。',
     INVALID_SELLING_PRICE: '请填写有效的售价（非负数字）。',
@@ -94,7 +138,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   let products = [];
   let selectedOwn = new Set();
   let selectedHero = new Set();
-  let competitorInputs = ['', '', ''];
+  let competitorInputs = [
+    { asin: '', label: '' },
+    { asin: '', label: '' },
+    { asin: '', label: '' },
+  ];
   let nameManuallyEdited = false;
   let saving = false;
   let profileMap = new Map();
@@ -344,6 +392,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <h3 class="kb-card-title">⚔️ 关键词作战总表</h3>
                 <p class="ads-subtle kb-card-meta" data-kb-battle-meta>正在加载本周作战总表…</p>
               </div>
+              <div class="kb-card-actions">
+                <button type="button" class="ads-button kb-btn-xs" data-kb-rename-comps hidden title="为已填竞品 ASIN 设置自定义名称，在表头一眼区分谁是谁">✎ 命名竞品</button>
+              </div>
             </div>
             <p class="ads-subtle kb-reverse-meta" data-kb-reverse-meta></p>
             <p class="ads-subtle kb-source-note">自然位来自西柚反查，只算自然搜索位；词流量是估算的相对值，不等于搜索量；第一次反查没有上周数据，走势要等第二周才有。</p>
@@ -477,12 +528,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             <div class="kb-product-list" data-kb-products></div>
           </div>
 
-          <div class="kb-field">
+          <div class="kb-field" data-kb-comp-section>
             <div class="kb-field-head">
-              <strong>2. 填写竞品 ASIN</strong>
+              <strong>2. 填写竞品 ASIN 与自定义名称</strong>
               <button type="button" class="ads-button" data-kb-add-comp>＋ 添加竞品</button>
             </div>
-            <p class="ads-subtle">建议填 3 个稳定竞品（格式：B0 开头、共 10 位，不能填自家知识库里的 ASIN）。</p>
+            <p class="ads-subtle">建议填 3 个稳定竞品（格式：B0 开头、共 10 位，不能填自家知识库里的 ASIN）；自定义名称选填（最多 40 字，如「零刻 SER8」），方便在作战总表表头一眼区分谁是谁。</p>
             <div class="kb-comp-list" data-kb-comp-list></div>
           </div>
         </div>
@@ -559,7 +610,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   function renderCompetitorInputs() {
     const wrap = el('comp-list');
     wrap.replaceChildren();
-    competitorInputs.forEach((val, idx) => {
+    competitorInputs.forEach((item, idx) => {
       const row = document.createElement('div');
       row.className = 'kb-comp-row';
 
@@ -567,10 +618,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       input.type = 'text';
       input.className = 'kb-input kb-comp-input';
       input.maxLength = 10;
-      input.placeholder = `竞品 ${idx + 1}（例如 B0XXXXXXXX）`;
-      input.value = val;
+      input.placeholder = `竞品 ${idx + 1} ASIN（如 B0XXXXXXXX）`;
+      input.value = item.asin || '';
       input.dataset.compIndex = String(idx);
       input.setAttribute('aria-label', `竞品 ASIN ${idx + 1}`);
+
+      const labelInput = document.createElement('input');
+      labelInput.type = 'text';
+      labelInput.className = 'kb-input kb-comp-label-input';
+      labelInput.maxLength = MAX_COMPETITOR_LABEL_LENGTH;
+      labelInput.placeholder = '自定义名称（选填，如 零刻 SER8）';
+      labelInput.value = item.label || '';
+      labelInput.dataset.compLabelIndex = String(idx);
+      labelInput.setAttribute('aria-label', `竞品 ${idx + 1} 自定义名称`);
 
       const status = document.createElement('span');
       status.className = 'kb-comp-hint';
@@ -605,12 +665,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       input.addEventListener('input', () => {
         const up = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
         input.value = up;
-        competitorInputs[idx] = up;
+        competitorInputs[idx].asin = up;
         validateOne(up);
       });
-      validateOne(val);
+      labelInput.addEventListener('input', () => {
+        competitorInputs[idx].label = labelInput.value.slice(0, MAX_COMPETITOR_LABEL_LENGTH);
+      });
+      validateOne(item.asin);
 
-      row.append(input, status);
+      row.append(input, labelInput, status);
       if (competitorInputs.length > 1) {
         const rm = document.createElement('button');
         rm.type = 'button';
@@ -734,7 +797,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   }
 
-  async function openModal(mode, kb = null) {
+  async function openModal(mode, kb = null, { focusCompetitors = false } = {}) {
     modalMode = mode;
     editingKb = kb;
     nameManuallyEdited = mode === 'edit';
@@ -744,13 +807,21 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('search').value = '';
     selectedOwn = new Set(mode === 'edit' ? (kb.ownAsins || []) : []);
     selectedHero = new Set(mode === 'edit' ? (kb.heroAsins || []) : []);
-    const comps = mode === 'edit' ? [...(kb.competitorAsins || [])] : [];
-    while (comps.length < 3) comps.push('');
+    const existingLabels = mode === 'edit' ? (kb.competitorLabels || {}) : {};
+    const comps = mode === 'edit'
+      ? (kb.competitorAsins || []).map(asin => ({ asin, label: getCompLabel(existingLabels, asin) }))
+      : [];
+    while (comps.length < 3) comps.push({ asin: '', label: '' });
     competitorInputs = comps;
 
     renderCompetitorInputs();
     updateHeroSummaryAndAutoName();
     el('modal').hidden = false;
+    if (focusCompetitors) {
+      el('comp-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const firstLabelInput = root.querySelector('[data-comp-label-index="0"]');
+      if (firstLabelInput) setTimeout(() => firstLabelInput.focus(), 50);
+    }
     await fetchProducts('');
   }
 
@@ -1173,13 +1244,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
 
     const comps = battleData.competitorAsins || [];
+    const compLabels = battleData.competitorLabels || kbs.find(x => x.id === selectedId)?.competitorLabels || {};
     const benchAsin = battleData.benchmarkCompetitorAsin;
     const heroCpa = battleData.heroCpa;
     const fmtAffCpa = v => (v == null ? '—' : Number(v) < 0 ? '无承受空间' : fmtMoney(v));
     const cpaRef = heroCpa?.hasMargin
       ? `主推参考 CPA：加码线 ${fmtMoney(heroCpa.scaleUpLine)} / 可承受 ${fmtAffCpa(heroCpa.affordableCpa)}`
       : '主推尚未填写毛利（先在上方填毛利或同步 vzmore）';
-    meta.textContent = `周次：${battleData.weekStart} · 候选词 ${battleData.keywords?.length ?? 0} 个 · 标杆竞品：${benchAsin ? `${benchAsin} ★` : '暂无'} · ${cpaRef}`;
+    meta.textContent = `周次：${battleData.weekStart} · 候选词 ${battleData.keywords?.length ?? 0} 个 · 标杆竞品：${benchAsin ? `${formatCompDisplay(compLabels, benchAsin)} ★` : '暂无'} · ${cpaRef}`;
+    if (el('rename-comps')) el('rename-comps').hidden = comps.length === 0;
 
     // Reverse run status line
     const lr = battleData.lastRun;
@@ -1236,10 +1309,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
     for (const ca of comps) {
       const th = document.createElement('th');
-      th.style.width = '106px';
-      th.className = 'ads-number kb-mono';
-      th.textContent = ca === benchAsin ? `★ ${ca}` : ca;
-      if (ca === benchAsin) th.title = '本周标杆竞品';
+      th.style.width = '120px';
+      th.className = 'ads-number';
+      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label: getCompLabel(compLabels, ca) });
       hTr.append(th);
     }
     const tailCols = [
@@ -1373,7 +1445,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
         const tdJudge = document.createElement('td');
         tdJudge.className = kw.trendFlag === 'dropped' ? 'kb-judge-dropped' : 'kb-judge-text';
-        tdJudge.textContent = kw.ruleJudgement || '—';
+        tdJudge.textContent = formatRuleJudgementWithLabels(kw.ruleJudgement || '—', comps, compLabels);
 
         const tdAdvice = document.createElement('td');
         tdAdvice.className = 'kb-advice-cell';
@@ -1479,10 +1551,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
     for (const ca of comps) {
       const th = document.createElement('th');
-      th.style.width = '112px';
-      th.className = 'ads-number kb-mono';
-      th.textContent = ca === benchAsin ? `★ ${ca}` : ca;
-      if (ca === benchAsin) th.title = '标杆竞品';
+      th.style.width = '124px';
+      th.className = 'ads-number';
+      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label: getCompLabel(compLabels, ca) });
       bmHTr.append(th);
     }
     bmThead.append(bmHTr);
@@ -1790,7 +1861,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     for (const comp of kb.competitorAsins || []) {
       const chip = document.createElement('span');
       chip.className = 'kb-chip kb-chip-comp';
-      chip.textContent = `🎯 竞品 ${comp}`;
+      const label = getCompLabel(kb.competitorLabels, comp);
+      chip.textContent = label ? `🎯 ${label} · ${comp}` : `🎯 竞品 ${comp}`;
+      if (label) chip.title = `竞品：${label}（${comp}）`;
       tags.append(chip);
     }
     battleFilter = 'all';
@@ -1904,6 +1977,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const kb = kbs.find(x => x.id === selectedId);
     if (kb) openModal('edit', kb);
   });
+  el('rename-comps')?.addEventListener('click', () => {
+    const kb = kbs.find(x => x.id === selectedId);
+    if (kb) openModal('edit', kb, { focusCompetitors: true });
+  });
   el('modal-close').addEventListener('click', closeModal);
   el('modal-cancel').addEventListener('click', closeModal);
   el('name').addEventListener('input', () => { nameManuallyEdited = true; });
@@ -1953,7 +2030,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   });
   el('add-comp').addEventListener('click', () => {
     if (competitorInputs.length >= 20) return;
-    competitorInputs.push('');
+    competitorInputs.push({ asin: '', label: '' });
     renderCompetitorInputs();
   });
 
@@ -1963,7 +2040,22 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const name = el('name').value.trim();
     const ownAsins = [...selectedOwn];
     const heroAsins = [...selectedHero];
-    const competitorAsins = [...new Set(competitorInputs.map(s => s.trim().toUpperCase()).filter(Boolean))];
+    const competitorAsins = [];
+    const competitorLabels = {};
+    const seenComps = new Set();
+    for (const entry of competitorInputs) {
+      const asin = String(entry?.asin ?? '').trim().toUpperCase();
+      if (!asin) continue;
+      const label = String(entry?.label ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (label.length > MAX_COMPETITOR_LABEL_LENGTH) {
+        return showModalError(`竞品「${asin}」的自定义名称不能超过 ${MAX_COMPETITOR_LABEL_LENGTH} 字。`);
+      }
+      if (!seenComps.has(asin)) {
+        seenComps.add(asin);
+        competitorAsins.push(asin);
+      }
+      if (label) competitorLabels[asin] = label;
+    }
 
     if (!name) return showModalError('请填写知识库名称。');
     if (!ownAsins.length) return showModalError('请至少选择 1 个自家 ASIN。');
@@ -1988,6 +2080,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         ownAsins,
         heroAsins,
         competitorAsins,
+        competitorLabels,
       };
       if (modalMode === 'edit' && editingKb?.id) body.id = editingKb.id;
       const res = await call('/ads-auth/kb/save', { method: 'POST', body });
