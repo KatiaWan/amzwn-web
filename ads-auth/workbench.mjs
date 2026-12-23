@@ -4,7 +4,7 @@ import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261223-kb-wk1';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261223-p23-recalc-all';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261222-p23-blocklist';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261223-p23-recalc';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261223-nm-scrollfix';
 import { mountOpsCards } from './ops-cards.mjs?v=20261223-p23-recalc-all';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261223-p23-recalc-all';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';

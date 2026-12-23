@@ -395,7 +395,7 @@ export function mountNegativeManager(root, {
       btn.addEventListener('click', () => {
         if (expandedIds.has(row.id)) expandedIds.delete(row.id);
         else { ensureEditState(row); expandedIds.add(row.id); }
-        renderTable();
+        renderTable({ preserveScroll: true });
       });
       td.appendChild(btn);
     } else {
@@ -424,7 +424,17 @@ export function mountNegativeManager(root, {
     return td;
   }
 
-  function renderExpandRow(row, colSpan, sym) {
+  function renderMatchCellContent(tdMatch, row) {
+    if (!tdMatch) return;
+    const editSt = editsById.get(row.id);
+    const effectiveMt = editSt?.matchType || row.matchType;
+    tdMatch.textContent = MATCH_TYPE_LABEL[effectiveMt] || effectiveMt;
+    if (hasRowEdit(row)) {
+      tdMatch.append(' ', makeBadge('已调', 'pw-badge-money'));
+    }
+  }
+
+  function renderExpandRow(row, colSpan, sym, { matchCell = null } = {}) {
     const tr = document.createElement('tr');
     tr.className = 'nm-expand-row';
     tr.dataset.nmExpandRow = row.id;
@@ -435,9 +445,15 @@ export function mountNegativeManager(root, {
     const storeId = getStoreId();
     const cc = getCountryCode();
     const origTargets = row.targets || [];
-    const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
-    const canBeExact = chosenTargets.length > 0 && chosenTargets.every(t => Boolean(t.adGroupId));
-    const canBePhrase = chosenTargets.length > 0 && chosenTargets.every(t => Boolean(t.campaignId));
+    const computeSelectionState = () => {
+      const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
+      return {
+        chosenTargets,
+        canBeExact: chosenTargets.length > 0 && chosenTargets.every(t => Boolean(t.adGroupId)),
+        canBePhrase: chosenTargets.length > 0 && chosenTargets.every(t => Boolean(t.campaignId)),
+      };
+    };
+    const initialSel = computeSelectionState();
 
     const box = document.createElement('div');
     box.className = 'nm-expand-box';
@@ -447,7 +463,7 @@ export function mountNegativeManager(root, {
     left.className = 'nm-expand-targets';
     const lh = document.createElement('div');
     lh.className = 'nm-expand-heading';
-    lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
+    lh.textContent = `生效范围（已选 ${initialSel.chosenTargets.length} / ${origTargets.length} 个对象）`;
     left.appendChild(lh);
 
     const listWrap = document.createElement('div');
@@ -474,7 +490,7 @@ export function mountNegativeManager(root, {
       cb.addEventListener('change', () => {
         if (cb.checked) st.selectedTargetKeys.add(k);
         else st.selectedTargetKeys.delete(k);
-        renderTable();
+        syncExpandSelectionUi();
       });
       tdC.appendChild(cb);
 
@@ -526,24 +542,35 @@ export function mountNegativeManager(root, {
     sel.dataset.nmMatchSelect = row.id;
     const optExact = document.createElement('option');
     optExact.value = 'NEGATIVE_EXACT';
-    optExact.textContent = canBeExact
-      ? '否定精准（广告组级）'
-      : (row.candidateType === 'phrase'
-        ? '否定精准（词组为多词按活动汇总，仅支持否定词组）'
-        : '否定精准（广告组级 · 缺少广告组编号不可选）');
-    optExact.disabled = !canBeExact;
-    optExact.selected = st.matchType === 'NEGATIVE_EXACT';
-
     const optPhrase = document.createElement('option');
     optPhrase.value = 'NEGATIVE_PHRASE';
-    optPhrase.textContent = canBePhrase ? '否定词组（活动级）' : '否定词组（活动级 · 缺少活动编号不可选）';
-    optPhrase.disabled = !canBePhrase;
-    optPhrase.selected = st.matchType === 'NEGATIVE_PHRASE';
+
+    const syncExpandSelectionUi = ({ syncParent = true } = {}) => {
+      const { chosenTargets, canBeExact, canBePhrase } = computeSelectionState();
+      lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
+      optExact.textContent = canBeExact
+        ? '否定精准（广告组级）'
+        : (row.candidateType === 'phrase'
+          ? '否定精准（词组为多词按活动汇总，仅支持否定词组）'
+          : '否定精准（广告组级 · 缺少广告组编号不可选）');
+      optExact.disabled = !canBeExact;
+      optExact.selected = st.matchType === 'NEGATIVE_EXACT';
+
+      optPhrase.textContent = canBePhrase ? '否定词组（活动级）' : '否定词组（活动级 · 缺少活动编号不可选）';
+      optPhrase.disabled = !canBePhrase;
+      optPhrase.selected = st.matchType === 'NEGATIVE_PHRASE';
+
+      if (syncParent) {
+        const targetMatchCell = matchCell || root.querySelector(`[data-nm-match-cell="${row.id}"]`);
+        renderMatchCellContent(targetMatchCell, row);
+      }
+    };
+    syncExpandSelectionUi({ syncParent: false });
 
     sel.append(optExact, optPhrase);
     sel.addEventListener('change', () => {
       st.matchType = sel.value;
-      renderTable();
+      syncExpandSelectionUi();
     });
     right.appendChild(sel);
 
@@ -589,8 +616,26 @@ export function mountNegativeManager(root, {
     return tr;
   }
 
-  function renderSuggestedOrIgnoredTable() {
+  function renderSuggestedOrIgnoredTable({ preserveScroll = false } = {}) {
     const wrap = el('table-wrap');
+    let savedScroll = null;
+    if (preserveScroll) {
+      const expandScrolls = new Map();
+      for (const expRow of wrap.querySelectorAll('[data-nm-expand-row]')) {
+        const subWrap = expRow.querySelector('.nm-expand-table-wrap');
+        if (subWrap) {
+          expandScrolls.set(expRow.dataset.nmExpandRow, {
+            left: subWrap.scrollLeft,
+            top: subWrap.scrollTop,
+          });
+        }
+      }
+      savedScroll = {
+        left: wrap.scrollLeft,
+        top: wrap.scrollTop,
+        expandScrolls,
+      };
+    }
     wrap.innerHTML = '';
     const items = data?.items || [];
     const sym = siteInfo(getCountryCode()).symbol || '$';
@@ -623,7 +668,7 @@ export function mountNegativeManager(root, {
           else selectedIds.delete(it.id);
         }
         updateBatchBar();
-        renderTable();
+        renderTable({ preserveScroll: true });
       });
       thCheck.appendChild(allCb);
       trH.appendChild(thCheck);
@@ -695,13 +740,9 @@ export function mountNegativeManager(root, {
       tdType.textContent = CAND_TYPE_LABEL[row.candidateType] || row.candidateType;
 
       // 否定方式 (reflects live inline edit)
-      const editSt = editsById.get(row.id);
-      const effectiveMt = editSt?.matchType || row.matchType;
       const tdMatch = document.createElement('td');
-      tdMatch.textContent = MATCH_TYPE_LABEL[effectiveMt] || effectiveMt;
-      if (hasRowEdit(row)) {
-        tdMatch.append(' ', makeBadge('已调', 'pw-badge-money'));
-      }
+      tdMatch.dataset.nmMatchCell = row.id;
+      renderMatchCellContent(tdMatch, row);
 
       // 挂在哪
       const tdWhere = renderTargetsCell(row, { allowExpandClick: isSuggested });
@@ -810,7 +851,7 @@ export function mountNegativeManager(root, {
         btnExpand.addEventListener('click', () => {
           if (expandedIds.has(row.id)) expandedIds.delete(row.id);
           else { ensureEditState(row); expandedIds.add(row.id); }
-          renderTable();
+          renderTable({ preserveScroll: true });
         });
         opsWrap.append(btnAdopt, btnIgnore, btnExpand);
       } else {
@@ -828,12 +869,25 @@ export function mountNegativeManager(root, {
       tb.appendChild(tr);
 
       if (isSuggested && expandedIds.has(row.id)) {
-        tb.appendChild(renderExpandRow(row, colSpan, sym));
+        tb.appendChild(renderExpandRow(row, colSpan, sym, { matchCell: tdMatch }));
       }
     }
 
     tbl.appendChild(tb);
     wrap.appendChild(tbl);
+    if (savedScroll) {
+      wrap.scrollLeft = savedScroll.left;
+      wrap.scrollTop = savedScroll.top;
+      for (const expRow of wrap.querySelectorAll('[data-nm-expand-row]')) {
+        const pos = savedScroll.expandScrolls.get(expRow.dataset.nmExpandRow);
+        if (!pos) continue;
+        const subWrap = expRow.querySelector('.nm-expand-table-wrap');
+        if (subWrap) {
+          subWrap.scrollLeft = pos.left;
+          subWrap.scrollTop = pos.top;
+        }
+      }
+    }
   }
 
   function renderAppliedTable() {
@@ -961,9 +1015,9 @@ export function mountNegativeManager(root, {
     pager.append(info, prev, next);
   }
 
-  function renderTable() {
+  function renderTable({ preserveScroll = false } = {}) {
     if (tab === 'applied') renderAppliedTable();
-    else renderSuggestedOrIgnoredTable();
+    else renderSuggestedOrIgnoredTable({ preserveScroll });
     renderPager();
     updateBatchBar();
   }
