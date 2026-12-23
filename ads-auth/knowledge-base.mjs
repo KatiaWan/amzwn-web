@@ -31,6 +31,7 @@ function formatRuleJudgementWithLabels(text, comps, labels) {
 function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '' } = {}) {
   const cleanLabel = String(label || '').trim();
   if (cleanLabel) {
+    th.classList.add('kb-comp-th');
     const nameEl = document.createElement('div');
     nameEl.className = 'kb-comp-th-name';
     nameEl.textContent = isBenchmark ? `★ ${cleanLabel}` : cleanLabel;
@@ -1308,10 +1309,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       hTr.append(th);
     }
     for (const ca of comps) {
+      const label = getCompLabel(compLabels, ca);
       const th = document.createElement('th');
-      th.style.width = '120px';
+      th.style.width = label ? '156px' : '106px';
       th.className = 'ads-number';
-      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label: getCompLabel(compLabels, ca) });
+      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label });
       hTr.append(th);
     }
     const tailCols = [
@@ -1550,10 +1552,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       bmHTr.append(th);
     }
     for (const ca of comps) {
+      const label = getCompLabel(compLabels, ca);
       const th = document.createElement('th');
-      th.style.width = '124px';
+      th.style.width = label ? '160px' : '112px';
       th.className = 'ads-number';
-      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label: getCompLabel(compLabels, ca) });
+      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label });
       bmHTr.append(th);
     }
     bmThead.append(bmHTr);
