@@ -1770,3 +1770,210 @@
     width: 100%;
   }
 }
+
+/* ============================================================================
+   Req #2: Negative Manager Model / Child-ASIN Selector & Shared-Target Guards
+   ============================================================================ */
+#ads-workbench .nm-model-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 9px;
+  background: var(--amz-panel-2, #f7f8f6);
+}
+#ads-workbench .nm-model-bar[hidden] { display: none; }
+#ads-workbench .nm-model-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+#ads-workbench .nm-model-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--amz-sub, #56605c);
+  white-space: nowrap;
+  margin-right: 2px;
+}
+#ads-workbench .nm-model-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 100%;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+#ads-workbench .nm-model-pill:hover {
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+}
+#ads-workbench .nm-model-pill-active {
+  background: var(--amz-brand, #173a39) !important;
+  border-color: var(--amz-brand, #173a39) !important;
+  color: #ffffff !important;
+}
+#ads-workbench .nm-model-pill-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex: 0 0 auto;
+  border: 1px solid rgba(23, 32, 30, 0.1);
+  background: #ffffff;
+}
+#ads-workbench .nm-model-pill-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .nm-model-pill-active .nm-model-pill-cnt {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+#ads-workbench .nm-model-pill-urg {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--amz-attn-soft, #fbe7ee);
+  color: var(--amz-attn, #b42352);
+}
+#ads-workbench .nm-model-pill-active .nm-model-pill-urg {
+  background: rgba(251, 231, 238, 0.92);
+  color: #9f1239;
+}
+#ads-workbench .nm-asin-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .nm-asin-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#ads-workbench .nm-asin-pill:hover {
+  border-color: var(--amz-brand, #173a39);
+}
+#ads-workbench .nm-asin-pill-active {
+  background: var(--amz-brand-soft, #e2ebe9);
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+}
+#ads-workbench .nm-active-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--amz-panel, #ffffff);
+  border: 1px solid rgba(23, 58, 57, 0.22);
+  font-size: 12px;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .nm-active-scope-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#ads-workbench .nm-clear-scope-btn {
+  appearance: none;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-ink, #17201e);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#ads-workbench .nm-clear-scope-btn:hover {
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+}
+#ads-workbench .nm-prod-model {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--amz-brand, #173a39);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+#ads-workbench .nm-scope-shared {
+  background: #fdecec;
+  color: #b42318;
+  border-color: #f4b4b4;
+}
+#ads-workbench .nm-scope-blocked {
+  background: #fef2f2;
+  color: #991b1b;
+  border-color: #ef4444;
+}
+#ads-workbench .nm-scope-excl {
+  background: var(--amz-ok-soft, #e2f1e8);
+  color: var(--amz-ok, #2a7f53);
+  border-color: rgba(42, 127, 83, 0.24);
+}
+#ads-workbench .nm-target-scope-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  font-size: 11.5px;
+}
+#ads-workbench .nm-target-row-shared td {
+  background: #fff5f5 !important;
+}
+#ads-workbench .nm-target-row-blocked td {
+  background: #fef2f2 !important;
+  opacity: 0.92;
+}
+#ads-workbench .nm-where-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  min-width: 0;
+}

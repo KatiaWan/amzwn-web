@@ -4,7 +4,7 @@ import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261223-kb-wk1';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261223-p23-recalc-all';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261222-p23-blocklist';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261223-nm-scrollfix';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261224-req2-model-scope';
 import { mountOpsCards } from './ops-cards.mjs?v=20261223-p23-recalc-all';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261223-p23-recalc-all';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
@@ -40,7 +40,12 @@ const messages = {
   REFRESH_RATE_LIMITED: '刷新过于频繁，请 1 分钟后再试。', CAMPAIGN_NOT_FOUND: '未找到该广告活动。',
   DATE_RANGE_REQUIRED: '自定义日期需要同时选择开始和结束日期。', DATE_RANGE_TOO_WIDE: '单次查询日期跨度不能超过 366 天。',
   INVALID_DATE_PRESET: '日期预设无效，请重新选择。', ENTITY_SYNC_UNAVAILABLE: '即时刷新服务暂未开启，请等待每日自动同步。',
-  PROPOSAL_SCOPE_MISMATCH: '所选提案中包含不属于当前店铺或站点的记录，整批操作已拒绝。',
+  PROPOSAL_SCOPE_MISMATCH: '所选提案中包含不属于当前店铺、站点或当前筛选产品的记录，整批操作已拒绝。',
+  SHARED_TARGET_CONFIRMATION_REQUIRED: '所选广告活动/广告组包含混投产品，请二次确认受影响产品后再提交。',
+  PROPOSAL_SCOPE_STALE: '商品广告归属快照已超过 72 小时未更新，请先同步实体后再提交否词。',
+  PROPOSAL_SCOPE_UNKNOWN: '所选广告范围缺少有效的在投/暂停商品归属快照，无法确认是否误伤其他产品，已阻断提交。',
+  PROPOSAL_TARGET_PRODUCT_MISMATCH: '所选广告范围内未找到当前建议归属的产品，已阻断提交。',
+  INVALID_ASIN: '产品 ASIN 格式不正确，请重新选择。',
   CANNOT_SWITCH_TO_EXACT_MISSING_AD_GROUP: '活动级对象缺少广告组编号，不能切换为广告组级否定精准。',
   INVALID_TARGETS_OVERRIDE: '请至少保留 1 个有效的生效范围。',
   MANAGER_PERMISSION_REQUIRED: '仅管理员可修改执行器开关和单日写操作上限。',

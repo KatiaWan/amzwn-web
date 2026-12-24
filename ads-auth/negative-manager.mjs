@@ -59,9 +59,31 @@ function makeBadge(text, cls, title = '') {
   return s;
 }
 
+function isBlockingScope(status) {
+  return status === 'UNKNOWN' || status === 'STALE' || status === 'MISMATCH';
+}
+
+function blockingScopeBadgeText(status) {
+  if (status === 'STALE') return '⛔ 快照过期(>72h)';
+  if (status === 'MISMATCH') return '⛔ 归属不符';
+  return '⛔ 归属待核实';
+}
+
+function formatOtherAsinList(list) {
+  if (!Array.isArray(list) || !list.length) return '';
+  return list.map(x => {
+    const lbl = x.modelLabel && x.modelLabel !== x.asin ? `${x.modelLabel} (${x.asin})` : x.asin;
+    return x.state === 'PAUSED' ? `${lbl}·已暂停` : lbl;
+  }).join('、');
+}
+
 function makeProductCell(item) {
   const wrap = document.createElement('div');
   wrap.className = 'pw-prod-cell';
+  if (item.isUnattributed) {
+    wrap.appendChild(makeBadge('归属待核实', 'pw-badge-warn', '未在商品广告快照中匹配到该否词对应的在投/暂停 ASIN'));
+    return wrap;
+  }
   if (item.product?.imageUrl) {
     const img = document.createElement('img');
     img.src = item.product.imageUrl;
@@ -72,11 +94,22 @@ function makeProductCell(item) {
   }
   const meta = document.createElement('div');
   meta.className = 'pw-prod-meta';
+  const modelLabel = item.product?.modelLabel;
+  if (modelLabel && modelLabel !== item.asin) {
+    const mEl = document.createElement('span');
+    mEl.className = 'nm-prod-model';
+    mEl.title = modelLabel;
+    mEl.textContent = modelLabel;
+    meta.appendChild(mEl);
+  }
   const asinEl = document.createElement('span');
   asinEl.className = 'pw-mono pw-asin';
   asinEl.textContent = item.asin || '—';
   meta.appendChild(asinEl);
-  if (item.product?.title) {
+  if (item.isSharedManual && Array.isArray(item.associatedAsins) && item.associatedAsins.length > 1) {
+    const tip = `共投产品：${(item.associatedModels || item.associatedAsins).join('、')} (${item.associatedAsins.join(', ')})`;
+    meta.appendChild(makeBadge(`共投 ${item.associatedAsins.length} 个 ASIN`, 'nm-scope-shared', tip));
+  } else if (item.product?.title) {
     const t = document.createElement('span');
     t.className = 'pw-prod-title';
     t.title = item.product.title;
@@ -104,6 +137,9 @@ export function mountNegativeManager(root, {
 }) {
   let tab = 'suggested'; // 'suggested' | 'applied' | 'ignored'
   let q = '';
+  let selectedModel = ''; // modelKey or '__unattributed__'
+  let selectedModelLabel = '';
+  let selectedAsin = '';
   let candidateType = '';
   let urgency = '';
   let relevance = '';
@@ -117,9 +153,10 @@ export function mountNegativeManager(root, {
   let data = null;
   let busy = false;
   let flashMsg = '';
+  let loadSeq = 0;
   const selectedIds = new Set();
   const expandedIds = new Set();
-  const editsById = new Map(); // id -> { selectedTargetKeys: Set<string>, matchType: string }
+  const editsById = new Map(); // id -> { selectedTargetKeys: Set<string>, initialTargetKeys: Set<string>, matchType: string, userEdited: boolean }
 
   const targetKey = (t, idx) => `${t.campaignId || ''}::${t.adGroupId || ''}::${idx}`;
 
@@ -142,6 +179,7 @@ export function mountNegativeManager(root, {
           <button type="button" role="tab" class="pw-subtab" data-nm-tab="applied" aria-selected="false">已否 (<span data-nm-cnt-applied>0</span>)</button>
           <button type="button" role="tab" class="pw-subtab" data-nm-tab="ignored" aria-selected="false">已忽略·已过期 (<span data-nm-cnt-ignored>0</span>)</button>
         </div>
+        <div class="nm-model-bar" data-nm-model-bar hidden></div>
         <div class="nm-filters" data-nm-filters></div>
       </div>
       <div class="pw-flash" data-nm-flash hidden></div>
@@ -186,18 +224,39 @@ export function mountNegativeManager(root, {
     el('batch-count').textContent = `已选 ${selectedIds.size} 条`;
   }
 
+  function defaultTargetKeysForRow(row) {
+    const targets = row.targets || [];
+    const hasSnapshot = Boolean(row.scopeSummary?.hasSiteProductAdsSnapshot);
+    if (!hasSnapshot) {
+      return new Set(targets.map((t, idx) => targetKey(t, idx)));
+    }
+    const keys = new Set();
+    targets.forEach((t, idx) => {
+      if (!t.scopeStatus || t.scopeStatus === 'EXCLUSIVE' || t.scopeStatus === 'UNVERIFIED_NO_SYNC') {
+        keys.add(targetKey(t, idx));
+      }
+    });
+    return keys;
+  }
+
   function ensureEditState(row) {
     let st = editsById.get(row.id);
     if (!st) {
-      const keys = new Set((row.targets || []).map((t, idx) => targetKey(t, idx)));
-      st = { selectedTargetKeys: keys, matchType: row.matchType };
+      const defKeys = defaultTargetKeysForRow(row);
+      st = {
+        selectedTargetKeys: new Set(defKeys),
+        initialTargetKeys: new Set(defKeys),
+        matchType: row.matchType,
+        userEdited: false,
+      };
       editsById.set(row.id, st);
     }
     return st;
   }
 
   function buildOverrideForRow(row) {
-    const st = editsById.get(row.id);
+    const hasAutoExclusion = Boolean(row.scopeSummary?.hasSiteProductAdsSnapshot && (row.scopeSummary?.hasShared || row.scopeSummary?.hasBlocking));
+    const st = editsById.get(row.id) || (hasAutoExclusion ? ensureEditState(row) : null);
     if (!st) return null;
     const origTargets = row.targets || [];
     const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
@@ -210,8 +269,219 @@ export function mountNegativeManager(root, {
     };
   }
 
+  function sameKeySet(a, b) {
+    if (a.size !== b.size) return false;
+    for (const v of a) if (!b.has(v)) return false;
+    return true;
+  }
+
   function hasRowEdit(row) {
-    return buildOverrideForRow(row) !== null;
+    const st = editsById.get(row.id);
+    if (!st || !st.userEdited) return false;
+    return st.matchType !== row.matchType || !sameKeySet(st.selectedTargetKeys, st.initialTargetKeys);
+  }
+
+  function hasAnyUnsavedEdits() {
+    for (const row of (data?.items || [])) {
+      if (hasRowEdit(row)) return true;
+    }
+    return false;
+  }
+
+  function clearSelectionAndEdits({ confirmIfDirty = false } = {}) {
+    if (confirmIfDirty && hasAnyUnsavedEdits() && typeof window !== 'undefined') {
+      if (!window.confirm('当前有未提交的生效范围或匹配方式修改，切换后将清空并重新加载，确定继续吗？')) {
+        return false;
+      }
+    }
+    selectedIds.clear();
+    expandedIds.clear();
+    editsById.clear();
+    updateBatchBar();
+    return true;
+  }
+
+  function renderModelBar() {
+    const bar = el('model-bar');
+    if (!bar) return;
+    bar.innerHTML = '';
+    const mg = data?.modelGroups;
+    const models = Array.isArray(mg?.models) ? mg.models : [];
+    const unattr = Number(mg?.unattributedCount || 0);
+    if (!models.length && unattr === 0 && !selectedModel && !selectedAsin) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+
+    const row1 = document.createElement('div');
+    row1.className = 'nm-model-row';
+    const lbl = document.createElement('span');
+    lbl.className = 'nm-model-label';
+    lbl.textContent = '按型号筛选';
+    row1.appendChild(lbl);
+
+    const makeModelPill = ({ key, label, count, urgentCount = 0, imageUrl = null, active = false, title = '' }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `nm-model-pill${active ? ' nm-model-pill-active' : ''}`;
+      btn.dataset.nmModel = key;
+      btn.setAttribute('aria-pressed', String(active));
+      if (title) btn.title = title;
+      if (imageUrl) {
+        const img = document.createElement('img');
+        img.src = imageUrl;
+        img.alt = '';
+        img.className = 'nm-model-pill-thumb';
+        img.loading = 'lazy';
+        btn.appendChild(img);
+      }
+      const txt = document.createElement('span');
+      txt.textContent = label;
+      btn.appendChild(txt);
+      const cnt = document.createElement('span');
+      cnt.className = 'nm-model-pill-cnt pw-mono';
+      cnt.textContent = String(count);
+      btn.appendChild(cnt);
+      if (tab === 'suggested' && urgentCount > 0) {
+        const urg = document.createElement('span');
+        urg.className = 'nm-model-pill-urg pw-mono';
+        urg.textContent = `急 ${urgentCount}`;
+        btn.appendChild(urg);
+      }
+      btn.addEventListener('click', () => {
+        if (selectedModel === key && !selectedAsin) return;
+        if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+        selectedModel = key;
+        selectedModelLabel = key ? label : '';
+        selectedAsin = '';
+        page = 1;
+        reload();
+      });
+      return btn;
+    };
+
+    row1.appendChild(makeModelPill({
+      key: '',
+      label: '全部产品',
+      count: Number(mg?.totalCount ?? data?.total ?? 0),
+      active: !selectedModel && !selectedAsin,
+    }));
+
+    let activeModelObj = null;
+    for (const m of models) {
+      const isAct = selectedModel === m.modelKey;
+      if (isAct) {
+        activeModelObj = m;
+        selectedModelLabel = m.modelLabel;
+      }
+      const srcHint = m.modelSource === 'vzmore_snapshot'
+        ? '来源：VZMORE 型号库'
+        : (m.modelSource === 'knowledge_base' ? '来源：AI 知识库名称' : '来源：子 ASIN 兜底');
+      row1.appendChild(makeModelPill({
+        key: m.modelKey,
+        label: m.modelLabel,
+        count: m.count,
+        urgentCount: m.urgentCount,
+        imageUrl: m.imageUrl,
+        active: isAct,
+        title: `${m.modelLabel} · 含 ${m.asins.length} 个 ASIN（${srcHint}）`,
+      }));
+    }
+
+    if (tab === 'applied' && unattr > 0) {
+      row1.appendChild(makeModelPill({
+        key: '__unattributed__',
+        label: '归属待核实',
+        count: unattr,
+        active: selectedModel === '__unattributed__',
+        title: '后台手动否词但未匹配到商品广告快照 ASIN 的记录',
+      }));
+    }
+    bar.appendChild(row1);
+
+    // Secondary child-ASIN selector when selected model has >= 2 variant ASINs
+    if (activeModelObj && Array.isArray(activeModelObj.asins) && activeModelObj.asins.length >= 2) {
+      const row2 = document.createElement('div');
+      row2.className = 'nm-asin-row';
+      row2.dataset.nmAsinBar = '1';
+      const subLbl = document.createElement('span');
+      subLbl.className = 'nm-model-label';
+      subLbl.textContent = `${activeModelObj.modelLabel} 变体 (${activeModelObj.asins.length})`;
+      row2.appendChild(subLbl);
+
+      const makeAsinPill = (asinKey, label, count, title = '') => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        const isAct = selectedAsin === asinKey;
+        b.className = `nm-asin-pill${isAct ? ' nm-asin-pill-active' : ''}`;
+        b.dataset.nmAsin = asinKey;
+        b.setAttribute('aria-pressed', String(isAct));
+        if (title) b.title = title;
+        const s1 = document.createElement('span');
+        if (asinKey) s1.className = 'pw-mono';
+        s1.textContent = label;
+        const s2 = document.createElement('span');
+        s2.className = 'nm-model-pill-cnt pw-mono';
+        s2.textContent = String(count);
+        b.append(s1, s2);
+        b.addEventListener('click', () => {
+          if (selectedAsin === asinKey) return;
+          if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+          selectedAsin = asinKey;
+          page = 1;
+          reload();
+        });
+        return b;
+      };
+
+      row2.appendChild(makeAsinPill('', '全部变体', activeModelObj.count));
+      for (const a of activeModelObj.asins) {
+        row2.appendChild(makeAsinPill(a.asin, a.asin, a.count, a.title || a.asin));
+      }
+      bar.appendChild(row2);
+    }
+
+    // Active scope banner + one-click clear + shared-target safety reminder
+    if (selectedModel || selectedAsin) {
+      const scopeBar = document.createElement('div');
+      scopeBar.className = 'nm-active-scope';
+      scopeBar.dataset.nmActiveScope = '1';
+      const left = document.createElement('div');
+      left.className = 'nm-active-scope-left';
+      const scopeDesc = document.createElement('span');
+      const mText = selectedModel === '__unattributed__'
+        ? '归属待核实'
+        : (selectedModelLabel || selectedModel || '全部产品');
+      scopeDesc.innerHTML = selectedAsin
+        ? `当前筛选：<strong>${mText.replace(/</g, '&lt;')}</strong> › 子 ASIN <code class="pw-mono">${selectedAsin}</code>`
+        : `当前筛选：<strong>${mText.replace(/</g, '&lt;')}</strong>`;
+      left.appendChild(scopeDesc);
+
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'nm-clear-scope-btn';
+      clearBtn.dataset.nmClearScope = '1';
+      clearBtn.textContent = '× 清除产品筛选';
+      clearBtn.addEventListener('click', () => {
+        if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+        selectedModel = '';
+        selectedModelLabel = '';
+        selectedAsin = '';
+        page = 1;
+        reload();
+      });
+      left.appendChild(clearBtn);
+
+      const tip = document.createElement('span');
+      tip.className = 'ads-subtle';
+      tip.textContent = tab === 'suggested'
+        ? '防误伤保护：混投广告组已标红且默认不勾选，须展开核对并二次确认才会提交'
+        : '已按当前产品归属筛选，多产品共投的手动否词仍保持单条展示';
+
+      scopeBar.append(left, tip);
+      bar.appendChild(scopeBar);
+    }
   }
 
   function renderFilters() {
@@ -222,13 +492,17 @@ export function mountNegativeManager(root, {
     searchInput.type = 'search';
     searchInput.className = 'nm-input';
     searchInput.dataset.nmFilterQ = '1';
-    searchInput.placeholder = tab === 'applied' ? '搜产品标题 / ASIN / 否词 / 活动名…' : '搜产品标题 / ASIN / 父 ASIN / 搜索词…';
+    searchInput.placeholder = tab === 'applied' ? '搜型号 / 产品标题 / ASIN / 否词 / 活动名…' : '搜型号 / 产品标题 / ASIN / 父 ASIN / 搜索词…';
     searchInput.value = q;
     let searchTimer = null;
     searchInput.addEventListener('input', () => {
       q = searchInput.value;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { page = 1; reload(); }, 260);
+      searchTimer = setTimeout(() => {
+        clearSelectionAndEdits();
+        page = 1;
+        reload();
+      }, 260);
     });
     host.appendChild(searchInput);
 
@@ -243,7 +517,15 @@ export function mountNegativeManager(root, {
         if (val === value) o.selected = true;
         sel.appendChild(o);
       }
-      sel.addEventListener('change', () => { page = 1; onChange(sel.value); reload(); });
+      sel.addEventListener('change', () => {
+        if (!clearSelectionAndEdits({ confirmIfDirty: true })) {
+          sel.value = value;
+          return;
+        }
+        page = 1;
+        onChange(sel.value);
+        reload();
+      });
       return sel;
     };
 
@@ -282,7 +564,7 @@ export function mountNegativeManager(root, {
     }
   }
 
-  async function submitAction(action, ids, overrides = null, confirmText = null) {
+  async function submitAction(action, ids, overrides = null, confirmText = null, { confirmSharedTargets = null } = {}) {
     if (busy || !ids.length) return;
     if (confirmText && typeof window !== 'undefined' && !window.confirm(confirmText)) return;
     const storeId = getStoreId();
@@ -308,7 +590,38 @@ export function mountNegativeManager(root, {
     try {
       const payload = { storeId, countryCode, action, ids };
       if (overrides && Object.keys(overrides).length > 0) payload.overrides = overrides;
-      const res = await call('/ads-auth/proposals/action', { method: 'POST', body: payload });
+      if (action === 'adopt') {
+        if (selectedModel && selectedModel !== '__unattributed__') {
+          payload.expectedModel = selectedModelLabel || selectedModel;
+        }
+        if (selectedAsin) payload.expectedAsin = selectedAsin;
+        if (confirmSharedTargets && Object.keys(confirmSharedTargets).length > 0) {
+          payload.confirmSharedTargets = confirmSharedTargets;
+        }
+      }
+      let res;
+      try {
+        res = await call('/ads-auth/proposals/action', { method: 'POST', body: payload });
+      } catch (e) {
+        // Handle server-detected shared target (e.g. matchType switched from ad_group EXACT -> campaign PHRASE!)
+        if (action === 'adopt' && e?.code === 'SHARED_TARGET_CONFIRMATION_REQUIRED' && e?.details?.proposalId && Array.isArray(e?.details?.sharedAsins) && e.details.sharedAsins.length > 0) {
+          const affected = formatOtherAsinList(e.details.sharedAsins);
+          const msg = `⚠️ 混投二次确认\n\n搜索词「${e.details.value || ''}」最终生效范围将同时影响其他产品：\n${affected}\n\n确认一并影响以上产品并提交否词？`;
+          if (typeof window !== 'undefined' && window.confirm(msg)) {
+            const nextConfirm = {
+              ...(payload.confirmSharedTargets || {}),
+              [e.details.proposalId]: e.details.sharedAsins.map(x => x.asin),
+            };
+            payload.confirmSharedTargets = nextConfirm;
+            res = await call('/ads-auth/proposals/action', { method: 'POST', body: payload });
+          } else {
+            showFlash('已取消提交：未确认混投影响范围。');
+            return;
+          }
+        } else {
+          throw e;
+        }
+      }
       for (const u of res.updated || []) {
         selectedIds.delete(u.id);
         expandedIds.delete(u.id);
@@ -331,6 +644,75 @@ export function mountNegativeManager(root, {
     }
   }
 
+  function prepareAndSubmitAdopt(rows) {
+    if (!rows.length || busy) return;
+    const ids = [];
+    const overrides = {};
+    const confirmSharedTargets = {};
+    const sharedWarnings = [];
+    const skippedSharedNotes = [];
+
+    for (const row of rows) {
+      const st = ensureEditState(row);
+      const origTargets = row.targets || [];
+      const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
+
+      if (chosenTargets.length === 0) {
+        if (rows.length === 1 && row.scopeSummary?.hasShared) {
+          expandedIds.add(row.id);
+          renderTable({ preserveScroll: true });
+          showFlash(`「${row.value}」的广告范围全部为混投，系统默认未勾选；已展开明细，请核对受影响产品并手动勾选后再采纳。`);
+          return;
+        }
+        if (row.scopeSummary?.hasBlocking) {
+          showFlash(`无法采纳「${row.value}」：所选广告范围存在归属待核实/快照过期/归属不符，已阻断提交。`);
+          return;
+        }
+        showFlash(`无法采纳「${row.value}」：当前未勾选任何生效范围，请先展开勾选。`);
+        return;
+      }
+
+      const blockingChosen = chosenTargets.find(t => isBlockingScope(t.scopeStatus));
+      if (blockingChosen) {
+        showFlash(`无法采纳「${row.value}」：包含 ${blockingScopeBadgeText(blockingChosen.scopeStatus)} 的广告范围，已阻断提交。`);
+        return;
+      }
+
+      const chosenShared = chosenTargets.filter(t => t.scopeStatus === 'SHARED');
+      if (chosenShared.length > 0) {
+        const asinMap = new Map();
+        const campLabels = [];
+        for (const t of chosenShared) {
+          campLabels.push(t.adGroupName ? `${t.campaignName} › ${t.adGroupName}` : t.campaignName);
+          for (const oa of (t.sharedWithOtherAsins || [])) {
+            if (!asinMap.has(oa.asin)) asinMap.set(oa.asin, oa);
+          }
+        }
+        const otherList = [...asinMap.values()];
+        confirmSharedTargets[row.id] = otherList.map(x => x.asin);
+        sharedWarnings.push(`• 「${row.value}」(${row.product?.modelLabel || row.asin})：范围 [${campLabels.join('；')}] 同时影响 ${formatOtherAsinList(otherList)}`);
+      } else {
+        const skippedSharedCnt = origTargets.filter((t, idx) => t.scopeStatus === 'SHARED' && !st.selectedTargetKeys.has(targetKey(t, idx))).length;
+        if (skippedSharedCnt > 0) {
+          skippedSharedNotes.push(`「${row.value}」已自动跳过 ${skippedSharedCnt} 个混投范围，仅对 ${chosenTargets.length} 个单品专属范围生效`);
+        }
+      }
+
+      ids.push(row.id);
+      const ov = buildOverrideForRow(row);
+      if (ov) overrides[row.id] = ov;
+    }
+
+    let confirmText = null;
+    if (sharedWarnings.length > 0) {
+      confirmText = `⚠️ 混投二次确认（共 ${sharedWarnings.length} 条含混投范围）\n\n${sharedWarnings.join('\n')}\n\n确认一并影响以上产品并提交否词？`;
+    } else if (skippedSharedNotes.length > 0) {
+      confirmText = `${skippedSharedNotes.slice(0, 5).join('\n')}${skippedSharedNotes.length > 5 ? `\n…等共 ${skippedSharedNotes.length} 条` : ''}\n\n确定仅提交上述单品专属范围？`;
+    }
+
+    return submitAction('adopt', ids, overrides, confirmText, { confirmSharedTargets });
+  }
+
   function makeSortableTh(label, field, { width = null, isNum = false } = {}) {
     const th = document.createElement('th');
     if (width) th.style.width = width;
@@ -346,6 +728,7 @@ export function mountNegativeManager(root, {
     const arrow = sortBy === field ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
     btn.textContent = `${label}${arrow}`;
     btn.addEventListener('click', () => {
+      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
       if (sortBy === field) sortDir = sortDir === 'desc' ? 'asc' : 'desc';
       else { sortBy = field; sortDir = 'desc'; }
       page = 1;
@@ -353,6 +736,32 @@ export function mountNegativeManager(root, {
     });
     th.appendChild(btn);
     return th;
+  }
+
+  function appendRowScopeBadge(container, row) {
+    const ss = row.scopeSummary;
+    if (!ss || !ss.hasSiteProductAdsSnapshot) return;
+    if (ss.hasBlocking) {
+      container.appendChild(makeBadge(
+        blockingScopeBadgeText(ss.overallStatus),
+        'nm-scope-blocked',
+        ss.overallStatus === 'STALE'
+          ? '商品广告归属快照已超过 72 小时未同步，已阻断提交'
+          : (ss.overallStatus === 'MISMATCH'
+            ? '目标广告范围内未找到当前建议归属的产品 ASIN'
+            : '目标广告范围缺少有效的在投/暂停商品归属快照，无法确认是否影响其他产品'),
+      ));
+    } else if (ss.hasShared) {
+      const affected = formatOtherAsinList(ss.sharedAsins);
+      const badgeText = ss.exclusiveTargetCount > 0
+        ? `⚠️ 含 ${ss.sharedTargetCount} 混投`
+        : '⚠️ 混投（默认不选）';
+      container.appendChild(makeBadge(
+        badgeText,
+        'nm-scope-shared',
+        `同时影响：${affected}（混投对象默认不自动勾选，需展开核对并二次确认）`,
+      ));
+    }
   }
 
   function renderTargetsCell(row, { allowExpandClick = true } = {}) {
@@ -364,6 +773,8 @@ export function mountNegativeManager(root, {
       td.textContent = '—';
       return td;
     }
+    const outer = document.createElement('div');
+    outer.className = 'nm-where-wrap';
     if (targets.length === 1) {
       const t = targets[0];
       const box = document.createElement('div');
@@ -382,7 +793,9 @@ export function mountNegativeManager(root, {
         sep.title = t.adGroupName;
         box.appendChild(sep);
       }
-      td.appendChild(box);
+      outer.appendChild(box);
+      appendRowScopeBadge(outer, row);
+      td.appendChild(outer);
       return td;
     }
 
@@ -397,7 +810,8 @@ export function mountNegativeManager(root, {
         else { ensureEditState(row); expandedIds.add(row.id); }
         renderTable({ preserveScroll: true });
       });
-      td.appendChild(btn);
+      outer.appendChild(btn);
+      appendRowScopeBadge(outer, row);
     } else {
       const det = document.createElement('details');
       det.className = 'nm-target-details';
@@ -419,8 +833,9 @@ export function mountNegativeManager(root, {
         ul.appendChild(li);
       }
       det.appendChild(ul);
-      td.appendChild(det);
+      outer.appendChild(det);
     }
+    td.appendChild(outer);
     return td;
   }
 
@@ -481,13 +896,19 @@ export function mountNegativeManager(root, {
     origTargets.forEach((t, idx) => {
       const k = targetKey(t, idx);
       const mtr = document.createElement('tr');
+      const isShared = t.scopeStatus === 'SHARED';
+      const isBlocked = isBlockingScope(t.scopeStatus);
+      if (isShared) mtr.className = 'nm-target-row-shared';
+      else if (isBlocked) mtr.className = 'nm-target-row-blocked';
 
       const tdC = document.createElement('td');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = st.selectedTargetKeys.has(k);
+      cb.disabled = isBlocked;
       cb.dataset.nmTargetCheck = `${row.id}:${idx}`;
       cb.addEventListener('change', () => {
+        st.userEdited = true;
         if (cb.checked) st.selectedTargetKeys.add(k);
         else st.selectedTargetKeys.delete(k);
         syncExpandSelectionUi();
@@ -508,6 +929,28 @@ export function mountNegativeManager(root, {
         ag.className = 'ads-subtle';
         ag.textContent = ` › ${t.adGroupName}`;
         tdName.appendChild(ag);
+      }
+      if (row.scopeSummary?.hasSiteProductAdsSnapshot) {
+        const note = document.createElement('div');
+        note.className = 'nm-target-scope-note';
+        if (isShared) {
+          note.appendChild(makeBadge('⚠️ 混投（默认不勾选）', 'nm-scope-shared'));
+          const info = document.createElement('span');
+          info.className = 'ads-subtle';
+          info.textContent = `同时影响：${formatOtherAsinList(t.sharedWithOtherAsins)}`;
+          note.appendChild(info);
+        } else if (isBlocked) {
+          note.appendChild(makeBadge(blockingScopeBadgeText(t.scopeStatus), 'nm-scope-blocked'));
+          const info = document.createElement('span');
+          info.className = 'ads-subtle';
+          info.textContent = t.scopeStatus === 'STALE'
+            ? '归属快照超过72小时未更新，已禁止勾选'
+            : (t.scopeStatus === 'MISMATCH' ? '未匹配到当前建议归属的产品，已禁止勾选' : '缺少商品归属快照，已禁止勾选');
+          note.appendChild(info);
+        } else if (t.scopeStatus === 'EXCLUSIVE') {
+          note.appendChild(makeBadge('✓ 仅当前产品', 'nm-scope-excl'));
+        }
+        tdName.appendChild(note);
       }
 
       const tdClk = document.createElement('td');
@@ -569,6 +1012,7 @@ export function mountNegativeManager(root, {
 
     sel.append(optExact, optPhrase);
     sel.addEventListener('change', () => {
+      st.userEdited = true;
       st.matchType = sel.value;
       syncExpandSelectionUi();
     });
@@ -832,8 +1276,7 @@ export function mountNegativeManager(root, {
         btnAdopt.dataset.nmAdopt = row.id;
         btnAdopt.textContent = '采纳';
         btnAdopt.addEventListener('click', () => {
-          const ov = buildOverrideForRow(row);
-          submitAction('adopt', [row.id], ov ? { [row.id]: ov } : null);
+          prepareAndSubmitAdopt([row]);
         });
 
         const btnIgnore = document.createElement('button');
@@ -940,7 +1383,7 @@ export function mountNegativeManager(root, {
       const tdWhere = renderTargetsCell(row, { allowExpandClick: false });
 
       const tdProd = document.createElement('td');
-      if (row.asin) tdProd.appendChild(makeProductCell(row));
+      if (row.asin || row.isUnattributed) tdProd.appendChild(makeProductCell(row));
       else tdProd.textContent = '—';
 
       const tdSrc = document.createElement('td');
@@ -1005,13 +1448,21 @@ export function mountNegativeManager(root, {
     prev.className = 'ads-button pw-btn-sm';
     prev.textContent = '上一页';
     prev.disabled = page <= 1;
-    prev.addEventListener('click', () => { page -= 1; reload(); });
+    prev.addEventListener('click', () => {
+      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+      page -= 1;
+      reload();
+    });
     const next = document.createElement('button');
     next.type = 'button';
     next.className = 'ads-button pw-btn-sm';
     next.textContent = '下一页';
     next.disabled = page >= pages;
-    next.addEventListener('click', () => { page += 1; reload(); });
+    next.addEventListener('click', () => {
+      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+      page += 1;
+      reload();
+    });
     pager.append(info, prev, next);
   }
 
@@ -1026,6 +1477,7 @@ export function mountNegativeManager(root, {
     const storeId = getStoreId();
     const cc = getCountryCode();
     if (!storeId) return;
+    const reqSeq = ++loadSeq;
     try {
       const sp = new URLSearchParams({
         storeId,
@@ -1037,6 +1489,8 @@ export function mountNegativeManager(root, {
         sortDir,
       });
       if (q.trim()) sp.set('q', q.trim());
+      if (selectedModel) sp.set('model', selectedModel);
+      if (selectedAsin) sp.set('asin', selectedAsin);
       if (tab === 'applied') {
         if (source) sp.set('source', source);
         if (matchTypeFilter) sp.set('matchType', matchTypeFilter);
@@ -1045,7 +1499,9 @@ export function mountNegativeManager(root, {
         if (urgency) sp.set('urgency', urgency);
         if (relevance) sp.set('relevance', relevance);
       }
-      data = await call(`/ads-auth/proposals/negatives?${sp.toString()}`);
+      const nextData = await call(`/ads-auth/proposals/negatives?${sp.toString()}`);
+      if (reqSeq !== loadSeq) return; // Discard stale out-of-order response!
+      data = nextData;
 
       const counts = data.counts || {};
       el('cnt-suggested').textContent = String(counts.suggested ?? 0);
@@ -1062,20 +1518,27 @@ export function mountNegativeManager(root, {
       }
 
       syncTabButtons();
+      renderModelBar();
       renderTable();
     } catch (e) {
+      if (reqSeq !== loadSeq) return;
       onError(e);
     }
   }
 
   for (const btn of root.querySelectorAll('[data-nm-tab]')) {
     btn.addEventListener('click', () => {
-      tab = btn.dataset.nmTab;
+      const nextTab = btn.dataset.nmTab;
+      if (nextTab === tab) return;
+      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
+      tab = nextTab;
+      if (tab !== 'applied' && selectedModel === '__unattributed__') {
+        selectedModel = '';
+        selectedModelLabel = '';
+      }
       page = 1;
       sortBy = tab === 'applied' ? 'adoptedAt' : 'cost';
       sortDir = 'desc';
-      selectedIds.clear();
-      expandedIds.clear();
       renderFilters();
       syncTabButtons();
       reload();
@@ -1120,14 +1583,8 @@ export function mountNegativeManager(root, {
   el('batch-adopt').addEventListener('click', () => {
     const ids = [...selectedIds];
     const itemsById = new Map((data?.items || []).map(x => [x.id, x]));
-    const overrides = {};
-    for (const id of ids) {
-      const row = itemsById.get(id);
-      if (!row) continue;
-      const ov = buildOverrideForRow(row);
-      if (ov) overrides[id] = ov;
-    }
-    submitAction('adopt', ids, overrides);
+    const rows = ids.map(id => itemsById.get(id)).filter(Boolean);
+    prepareAndSubmitAdopt(rows);
   });
 
   renderFilters();
@@ -1138,15 +1595,21 @@ export function mountNegativeManager(root, {
     resetForStore() {
       data = null;
       page = 1;
-      selectedIds.clear();
-      expandedIds.clear();
-      editsById.clear();
+      selectedModel = '';
+      selectedModelLabel = '';
+      selectedAsin = '';
+      clearSelectionAndEdits();
       showFlash('');
-      updateBatchBar();
+      renderModelBar();
     },
     openTab(nextTab) {
       if (['suggested', 'applied', 'ignored'].includes(nextTab)) {
+        clearSelectionAndEdits();
         tab = nextTab;
+        if (tab !== 'applied' && selectedModel === '__unattributed__') {
+          selectedModel = '';
+          selectedModelLabel = '';
+        }
         page = 1;
         sortBy = tab === 'applied' ? 'adoptedAt' : 'cost';
         sortDir = 'desc';
