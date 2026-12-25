@@ -29,8 +29,11 @@ function formatRuleJudgementWithLabels(text, comps, labels) {
   return out;
 }
 
-function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '' } = {}) {
+function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '', monitor = null, onAlertClick = null } = {}) {
+  th.replaceChildren();
+  th.classList.remove('kb-comp-th-alert');
   const cleanLabel = String(label || '').trim();
+  const openAlert = monitor?.openAlert || null;
   if (cleanLabel) {
     th.classList.add('kb-comp-th');
     const nameEl = document.createElement('div');
@@ -43,8 +46,24 @@ function renderCompHeaderCell(th, asin, { isBenchmark = false, label = '' } = {}
     th.title = isBenchmark ? `本周标杆竞品 · ${cleanLabel}（${asin}）` : `${cleanLabel}（${asin}）`;
   } else {
     th.classList.add('kb-mono');
-    th.textContent = isBenchmark ? `★ ${asin}` : asin;
+    const txt = document.createElement('div');
+    txt.textContent = isBenchmark ? `★ ${asin}` : asin;
+    th.append(txt);
     if (isBenchmark) th.title = '本周标杆竞品';
+  }
+  if (openAlert) {
+    th.classList.add('kb-comp-th-alert');
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'kb-comp-alert-pill';
+    pill.dataset.kbCompAlertTh = asin;
+    pill.textContent = openAlert.alertKind === 'unavailable' ? '⚠️ 商品待核查' : '⚠️ 疑似换品';
+    pill.title = openAlert.aiReason ? `${openAlert.aiReason}（点击查看前后对比）` : '点击查看竞品变化前后对比';
+    pill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onAlertClick?.(asin);
+    });
+    th.append(pill);
   }
 }
 
@@ -126,6 +145,16 @@ function formatKbError(err) {
     KEYWORD_CANNOT_BE_ASIN: `名单中不能填写 ASIN（${d?.keyword ?? ''}）。`,
     SP_API_STORE_NOT_ALLOWED: '该店铺未开放私有 SP-API 目录查询权限（按防关联规则仅限授权本店使用）。',
     SP_API_NOT_CONFIGURED: '服务器尚未配置 SP-API 目录查询凭据。',
+    COMPETITOR_MONITOR_IN_PROGRESS: '当前知识库正在检测竞品目录变化，请稍候完成。',
+    COMPETITOR_MONITOR_COOLDOWN: `竞品手动检测冷却中，请约 ${Math.max(1, Math.ceil((d?.retryAfterSeconds || 60) / 60))} 分钟后再试。`,
+    COMPETITOR_ALERT_NOT_FOUND: '未找到对应的竞品异常提醒，请刷新后重试。',
+    COMPETITOR_ALERT_ALREADY_HANDLED: '该竞品异常提醒已被处理过，请刷新查看最新状态。',
+    COMPETITOR_ALERT_STALE_BASELINE: '该竞品的基线已更新，这条旧提醒已过期，请刷新后查看最新状态。',
+    COMPETITOR_ALERT_STALE_OBSERVATION: '该竞品已有更新的监测记录，不能用较早的提醒覆盖基线，请刷新查看最新提醒。',
+    MONITOR_RUN_LEASE_LOST: '本次竞品检测耗时过长已被系统回收，请刷新查看最新状态。',
+    COMPETITOR_BINDING_INACTIVE: '该竞品已从当前知识库移除，无需再处理。',
+    STORE_INACTIVE: '当前店铺已停用，无法执行竞品检测。',
+    CANNOT_BASELINE_NON_OK_SNAPSHOT: '本次监测未获取到完整有效商品资料，不能将其设为新基线。',
     AI_AUTH_COOLDOWN: '大模型密钥鉴权失败已触发 10 分钟熔断，请检查服务器 .env 的 ARK_API_KEY。',
     AI_AUTH_FAILED: '大模型密钥鉴权失败，请检查服务器 .env 的 ARK_API_KEY。',
     MANUAL_NOTES_TOO_LONG: '人工补充定位说明不能超过 4000 字。',
@@ -371,6 +400,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <select class="kb-input kb-week-select" data-kb-week-select aria-label="周版本切换"></select>
               </label>
               <button type="button" class="ads-button ads-primary" data-kb-reverse-run>立即反查</button>
+              <button type="button" class="ads-button" data-kb-comp-monitor-btn hidden>🛡️ 竞品监控</button>
               <button type="button" class="ads-button" data-kb-edit>编辑</button>
               <button type="button" class="ads-button kb-danger-btn" data-kb-delete>删除</button>
             </div>
@@ -688,6 +718,27 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         <div class="kb-modal-foot">
           <button type="button" class="ads-button" data-kb-margin-cancel>取消</button>
           <button type="button" class="ads-button ads-primary" data-kb-margin-save>保存并重算</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="kb-modal-backdrop" data-kb-cm-modal hidden role="dialog" aria-modal="true" aria-labelledby="kb-cm-modal-title">
+      <div class="kb-modal kb-cm-modal">
+        <div class="kb-modal-head">
+          <div>
+            <h3 id="kb-cm-modal-title" data-kb-cm-title>🛡️ 竞品换品监控与前后对比</h3>
+            <p class="ads-subtle kb-cm-sub" data-kb-cm-sub>每周自动巡检各站点竞品目录档案，仅对比本知识库各自基线，绝不修改任何广告。</p>
+          </div>
+          <div class="kb-cm-head-actions">
+            <button type="button" class="ads-button" data-kb-cm-run>立即检测本库竞品</button>
+            <button type="button" class="ads-button" data-kb-cm-close>关闭</button>
+          </div>
+        </div>
+        <p class="ads-error" data-kb-cm-error role="alert" hidden></p>
+        <p class="ads-subtle kb-cm-status" data-kb-cm-status hidden></p>
+        <div class="kb-modal-body kb-cm-body">
+          <div class="kb-cm-tabs" data-kb-cm-tabs role="tablist" aria-label="本库竞品列表"></div>
+          <div data-kb-cm-detail></div>
         </div>
       </div>
     </div>
@@ -1509,12 +1560,20 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       }
       hTr.append(th);
     }
+    const curKbForMon = kbs.find(x => x.id === selectedId);
+    const compMonitorMap = battleData.competitorMonitor || curKbForMon?.competitorMonitor || {};
     for (const ca of comps) {
       const label = getCompLabel(compLabels, ca);
       const th = document.createElement('th');
       th.style.width = label ? '156px' : '106px';
       th.className = 'ads-number';
-      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label });
+      th.dataset.kbCompCol = ca;
+      renderCompHeaderCell(th, ca, {
+        isBenchmark: ca === benchAsin,
+        label,
+        monitor: compMonitorMap[ca] || null,
+        onAlertClick: asin => openCompMonitorModal(asin),
+      });
       hTr.append(th);
     }
     const tailCols = [
@@ -1766,7 +1825,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const th = document.createElement('th');
       th.style.width = label ? '160px' : '112px';
       th.className = 'ads-number';
-      renderCompHeaderCell(th, ca, { isBenchmark: ca === benchAsin, label });
+      th.dataset.kbCompCol = ca;
+      renderCompHeaderCell(th, ca, {
+        isBenchmark: ca === benchAsin,
+        label,
+        monitor: compMonitorMap[ca] || null,
+        onAlertClick: asin => openCompMonitorModal(asin),
+      });
       bmHTr.append(th);
     }
     bmThead.append(bmHTr);
@@ -2308,12 +2373,45 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       chip.textContent = isHero ? `⭐ 主推 ${asin}` : `自家 ${asin}`;
       tags.append(chip);
     }
+    const compMon = kb.competitorMonitor || {};
+    const compAlertCount = Number(kb.competitorAlertCount || 0);
+    const monBtn = el('comp-monitor-btn');
+    if (monBtn) {
+      monBtn.hidden = !(kb.competitorAsins || []).length;
+      monBtn.classList.toggle('kb-cm-btn-alert', compAlertCount > 0);
+      monBtn.textContent = compAlertCount > 0 ? `⚠️ 竞品异常 (${compAlertCount})` : '🛡️ 竞品监控';
+    }
     for (const comp of kb.competitorAsins || []) {
-      const chip = document.createElement('span');
-      chip.className = 'kb-chip kb-chip-comp';
       const label = getCompLabel(kb.competitorLabels, comp);
-      chip.textContent = label ? `🎯 ${label} · ${comp}` : `🎯 竞品 ${comp}`;
-      if (label) chip.title = `竞品：${label}（${comp}）`;
+      const mon = compMon[comp] || null;
+      const openAlert = mon?.openAlert || null;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      if (openAlert) {
+        chip.className = 'kb-chip kb-chip-comp kb-chip-comp-alert';
+        chip.dataset.kbCompAlertChip = comp;
+        const statusTag = openAlert.alertKind === 'unavailable' ? '商品待核查' : '疑似换品';
+        chip.textContent = label ? `⚠️ ${label} · ${comp}（${statusTag}）` : `⚠️ 竞品 ${comp}（${statusTag}）`;
+        chip.title = openAlert.aiReason ? `${openAlert.aiReason}（点击查看前后对比）` : '点击查看竞品变化前后对比';
+      } else {
+        chip.className = 'kb-chip kb-chip-comp kb-chip-comp-btn';
+        chip.dataset.kbCompChip = comp;
+        chip.textContent = label ? `🎯 ${label} · ${comp}` : `🎯 竞品 ${comp}`;
+        const statusHint = mon?.status === 'fetch_error'
+          ? '最近一次抓取失败（未改动基线，请稍后重试）'
+          : mon?.status === 'not_found_pending'
+            ? '最近一次未查到商品目录（连续 2 次将触发异常提醒）'
+            : mon?.status === 'ignored_diff'
+              ? '已忽略最近一次变化提醒（原基线未更新）'
+              : mon?.hasBaseline
+                ? `监控正常${mon.lastCheckedAt ? ` · 上次检测 ${fmtDateTime(mon.lastCheckedAt)}` : ''}`
+                : '待建立首次基线（点击可查看或立即检测）';
+        chip.title = label ? `竞品：${label}（${comp}）· ${statusHint}` : `竞品 ${comp} · ${statusHint}`;
+      }
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCompMonitorModal(comp);
+      });
       tags.append(chip);
     }
     battleFilter = 'all';
@@ -2355,6 +2453,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const sub = document.createElement('div');
       sub.className = 'kb-list-item-sub';
       sub.textContent = `主推 ${(kb.heroAsins || []).length} · 竞品 ${(kb.competitorAsins || []).length} · ${kb.hasThisWeekUpdate ? '本周已更新' : '待反查'}`;
+      if (Number(kb.competitorAlertCount || 0) > 0) {
+        const ab = document.createElement('span');
+        ab.className = 'kb-sidebar-alert-pill';
+        ab.textContent = `⚠️ ${kb.competitorAlertCount} 竞品异常`;
+        sub.append(' ', ab);
+      }
       body.append(name, sub);
 
       btn.append(makeThumb(kb.heroThumbnail, kb.heroAsins?.[0] || kb.ownAsins?.[0], true), body);
@@ -2410,6 +2514,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     closeModal();
     closeDeleteModal();
     closeMarginModal();
+    closeCompMonitorModal();
     resetDetailForms({ hideContent: true });
     renderSidebar();
     renderDetail();
@@ -3090,6 +3195,627 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     } finally {
       if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
         el('lists-save').disabled = false;
+      }
+    }
+  });
+
+  // ============================================================================
+  // Req #010: Competitor Replacement Monitor Comparison Modal (Pure DB Read!)
+  // ============================================================================
+  let cmData = null;
+  let cmSelectedAsin = null;
+  let cmKbId = null;
+  let cmStoreId = null;
+  let cmCountryCode = null;
+  let cmEpoch = -1;
+  let cmBusy = false;
+  let cmPolling = false;
+  let cmReqSeq = 0;
+
+  function closeCompMonitorModal() {
+    cmReqSeq += 1;
+    el('cm-modal').hidden = true;
+    cmData = null;
+    cmSelectedAsin = null;
+    cmKbId = null;
+    cmStoreId = null;
+    cmCountryCode = null;
+    cmBusy = false;
+    cmPolling = false;
+    el('cm-error').hidden = true;
+    el('cm-status').hidden = true;
+  }
+
+  function formatChipStatusHint(mon) {
+    if (mon?.status === 'fetch_error') return '最近一次抓取失败（未改动基线，请稍后重试）';
+    if (mon?.status === 'not_found_pending') return '最近一次未查到商品目录（连续 2 次将触发异常提醒）';
+    if (mon?.status === 'ignored_diff') return '已忽略最近一次变化提醒（原基线未更新）';
+    if (mon?.hasBaseline) return `监控正常${mon.lastCheckedAt ? ` · 上次检测 ${fmtDateTime(mon.lastCheckedAt)}` : ''}`;
+    return '待建立首次基线（点击可查看或立即检测）';
+  }
+
+  function syncMonitorSummaryIntoLocalState(kbId, monitorResp) {
+    if (!monitorResp || !Array.isArray(monitorResp.competitors)) return;
+    const byAsin = {};
+    let openCount = 0;
+    for (const c of monitorResp.competitors) {
+      if (c.openAlert) openCount += 1;
+      byAsin[c.asin] = {
+        asin: c.asin,
+        bindingVersion: c.bindingVersion,
+        hasBaseline: c.hasBaseline,
+        baselineSetAt: c.baselineSetAt,
+        lastCheckedAt: c.lastCheckedAt,
+        latestFetchStatus: c.latestFetchStatus ?? null,
+        latestErrorCode: c.latestErrorCode ?? null,
+        status: c.status,
+        openAlert: c.openAlert
+          ? {
+              id: c.openAlert.id,
+              alertKind: c.openAlert.alertKind,
+              severity: c.openAlert.severity,
+              aiVerdict: c.openAlert.aiVerdict,
+              aiReason: c.openAlert.aiReason,
+              detectedAt: c.openAlert.detectedAt,
+              signalLabels: (c.openAlert.ruleSignals || []).map(s => s?.label).filter(Boolean),
+            }
+          : null,
+      };
+    }
+    const kb = kbs.find(x => x.id === kbId);
+    if (kb) {
+      kb.competitorMonitor = byAsin;
+      kb.competitorAlertCount = openCount;
+    }
+    // P2-10: Patch ONLY competitor header <th> cells in-place without rebuilding battleData tbody
+    // so unsaved AI advice edits and scroll position are NEVER lost!
+    if (battleData && battleData._kbId === kbId) {
+      battleData.competitorMonitor = byAsin;
+      battleData.competitorAlertCount = openCount;
+      const compLabels = battleData.competitorLabels || kb?.competitorLabels || {};
+      const benchAsin = battleData.benchmarkCompetitorAsin || null;
+      const headerCells = root.querySelectorAll('[data-kb-battle-thead] th[data-kb-comp-col], [data-kb-benchmark-thead] th[data-kb-comp-col]');
+      for (const th of headerCells) {
+        const ca = th.dataset.kbCompCol;
+        if (!ca) continue;
+        th.classList.remove('kb-comp-th-alert');
+        renderCompHeaderCell(th, ca, {
+          isBenchmark: ca === benchAsin,
+          label: getCompLabel(compLabels, ca),
+          monitor: byAsin[ca] || null,
+          onAlertClick: asin => openCompMonitorModal(asin),
+        });
+      }
+    }
+    renderSidebar();
+    // Re-render only top chips & monitor button without resetting battle/settings
+    if (kb && selectedId === kbId) {
+      const monBtn = el('comp-monitor-btn');
+      if (monBtn) {
+        monBtn.hidden = !(kb.competitorAsins || []).length;
+        monBtn.classList.toggle('kb-cm-btn-alert', openCount > 0);
+        monBtn.textContent = openCount > 0 ? `⚠️ 竞品异常 (${openCount})` : '🛡️ 竞品监控';
+      }
+      const tags = el('tags');
+      if (tags) {
+        tags.replaceChildren();
+        for (const asin of kb.ownAsins || []) {
+          const isHero = (kb.heroAsins || []).includes(asin);
+          const chip = document.createElement('span');
+          chip.className = isHero ? 'kb-chip kb-chip-hero' : 'kb-chip';
+          chip.textContent = isHero ? `⭐ 主推 ${asin}` : `自家 ${asin}`;
+          tags.append(chip);
+        }
+        for (const comp of kb.competitorAsins || []) {
+          const label = getCompLabel(kb.competitorLabels, comp);
+          const mon = byAsin[comp] || null;
+          const openAlert = mon?.openAlert || null;
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          if (openAlert) {
+            chip.className = 'kb-chip kb-chip-comp kb-chip-comp-alert';
+            chip.dataset.kbCompAlertChip = comp;
+            const statusTag = openAlert.alertKind === 'unavailable' ? '商品待核查' : '疑似换品';
+            chip.textContent = label ? `⚠️ ${label} · ${comp}（${statusTag}）` : `⚠️ 竞品 ${comp}（${statusTag}）`;
+            chip.title = openAlert.aiReason ? `${openAlert.aiReason}（点击查看前后对比）` : '点击查看竞品变化前后对比';
+          } else {
+            chip.className = 'kb-chip kb-chip-comp kb-chip-comp-btn';
+            chip.dataset.kbCompChip = comp;
+            chip.textContent = label ? `🎯 ${label} · ${comp}` : `🎯 竞品 ${comp}`;
+            const statusHint = formatChipStatusHint(mon);
+            chip.title = label ? `竞品：${label}（${comp}）· ${statusHint}` : `竞品 ${comp} · ${statusHint}`;
+          }
+          chip.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openCompMonitorModal(comp);
+          });
+          tags.append(chip);
+        }
+      }
+    }
+  }
+
+  function renderCompMonitorModal() {
+    const tabsHost = el('cm-tabs');
+    const detailHost = el('cm-detail');
+    tabsHost.replaceChildren();
+    detailHost.replaceChildren();
+    const isServerRunning = cmData?.lastRun?.status === 'running';
+    el('cm-run').disabled = cmBusy || cmPolling || !cmData || isServerRunning;
+
+    if (!cmData) {
+      const p = document.createElement('p');
+      p.className = 'ads-subtle';
+      p.textContent = '正在加载竞品监控档案…';
+      detailHost.append(p);
+      return;
+    }
+
+    const comps = cmData.competitors || [];
+    const lr = cmData.lastRun;
+    el('cm-sub').textContent = lr
+      ? `最近巡检：${fmtDateTime(lr.finishedAt || lr.startedAt)} · 共 ${comps.length} 个竞品，当前 ${cmData.openAlertCount || 0} 个异常待核查（仅读本地留底快照，不触发外部接口）`
+      : `共 ${comps.length} 个竞品 · 尚未执行过首次基线检测（点击右上角「立即检测本库竞品」或等待每周自动巡检）`;
+
+    if (!comps.length) {
+      const p = document.createElement('p');
+      p.className = 'ads-subtle';
+      p.textContent = '当前知识库尚未配置竞品 ASIN。';
+      detailHost.append(p);
+      return;
+    }
+
+    if (!cmSelectedAsin || !comps.some(c => c.asin === cmSelectedAsin)) {
+      const firstAlert = comps.find(c => Boolean(c.openAlert));
+      cmSelectedAsin = (firstAlert || comps[0]).asin;
+    }
+
+    for (const c of comps) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.role = 'tab';
+      const active = c.asin === cmSelectedAsin;
+      btn.setAttribute('aria-selected', String(active));
+      btn.className = `kb-cm-tab${active ? ' kb-cm-tab-active' : ''}${c.openAlert ? ' kb-cm-tab-alert' : ''}`;
+      btn.dataset.kbCmTab = c.asin;
+      const tabIcon = c.openAlert
+        ? '⚠️ '
+        : (c.status === 'fetch_error' || c.status === 'not_found_pending')
+          ? '❗ '
+          : c.status === 'ignored_diff'
+            ? '👁️ '
+            : c.hasBaseline
+              ? '✓ '
+              : '⏳ ';
+      btn.textContent = `${tabIcon}${c.label ? `${c.label} (${c.asin})` : c.asin}`;
+      btn.addEventListener('click', () => {
+        cmSelectedAsin = c.asin;
+        renderCompMonitorModal();
+      });
+      tabsHost.append(btn);
+    }
+
+    const cur = comps.find(c => c.asin === cmSelectedAsin) || comps[0];
+    const openAlert = cur.openAlert;
+    const changedSet = new Set(openAlert?.diffSummary?.changedFields || []);
+
+    // Status Banner (P1-12: accurately distinguish fetch_error, not_found_pending, ignored_diff, pending_baseline, ok)
+    const banner = document.createElement('div');
+    banner.className = openAlert
+      ? 'kb-cm-banner kb-cm-banner-alert'
+      : (cur.status === 'fetch_error' || cur.status === 'not_found_pending' || cur.status === 'ignored_diff')
+        ? 'kb-cm-banner kb-cm-banner-pending'
+        : cur.status === 'ok'
+          ? 'kb-cm-banner kb-cm-banner-ok'
+          : 'kb-cm-banner kb-cm-banner-pending';
+
+    const bannerTitle = document.createElement('div');
+    bannerTitle.className = 'kb-cm-banner-title';
+    if (openAlert) {
+      const kindText = openAlert.alertKind === 'unavailable' ? '⚠️ 商品目录未返回（疑似下架或链接失效）' : '⚠️ 检测到商品疑似换品 / 核心配置更换';
+      bannerTitle.textContent = `${kindText} · 发现于 ${fmtDateTime(openAlert.detectedAt)}`;
+    } else if (cur.status === 'fetch_error') {
+      bannerTitle.textContent = `⚠️ 最近一次目录抓取失败（${cur.latestErrorCode || '网络/接口异常'}）· 暂未确认是否变化，原基线未受影响`;
+    } else if (cur.status === 'not_found_pending') {
+      bannerTitle.textContent = `⚠️ 最近一次查询未返回该商品（404 · 第 ${cur.consecutiveNotFound || 1} 次）· 连续 2 次将触发下架异常提醒`;
+    } else if (cur.status === 'ignored_diff') {
+      bannerTitle.textContent = `👁️ 已暂时忽略最近一次变化提醒（原基线未更新，若商品再次变更仍会提醒）`;
+    } else if (cur.status === 'ok') {
+      bannerTitle.textContent = `✅ 当前商品与本库基线一致 · 上次检测 ${fmtDateTime(cur.lastCheckedAt || cur.baselineSetAt)}`;
+    } else {
+      bannerTitle.textContent = '⏳ 尚未建立首次基线快照（首次检测后会自动拍照留底，之后每周比对前后变化）';
+    }
+    banner.append(bannerTitle);
+
+    if (openAlert?.aiReason) {
+      const reasonEl = document.createElement('div');
+      reasonEl.className = 'kb-cm-banner-reason';
+      const tagText = openAlert.aiVerdict === 'replaced'
+        ? 'AI 复核确认：'
+        : openAlert.aiVerdict === 'uncertain'
+          ? 'AI 建议人工核查：'
+          : '规则初筛说明：';
+      reasonEl.textContent = `${tagText}${openAlert.aiReason}`;
+      banner.append(reasonEl);
+    }
+
+    if (openAlert?.ruleSignals?.length) {
+      const sigRow = document.createElement('div');
+      sigRow.className = 'kb-cm-signals';
+      for (const s of openAlert.ruleSignals) {
+        const sp = document.createElement('span');
+        sp.className = `kb-cm-sig kb-cm-sig-${s.severity || 'medium'}`;
+        sp.textContent = s.label || s.field;
+        sigRow.append(sp);
+      }
+      banner.append(sigRow);
+    }
+    detailHost.append(banner);
+
+    // Action Bar when open alert exists
+    if (openAlert) {
+      const actBar = document.createElement('div');
+      actBar.className = 'kb-cm-actions';
+      const makeActionBtn = (label, cls, action, extraHint, onClick) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = cls;
+        b.textContent = label;
+        b.title = extraHint;
+        b.disabled = cmBusy;
+        b.dataset.kbCmAction = action;
+        b.addEventListener('click', onClick);
+        return b;
+      };
+      // P1-10: Opening edit modal to replace competitor MUST NOT close the alert prematurely!
+      // Only after saving the replacement/removal in KB edit modal does syncKbCompetitorBindings resolve it.
+      actBar.append(
+        makeActionBtn(
+          '去替换竞品',
+          'ads-button kb-cm-btn-replace',
+          'confirm_replaced',
+          '直接打开编辑竞品弹窗替换或移除该 ASIN（取消编辑则保留异常提醒，保存替换后自动清除）',
+          () => {
+            const kb = kbs.find(x => x.id === cmKbId);
+            closeCompMonitorModal();
+            if (kb) openModal('edit', kb, { focusCompetitors: true });
+          },
+        ),
+      );
+      // P2-08: Only show "确认仍为有效竞品（更新本库基线）" when observed snapshot is valid 'ok'
+      const canBaselineObserved = openAlert.alertKind !== 'unavailable'
+        && (!openAlert.observedFetchStatus || openAlert.observedFetchStatus === 'ok');
+      if (canBaselineObserved) {
+        actBar.append(
+          makeActionBtn(
+            '确认仍为有效竞品（更新本库基线）',
+            'ads-button ads-primary',
+            'confirm_valid',
+            '仅更新当前知识库的基线档案，不影响其他知识库的告警状态',
+            () => handleCompAlertAction(openAlert.id, 'confirm_valid'),
+          ),
+        );
+      }
+      actBar.append(
+        makeActionBtn(
+          '暂时忽略本次变化',
+          'ads-button',
+          'ignore_once',
+          '仅收起当前这次变化的提醒，不修改基线；若后续再次变化仍会提醒',
+          () => handleCompAlertAction(openAlert.id, 'ignore_once'),
+        ),
+      );
+      detailHost.append(actBar);
+    }
+
+    // Side-by-side Before vs After Comparison (P2-07: accurate heading + title-parsed specs prioritized)
+    const beforeSide = openAlert?.diffSummary?.before || cur.baseline || null;
+    const afterSide = openAlert?.diffSummary?.after || cur.latest || null;
+    const afterHeading = openAlert ? '告警触发时观测快照' : '最新监测快照';
+    if (beforeSide || afterSide) {
+      const grid = document.createElement('div');
+      grid.className = 'kb-cm-compare-grid';
+
+      const buildSideCard = (heading, side, isAfter) => {
+        const card = document.createElement('div');
+        card.className = 'kb-cm-side-card';
+        const h = document.createElement('div');
+        h.className = 'kb-cm-side-head';
+        h.textContent = `${heading}${side?.observedAt ? `（${fmtDateTime(side.observedAt)}）` : ''}`;
+        card.append(h);
+
+        if (!side) {
+          const empty = document.createElement('p');
+          empty.className = 'ads-subtle';
+          empty.textContent = '暂无快照数据';
+          card.append(empty);
+          return card;
+        }
+        if (side.unavailable) {
+          const unav = document.createElement('p');
+          unav.className = 'kb-cm-unavail';
+          unav.textContent = '亚马逊目录接口未返回该 ASIN（404），商品可能已下架、变体拆分或链接失效。';
+          card.append(unav);
+          return card;
+        }
+
+        const topRow = document.createElement('div');
+        topRow.className = 'kb-cm-side-top';
+        const imgBox = document.createElement('div');
+        imgBox.className = `kb-cm-img-box${isAfter && changedSet.has('mainImage') ? ' kb-cm-diff-hit' : ''}`;
+        if (side.mainImageUrl) {
+          const img = document.createElement('img');
+          img.src = side.mainImageUrl;
+          img.alt = cur.asin;
+          img.className = 'kb-cm-thumb';
+          imgBox.append(img);
+        } else {
+          imgBox.textContent = '无主图';
+        }
+        const titleBox = document.createElement('div');
+        titleBox.className = `kb-cm-title-val${isAfter && (changedSet.has('titleRewrite') || changedSet.has('titleCpu') || changedSet.has('titleSpecs')) ? ' kb-cm-diff-hit' : ''}`;
+        titleBox.textContent = side.title || '—';
+        topRow.append(imgBox, titleBox);
+        card.append(topRow);
+
+        const titleCpuText = side.titleSpecs?.cpus?.join(', ') || null;
+        const titleSpecText = [
+          side.titleSpecs?.rams?.length ? side.titleSpecs.rams.join('/') : null,
+          side.titleSpecs?.ssds?.length ? side.titleSpecs.ssds.join('/') : null,
+        ].filter(Boolean).join(' / ') || null;
+        const backendMemText = [side.ramMemory, side.hardDisk || side.storageCapacity].filter(Boolean).join(' / ') || null;
+
+        const rows = [
+          { label: '品牌', val: side.brand, hit: changedSet.has('brand') },
+          { label: '商品类型', val: side.productType, hit: changedSet.has('productType') },
+          { label: '所属类目', val: side.category, hit: changedSet.has('category') },
+          { label: '型号 / 系列', val: [side.modelName, side.modelSeries].filter(Boolean).join(' · ') || null, hit: changedSet.has('model') },
+          { label: 'CPU（标题识别）', val: titleCpuText || side.cpuModel || null, hit: changedSet.has('titleCpu') || changedSet.has('backendSpecs') },
+          { label: '内存 / 硬盘', val: titleSpecText || backendMemText || null, hit: changedSet.has('titleSpecs') || changedSet.has('backendSpecs') },
+        ];
+        const dl = document.createElement('div');
+        dl.className = 'kb-cm-kv-list';
+        for (const r of rows) {
+          const rowEl = document.createElement('div');
+          rowEl.className = `kb-cm-kv-row${isAfter && r.hit ? ' kb-cm-diff-hit' : ''}`;
+          const kEl = document.createElement('span');
+          kEl.className = 'kb-cm-k';
+          kEl.textContent = r.label;
+          const vEl = document.createElement('span');
+          vEl.className = 'kb-cm-v';
+          vEl.textContent = r.val || '—';
+          rowEl.append(kEl, vEl);
+          dl.append(rowEl);
+        }
+        card.append(dl);
+        return card;
+      };
+
+      grid.append(
+        buildSideCard('原基线快照（本库基准）', beforeSide, false),
+        buildSideCard(afterHeading, afterSide, true),
+      );
+      detailHost.append(grid);
+    }
+
+    // Recent History
+    if (cur.recentHistory?.length) {
+      const histWrap = document.createElement('details');
+      histWrap.className = 'kb-cm-history';
+      const sum = document.createElement('summary');
+      sum.textContent = `历史处理记录（最近 ${cur.recentHistory.length} 条）`;
+      histWrap.append(sum);
+      const ul = document.createElement('ul');
+      ul.className = 'kb-cm-history-list';
+      const statusLabels = {
+        ignored_once: '已暂时忽略',
+        confirmed_valid: '已确认有效并更新本库基线',
+        confirmed_replaced: '已确认换品',
+        resolved_removed: '已移除竞品自动结案',
+        resolved_superseded: '已被新基线取代自动归档',
+        resolved_recovered: '商品已恢复在售自动结案',
+      };
+      for (const h of cur.recentHistory) {
+        const li = document.createElement('li');
+        li.textContent = `${fmtDateTime(h.detectedAt)} · ${statusLabels[h.status] || h.status} · ${h.aiReason || '—'}`;
+        ul.append(li);
+      }
+      histWrap.append(ul);
+      detailHost.append(histWrap);
+    }
+  }
+
+  async function openCompMonitorModal(focusAsin = null) {
+    const storeId = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    if (!storeId || !kbIdSnap) return;
+
+    const seq = ++cmReqSeq;
+    cmKbId = kbIdSnap;
+    cmStoreId = storeId;
+    cmCountryCode = ccSnap;
+    cmEpoch = epochSnap;
+    cmSelectedAsin = focusAsin || null;
+    cmData = null;
+    cmBusy = true;
+    el('cm-error').hidden = true;
+    el('cm-status').hidden = true;
+    el('cm-modal').hidden = false;
+    renderCompMonitorModal();
+
+    try {
+      const qs = new URLSearchParams({ storeId, countryCode: ccSnap });
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/competitor-monitor?${qs.toString()}`);
+      if (disposed || seq !== cmReqSeq || epochSnap !== contextEpoch || cmKbId !== kbIdSnap || el('cm-modal').hidden) return;
+      cmData = res;
+      syncMonitorSummaryIntoLocalState(kbIdSnap, res);
+    } catch (e) {
+      if (!disposed && seq === cmReqSeq && epochSnap === contextEpoch && cmKbId === kbIdSnap) {
+        el('cm-error').hidden = false;
+        el('cm-error').textContent = formatKbError(e);
+      }
+    } finally {
+      if (seq === cmReqSeq) {
+        cmBusy = false;
+        if (!disposed && epochSnap === contextEpoch && cmKbId === kbIdSnap && !el('cm-modal').hidden) {
+          renderCompMonitorModal();
+        }
+      }
+    }
+  }
+
+  async function handleCompAlertAction(alertId, action) {
+    if (cmBusy || !cmKbId || !cmStoreId) return;
+    const storeIdSnap = cmStoreId;
+    const kbIdSnap = cmKbId;
+    const ccSnap = cmCountryCode;
+    const epochSnap = cmEpoch;
+    const seq = ++cmReqSeq;
+    cmBusy = true;
+    el('cm-error').hidden = true;
+    el('cm-status').hidden = false;
+    el('cm-status').textContent = '正在保存处理结果…';
+    renderCompMonitorModal();
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/competitor-alerts/handle`, {
+        method: 'POST',
+        body: {
+          storeId: storeIdSnap,
+          countryCode: ccSnap,
+          alertId,
+          action,
+        },
+      });
+      if (disposed || seq !== cmReqSeq || epochSnap !== contextEpoch || cmKbId !== kbIdSnap) return;
+      cmData = res.monitor;
+      syncMonitorSummaryIntoLocalState(kbIdSnap, res.monitor);
+      el('cm-status').textContent = action === 'confirm_valid'
+        ? '已更新本知识库基线，不影响其他知识库。'
+        : '已暂时忽略本次变化提醒（基线未改动，后续若有新变化仍会提醒）。';
+    } catch (e) {
+      if (!disposed && seq === cmReqSeq && epochSnap === contextEpoch && cmKbId === kbIdSnap) {
+        el('cm-error').hidden = false;
+        el('cm-error').textContent = formatKbError(e);
+        el('cm-status').hidden = true;
+      }
+    } finally {
+      if (seq === cmReqSeq) {
+        cmBusy = false;
+        if (!disposed && epochSnap === contextEpoch && cmKbId === kbIdSnap && !el('cm-modal').hidden) {
+          renderCompMonitorModal();
+        }
+      }
+    }
+  }
+
+  el('comp-monitor-btn')?.addEventListener('click', () => openCompMonitorModal(null));
+  el('cm-close')?.addEventListener('click', closeCompMonitorModal);
+  el('cm-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('cm-modal')) closeCompMonitorModal();
+  });
+  el('cm-run')?.addEventListener('click', async () => {
+    if (cmBusy || !cmKbId || !cmStoreId) return;
+    const storeIdSnap = cmStoreId;
+    const kbIdSnap = cmKbId;
+    const ccSnap = cmCountryCode;
+    const epochSnap = cmEpoch;
+    const seq = ++cmReqSeq;
+    cmBusy = true;
+    el('cm-error').hidden = true;
+    el('cm-status').hidden = false;
+    el('cm-status').textContent = '正在只读检测本库竞品目录档案（不消耗西柚点数），请稍候…';
+    renderCompMonitorModal();
+    try {
+      // P1-11: Dedicated 90s timeout for multi-competitor manual SP-API + AI check
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/competitor-monitor/run`, {
+        method: 'POST',
+        timeoutMs: 90000,
+        body: { storeId: storeIdSnap, countryCode: ccSnap },
+      });
+      if (disposed || seq !== cmReqSeq || epochSnap !== contextEpoch || cmKbId !== kbIdSnap) return;
+      cmData = res.monitor;
+      syncMonitorSummaryIntoLocalState(kbIdSnap, res.monitor);
+      const r = res.run || {};
+      // P1-12: Accurately report failures/partial runs instead of claiming all ok!
+      if (r.status === 'failed' || ((r.asinsFailed ?? 0) > 0 && (r.asinsFetched ?? 0) === 0 && (r.asinsReused ?? 0) === 0)) {
+        el('cm-error').hidden = false;
+        el('cm-error').textContent = `本次检测失败（${r.asinsFailed ?? 0} 个竞品抓取失败），原基线未受影响，请稍后重试。`;
+        el('cm-status').hidden = true;
+      } else if ((r.asinsFailed ?? 0) > 0 || (r.asinsSkipped ?? 0) > 0) {
+        el('cm-status').textContent = `部分完成：共 ${r.asinsTargeted ?? 0} 个（新查 ${r.asinsFetched ?? 0}、复用 ${r.asinsReused ?? 0}、失败 ${r.asinsFailed ?? 0}、新增异常 ${r.alertsCreated ?? 0}），失败项未改动基线。`;
+      } else {
+        el('cm-status').textContent = `检测完成：共检查 ${r.asinsTargeted ?? 0} 个竞品（新查 ${r.asinsFetched ?? 0}、复用 ${r.asinsReused ?? 0}、新增异常 ${r.alertsCreated ?? 0}）。`;
+      }
+    } catch (e) {
+      if (!disposed && seq === cmReqSeq && epochSnap === contextEpoch && cmKbId === kbIdSnap) {
+        const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+        el('cm-error').hidden = false;
+        el('cm-error').textContent = isTimeout
+          ? '本次检测耗时较长，服务端可能仍在后台收尾，正在刷新最新监控状态…'
+          : formatKbError(e);
+        el('cm-status').hidden = true;
+        if (isTimeout) {
+          cmPolling = true;
+          const qs = new URLSearchParams({ storeId: storeIdSnap, countryCode: ccSnap });
+          const pollStatus = async (attemptsLeft) => {
+            if (disposed || seq !== cmReqSeq || epochSnap !== contextEpoch || cmKbId !== kbIdSnap || el('cm-modal').hidden) {
+              cmPolling = false;
+              return;
+            }
+            try {
+              const fresh = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/competitor-monitor?${qs.toString()}`);
+              if (disposed || seq !== cmReqSeq || epochSnap !== contextEpoch || cmKbId !== kbIdSnap || el('cm-modal').hidden) {
+                cmPolling = false;
+                return;
+              }
+              cmData = fresh;
+              syncMonitorSummaryIntoLocalState(kbIdSnap, fresh);
+              if (fresh?.lastRun?.status === 'running') {
+                if (attemptsLeft > 1) {
+                  el('cm-error').hidden = true;
+                  el('cm-status').hidden = false;
+                  el('cm-status').textContent = '服务端仍在后台检测本库竞品，请稍候，系统正在自动刷新状态…';
+                  renderCompMonitorModal();
+                  setTimeout(() => { pollStatus(attemptsLeft - 1); }, 3000);
+                  return;
+                }
+                cmPolling = false;
+                el('cm-error').hidden = true;
+                el('cm-status').hidden = false;
+                el('cm-status').textContent = '后台检测仍在运行中，请稍后关闭并重新打开弹窗查看最新结果。';
+                renderCompMonitorModal();
+                return;
+              }
+              cmPolling = false;
+              el('cm-error').hidden = true;
+              el('cm-status').hidden = false;
+              el('cm-status').textContent = '后台检测已收尾，已同步最新竞品档案状态。';
+              renderCompMonitorModal();
+            } catch {
+              if (attemptsLeft > 1 && !disposed && seq === cmReqSeq && epochSnap === contextEpoch && cmKbId === kbIdSnap && !el('cm-modal').hidden) {
+                setTimeout(() => { pollStatus(attemptsLeft - 1); }, 3000);
+                return;
+              }
+              cmPolling = false;
+              if (!disposed && seq === cmReqSeq && epochSnap === contextEpoch && cmKbId === kbIdSnap && !el('cm-modal').hidden) {
+                el('cm-status').hidden = true;
+                el('cm-error').hidden = false;
+                el('cm-error').textContent = '暂时无法获取后台检测进度，请稍后重新打开弹窗刷新状态。';
+                renderCompMonitorModal();
+              }
+            }
+          };
+          pollStatus(5);
+        }
+      }
+    } finally {
+      if (seq === cmReqSeq) {
+        cmBusy = false;
+        if (!disposed && epochSnap === contextEpoch && cmKbId === kbIdSnap && !el('cm-modal').hidden) {
+          renderCompMonitorModal();
+        }
       }
     }
   });
