@@ -1,4 +1,4 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261225-req011-created';
 import { createCampaignLink } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode } from './sites.mjs?v=20261216-eu-s1';
 
@@ -52,6 +52,25 @@ const SUB_TABS = Object.freeze([
   ['products', '产品'],
 ]);
 
+const SITE_TZ = Object.freeze({
+  US: 'America/Los_Angeles',
+  DE: 'Europe/Berlin',
+  FR: 'Europe/Paris',
+  ES: 'Europe/Madrid',
+  IT: 'Europe/Rome',
+  UK: 'Europe/London',
+});
+const CREATED_PRESET_LABEL = Object.freeze({
+  '7d': '近 7 天新增',
+  '14d': '近 14 天新增',
+  '30d': '近 30 天新增',
+  custom: '自定义新增日期',
+});
+const CREATED_SCOPE_LABEL = Object.freeze({
+  campaign: '活动',
+  ad_group: '广告组',
+});
+
 const intFmt = v => (v === null || v === undefined ? '—' : Number(v).toLocaleString('zh-CN'));
 const moneyFmt = (v, symbol = '$') => (v === null || v === undefined ? '—' : `${symbol}${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 const pctFmt = v => (v === null || v === undefined ? '—' : `${(Number(v) * 100).toFixed(2)}%`);
@@ -64,6 +83,81 @@ const syncFmt = iso => {
   const mi = String(d.getMinutes()).padStart(2, '0');
   return { text: `同步于 ${mm}-${dd} ${hh}:${mi}`, stale: (Date.now() - +d) > 24 * 3600_000 };
 };
+
+function formatCreatedAtSite(iso, timezone = 'America/Los_Angeles') {
+  if (!iso) return { date: '—', time: '', full: '' };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { date: '—', time: '', full: '' };
+  const tz = timezone || 'America/Los_Angeles';
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(d).map(p => [p.type, p.value]),
+  );
+  const hh = parts.hour === '24' ? '00' : parts.hour;
+  const date = `${parts.year}-${parts.month}-${parts.day}`;
+  const time = `${hh}:${parts.minute}`;
+  return { date, time, full: `${date} ${time}（${tz}）` };
+}
+
+function makeCreatedCell(iso, timezone) {
+  const f = formatCreatedAtSite(iso, timezone);
+  if (f.date === '—') {
+    const span = document.createElement('span');
+    span.className = 'am-sync-ts';
+    span.textContent = '—';
+    span.title = '该实体暂未返回创建时间（例如部分品牌/展示广告）';
+    return span;
+  }
+  const box = document.createElement('div');
+  box.className = 'am-cell-stack am-created-ts';
+  box.title = f.full;
+  const dEl = document.createElement('span');
+  dEl.className = 'am-created-date';
+  dEl.textContent = f.date;
+  const tEl = document.createElement('span');
+  tEl.className = 'am-sync-ts';
+  tEl.textContent = f.time;
+  box.append(dEl, tEl);
+  return box;
+}
+
+function siteTodayIso(timezone) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone || 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date()).map(p => [p.type, p.value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function shiftIsoDate(iso, deltaDays) {
+  const ms = Date.parse(`${iso}T00:00:00Z`) + deltaDays * 86400000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function computeStatsDateRange(qs, timezone) {
+  if (qs.preset === 'custom' && qs.startDate && qs.endDate) {
+    return { startDate: qs.startDate, endDate: qs.endDate };
+  }
+  const today = siteTodayIso(timezone);
+  if (qs.preset === 'today') return { startDate: today, endDate: today };
+  const yest = shiftIsoDate(today, -1);
+  if (qs.preset === 'yesterday') return { startDate: yest, endDate: yest };
+  if (qs.preset === '3d') return { startDate: shiftIsoDate(yest, -2), endDate: yest };
+  if (qs.preset === '14d') return { startDate: shiftIsoDate(yest, -13), endDate: yest };
+  if (qs.preset === '30d') return { startDate: shiftIsoDate(yest, -29), endDate: yest };
+  return { startDate: shiftIsoDate(yest, -6), endDate: yest };
+}
 
 function makeStateBadge(state) {
   const span = document.createElement('span');
@@ -117,6 +211,8 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
 
       <nav class="ads-tabs am-subtabs" role="tablist" aria-label="广告管理页签" data-am-subtabs></nav>
 
+      <div class="am-chips am-chips-global" data-am-chips hidden></div>
+
       <div data-am-main>
         <form class="am-filters" data-am-filters>
           <label class="st-field">站点
@@ -124,8 +220,8 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
               ${countryOptionsHtml}
             </select>
           </label>
-          <label class="st-field">时间范围
-            <select data-am-preset aria-label="时间范围">
+          <label class="st-field">统计时间
+            <select data-am-preset aria-label="统计时间">
               <option value="today">今天</option>
               <option value="yesterday">昨天</option>
               <option value="3d">近 3 天</option>
@@ -135,11 +231,32 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
               <option value="custom">自定义</option>
             </select>
           </label>
-          <label class="st-field" data-am-custom-wrap hidden>开始日期
-            <input type="date" data-am-start aria-label="开始日期">
+          <label class="st-field" data-am-custom-wrap hidden>统计开始
+            <input type="date" data-am-start aria-label="统计开始日期">
           </label>
-          <label class="st-field" data-am-custom-wrap2 hidden>结束日期
-            <input type="date" data-am-end aria-label="结束日期">
+          <label class="st-field" data-am-custom-wrap2 hidden>统计结束
+            <input type="date" data-am-end aria-label="统计结束日期">
+          </label>
+          <label class="st-field" data-am-created-preset-wrap>新增时间
+            <select data-am-created-preset aria-label="广告新增时间">
+              <option value="all" selected>全部时间</option>
+              <option value="7d">近 7 天新增</option>
+              <option value="14d">近 14 天新增</option>
+              <option value="30d">近 30 天新增</option>
+              <option value="custom">自定义新增日期</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-created-scope-wrap hidden>新增对象
+            <select data-am-created-scope aria-label="新增筛选对象">
+              <option value="campaign" selected>按活动创建时间</option>
+              <option value="ad_group">按广告组创建时间</option>
+            </select>
+          </label>
+          <label class="st-field" data-am-created-custom-wrap hidden>新增开始
+            <input type="date" data-am-created-start aria-label="新增开始日期">
+          </label>
+          <label class="st-field" data-am-created-custom-wrap2 hidden>新增结束
+            <input type="date" data-am-created-end aria-label="新增结束日期">
           </label>
           <label class="st-field">状态
             <select data-am-state aria-label="状态">
@@ -188,7 +305,6 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
           </div>
         </form>
 
-        <div class="am-chips" data-am-chips hidden></div>
         <p class="am-today-warn" data-am-today-warn hidden>今天按站点当地日期算，数据还不完整，判断请看昨天或近 7 天。</p>
         <p class="ads-subtle am-meta-line" data-am-meta></p>
 
@@ -245,6 +361,10 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     preset: '7d',
     startDate: '',
     endDate: '',
+    createdScope: 'campaign',
+    createdPreset: 'all',
+    createdStartDate: '',
+    createdEndDate: '',
     state: 'all',
     q: '',
     placementCode: 'all',
@@ -262,9 +382,31 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     page: 1,
     pageSize: 50,
   };
+  let lastResolvedCreatedRange = null;
+
+  function activeTimezone() {
+    return lastData?.marketplace?.timezone || SITE_TZ[queryState.countryCode] || 'America/Los_Angeles';
+  }
+
+  function isCreatedFilterAppliedOnTab(tab, scope) {
+    if (queryState.createdPreset === 'all') return false;
+    if (scope === 'ad_group') return ['ad-groups', 'targets', 'search-terms'].includes(tab);
+    return ['campaigns', 'ad-groups', 'targets', 'search-terms'].includes(tab);
+  }
 
   function defaultSortForTab(tab) {
     return tab === 'negatives' ? 'syncedAt' : 'cost';
+  }
+
+  function syncCreatedCustomVisibility() {
+    const presetVal = el('created-preset').value;
+    const isActive = presetVal !== 'all';
+    const isCustom = presetVal === 'custom';
+    const showControls = ['campaigns', 'ad-groups', 'targets'].includes(activeSubTab);
+    el('created-preset-wrap').hidden = !showControls;
+    el('created-scope-wrap').hidden = !(showControls && isActive);
+    el('created-custom-wrap').hidden = !(showControls && isCustom);
+    el('created-custom-wrap2').hidden = !(showControls && isCustom);
   }
 
   function syncFormFromState() {
@@ -272,6 +414,10 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('preset').value = queryState.preset;
     el('start').value = queryState.startDate;
     el('end').value = queryState.endDate;
+    el('created-preset').value = queryState.createdPreset;
+    el('created-scope').value = queryState.createdScope;
+    el('created-start').value = queryState.createdStartDate;
+    el('created-end').value = queryState.createdEndDate;
     el('state').value = queryState.state;
     el('placement-code').value = queryState.placementCode;
     el('target-kind').value = queryState.targetKind;
@@ -282,6 +428,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     const isCustom = el('preset').value === 'custom';
     el('custom-wrap').hidden = !isCustom;
     el('custom-wrap2').hidden = !isCustom;
+    syncCreatedCustomVisibility();
   }
 
   function readFormIntoState() {
@@ -289,6 +436,13 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     queryState.preset = el('preset').value;
     queryState.startDate = el('start').value;
     queryState.endDate = el('end').value;
+    queryState.createdPreset = el('created-preset').value;
+    queryState.createdScope = el('created-scope').value;
+    queryState.createdStartDate = el('created-start').value;
+    queryState.createdEndDate = el('created-end').value;
+    if (queryState.createdPreset === 'all') {
+      lastResolvedCreatedRange = null;
+    }
     queryState.state = el('state').value;
     queryState.placementCode = el('placement-code').value;
     queryState.targetKind = el('target-kind').value;
@@ -303,10 +457,43 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('extra-target').hidden = activeSubTab !== 'targets';
     el('extra-neg-level').hidden = activeSubTab !== 'negatives';
     el('extra-neg-type').hidden = activeSubTab !== 'negatives';
+    syncCreatedCustomVisibility();
+  }
+
+  function buildCreatedChipLabel() {
+    const scopeName = CREATED_SCOPE_LABEL[queryState.createdScope] ?? '活动';
+    const presetName = CREATED_PRESET_LABEL[queryState.createdPreset] ?? '新增';
+    const cr = lastResolvedCreatedRange;
+    const dateSpan = queryState.createdPreset === 'custom' && queryState.createdStartDate && queryState.createdEndDate
+      ? `${queryState.createdStartDate} ~ ${queryState.createdEndDate}`
+      : (cr?.active && cr.startDate && cr.endDate ? `${cr.startDate} ~ ${cr.endDate}` : '');
+    const applied = isCreatedFilterAppliedOnTab(activeSubTab, queryState.createdScope);
+    const base = `新增筛选：${presetName}${scopeName}${dateSpan ? `（${dateSpan}）` : ''}`;
+    if (applied) return { label: base, muted: false };
+    const hint = queryState.createdScope === 'ad_group'
+      ? '当前页签暂不应用，切至广告组 / 投放 / 搜索词生效'
+      : '当前页签暂不应用，切至活动 / 广告组 / 投放 / 搜索词生效';
+    return { label: `${base} · ${hint}`, muted: true };
+  }
+
+  function clearCreatedFilter() {
+    queryState.createdPreset = 'all';
+    queryState.createdStartDate = '';
+    queryState.createdEndDate = '';
+    lastResolvedCreatedRange = null;
+    syncFormFromState();
   }
 
   function renderChips() {
     const chips = [];
+    if (queryState.createdPreset !== 'all') {
+      const info = buildCreatedChipLabel();
+      chips.push({
+        label: info.label,
+        muted: info.muted,
+        clear: () => { clearCreatedFilter(); },
+      });
+    }
     if (queryState.portfolioId && activeSubTab === 'campaigns') {
       chips.push({ label: `组合：${queryState.portfolioName || queryState.portfolioId}`, clear: () => { queryState.portfolioId = null; queryState.portfolioName = ''; } });
     }
@@ -321,7 +508,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     host.hidden = chips.length === 0;
     for (const c of chips) {
       const chip = document.createElement('span');
-      chip.className = 'am-chip';
+      chip.className = `am-chip${c.muted ? ' am-chip-muted' : ''}`;
       const txt = document.createElement('span');
       txt.textContent = c.label;
       const btn = document.createElement('button');
@@ -377,6 +564,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       return [
         { key: 'name', label: '活动名称', width: 260, sort: 'name', render: r => makeCampaignNameNode(r.campaignId, r.name), total: t => `合计（共 ${intFmt(t.total)} 个活动）` },
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'amazonCreatedAt', label: '创建时间', width: 132, sort: 'amazonCreatedAt', render: r => makeCreatedCell(r.amazonCreatedAt, activeTimezone()), total: () => '' },
         { key: 'portfolioName', label: '所属组合', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.portfolioName || ''; s.textContent = r.portfolioName || '—'; return s; }, total: () => '' },
         { key: 'dailyBudget', label: '每日预算', width: 96, numeric: true, sort: 'dailyBudget', render: r => moneyFmt(r.dailyBudget), total: () => '' },
         { key: 'biddingStrategy', label: '竞价策略', width: 136, render: r => STRATEGY_LABEL[r.biddingStrategy] ?? (r.biddingStrategy || '—'), total: () => '' },
@@ -388,6 +576,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       return [
         { key: 'name', label: '广告组名称', width: 230, sort: 'name', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.name; s.textContent = r.name; return s; }, total: t => `合计（共 ${intFmt(t.total)} 个广告组）` },
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
+        { key: 'amazonCreatedAt', label: '创建时间', width: 132, sort: 'amazonCreatedAt', render: r => makeCreatedCell(r.amazonCreatedAt, activeTimezone()), total: () => '' },
         { key: 'campaignName', label: '所属活动', width: 220, render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
         { key: 'defaultBid', label: '默认竞价', width: 90, numeric: true, sort: 'defaultBid', render: r => moneyFmt(r.defaultBid), total: () => '' },
         { key: 'asins', label: '推广 ASIN', width: 140, render: r => { const s = document.createElement('span'); s.className = 'st-asin-list am-ellipsis'; s.textContent = r.asins?.length ? r.asins.join(', ') : '—'; s.title = s.textContent; return s; }, total: () => '' },
@@ -620,7 +809,22 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
 
     const dr = data.dateRange;
     el('today-warn').hidden = !dr?.includesToday;
-    el('meta').textContent = dr ? `统计区间：${dr.startDate} 至 ${dr.endDate}（${data.marketplace?.timezone || '站点当地时间'} · ${data.marketplace?.currencyCode || 'USD'}）` : '';
+    if (data.createdRange?.active) {
+      lastResolvedCreatedRange = data.createdRange;
+      renderChips();
+    }
+    const metaParts = [];
+    if (dr) {
+      metaParts.push(`统计区间：${dr.startDate} 至 ${dr.endDate}（${data.marketplace?.timezone || '站点当地时间'} · ${data.marketplace?.currencyCode || 'USD'}）`);
+    }
+    if (data.createdRange?.active && data.createdRange?.applied) {
+      const sc = CREATED_SCOPE_LABEL[data.createdRange.scope] ?? '活动';
+      const missText = Number(data.missingCreatedCount ?? 0) > 0
+        ? `，已排除 ${intFmt(data.missingCreatedCount)} 条无创建时间记录`
+        : '';
+      metaParts.push(`新增筛选：${sc} ${data.createdRange.startDate} 至 ${data.createdRange.endDate}（含当地今天${missText}）`);
+    }
+    el('meta').textContent = metaParts.join(' ｜ ');
   }
 
   async function loadFreshness() {
@@ -653,7 +857,25 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       if (!stEmbedded) {
         stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, getCountryCode: () => queryState.countryCode, onError, onOpenCampaign });
       }
-      await stEmbedded.reload();
+      const tz = activeTimezone();
+      const statsDateRange = (lastData?.dateRange && lastData?.marketplace?.countryCode === queryState.countryCode)
+        ? { startDate: lastData.dateRange.startDate, endDate: lastData.dateRange.endDate }
+        : computeStatsDateRange(queryState, tz);
+      const createdFilter = queryState.createdPreset !== 'all'
+        ? {
+            active: true,
+            scope: queryState.createdScope,
+            preset: queryState.createdPreset,
+            startDate: queryState.createdStartDate,
+            endDate: queryState.createdEndDate,
+          }
+        : { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' };
+      stEmbedded.applyExternalScope?.({ createdFilter, statsDateRange });
+      const stData = await stEmbedded.reload();
+      if (stData?.meta?.createdRange?.active) {
+        lastResolvedCreatedRange = stData.meta.createdRange;
+        renderChips();
+      }
       return;
     }
 
@@ -671,6 +893,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     if (queryState.preset === 'custom') {
       if (queryState.startDate) qs.set('startDate', queryState.startDate);
       if (queryState.endDate) qs.set('endDate', queryState.endDate);
+    }
+    if (queryState.createdPreset !== 'all' && ['campaigns', 'ad-groups', 'targets'].includes(activeSubTab)) {
+      qs.set('createdScope', queryState.createdScope);
+      qs.set('createdPreset', queryState.createdPreset);
+      if (queryState.createdPreset === 'custom') {
+        if (queryState.createdStartDate) qs.set('createdStartDate', queryState.createdStartDate);
+        if (queryState.createdEndDate) qs.set('createdEndDate', queryState.createdEndDate);
+      }
     }
     if (queryState.q) qs.set('q', queryState.q);
     if (queryState.portfolioId && activeSubTab === 'campaigns') qs.set('portfolioId', queryState.portfolioId);
@@ -725,9 +955,19 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('custom-wrap2').hidden = !isCustom;
   });
 
+  el('created-preset').addEventListener('change', () => {
+    const prevWasAll = queryState.createdPreset === 'all';
+    if (prevWasAll && el('created-preset').value !== 'all') {
+      el('created-scope').value = activeSubTab === 'ad-groups' ? 'ad_group' : 'campaign';
+    }
+    syncCreatedCustomVisibility();
+  });
+
   el('country').addEventListener('change', () => {
     const cc = normalizeSiteCode(el('country').value);
     queryState.countryCode = cc;
+    clearCreatedFilter();
+    queryState.createdScope = 'campaign';
     expandedProducts.clear();
     queryState.page = 1;
     stEmbedded?.resetForStore?.();
@@ -744,11 +984,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
 
   el('reset').addEventListener('click', () => {
     Object.assign(queryState, {
-      preset: '7d', startDate: '', endDate: '', state: 'all', q: '',
+      preset: '7d', startDate: '', endDate: '',
+      createdScope: 'campaign', createdPreset: 'all', createdStartDate: '', createdEndDate: '',
+      state: 'all', q: '',
       placementCode: 'all', targetKind: 'all', negLevel: 'all', negType: 'all',
       portfolioId: null, portfolioName: '', campaignId: null, campaignName: '', adGroupId: null, adGroupName: '',
       sortBy: defaultSortForTab(activeSubTab), sortDir: 'desc', page: 1,
     });
+    lastResolvedCreatedRange = null;
     expandedProducts.clear();
     syncFormFromState();
     loadCurrentTab();
@@ -776,6 +1019,15 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         const nextCc = normalizeSiteCode(getCountryCode());
         if (nextCc !== queryState.countryCode) {
           queryState.countryCode = nextCc;
+          clearCreatedFilter();
+          queryState.createdScope = 'campaign';
+          queryState.portfolioId = null;
+          queryState.portfolioName = '';
+          queryState.campaignId = null;
+          queryState.campaignName = '';
+          queryState.adGroupId = null;
+          queryState.adGroupName = '';
+          queryState.page = 1;
           stEmbedded?.resetForStore?.();
         }
         syncFormFromState();
@@ -785,9 +1037,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     },
     resetForStore() {
       expandedProducts.clear();
+      clearCreatedFilter();
+      queryState.createdScope = 'campaign';
       queryState.portfolioId = null;
+      queryState.portfolioName = '';
       queryState.campaignId = null;
+      queryState.campaignName = '';
       queryState.adGroupId = null;
+      queryState.adGroupName = '';
       queryState.page = 1;
       stEmbedded?.resetForStore();
     },

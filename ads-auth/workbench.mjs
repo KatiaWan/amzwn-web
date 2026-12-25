@@ -1,5 +1,5 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261216-eu-s1';
-import { mountAdsManage } from './ads-manage.mjs?v=20261216-eu-s1';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261225-req011-created';
+import { mountAdsManage } from './ads-manage.mjs?v=20261225-req011-created';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261225-req006-p1e';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261223-p23-recalc-all';
@@ -40,6 +40,13 @@ const messages = {
   REFRESH_RATE_LIMITED: '刷新过于频繁，请 1 分钟后再试。', CAMPAIGN_NOT_FOUND: '未找到该广告活动。',
   DATE_RANGE_REQUIRED: '自定义日期需要同时选择开始和结束日期。', DATE_RANGE_TOO_WIDE: '单次查询日期跨度不能超过 366 天。',
   INVALID_DATE_PRESET: '日期预设无效，请重新选择。', ENTITY_SYNC_UNAVAILABLE: '即时刷新服务暂未开启，请等待每日自动同步。',
+  INVALID_CREATED_SCOPE: '新增筛选对象无效，请选择按活动或按广告组。',
+  INVALID_CREATED_PRESET: '新增时间预设无效，请重新选择。',
+  CREATED_DATE_RANGE_REQUIRED: '自定义新增日期需要同时选择新增开始和结束日期。',
+  INVALID_CREATED_START_DATE: '新增开始日期格式不正确。',
+  INVALID_CREATED_END_DATE: '新增结束日期格式不正确。',
+  INVALID_CREATED_DATE_RANGE: '新增结束日期不能早于新增开始日期。',
+  CREATED_DATE_RANGE_TOO_WIDE: '自定义新增日期跨度不能超过 366 天。',
   PROPOSAL_SCOPE_MISMATCH: '所选提案中包含不属于当前店铺、站点或当前筛选产品的记录，整批操作已拒绝。',
   SHARED_TARGET_CONFIRMATION_REQUIRED: '所选广告活动/广告组包含混投产品，请二次确认受影响产品后再提交。',
   PROPOSAL_SCOPE_STALE: '商品广告归属快照已超过 72 小时未更新，请先同步实体后再提交否词。',

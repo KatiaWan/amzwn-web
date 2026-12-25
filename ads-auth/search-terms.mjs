@@ -50,7 +50,29 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     lastMeta: null,
     revision: 0,
     drawerRev: 0,
+    externalCreated: { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' },
+    lastSyncedStatsKey: '',
   };
+
+  function createdScopeKey() {
+    const c = state.externalCreated;
+    return c?.active ? `${c.scope}:${c.preset}:${c.startDate}:${c.endDate}` : 'all';
+  }
+
+  function breakdownCacheKey(termNorm) {
+    return `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${createdScopeKey()}|${termNorm}`;
+  }
+
+  function appendCreatedParams(p) {
+    const c = state.externalCreated;
+    if (!c?.active) return;
+    p.set('createdScope', c.scope || 'campaign');
+    p.set('createdPreset', c.preset || 'all');
+    if (c.preset === 'custom') {
+      if (c.startDate) p.set('createdStartDate', c.startDate);
+      if (c.endDate) p.set('createdEndDate', c.endDate);
+    }
+  }
 
   container.innerHTML = `
     <section class="ads-panel">
@@ -67,7 +89,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       <p class="st-note">口径说明：SP 搜索词报表仅包含至少被点击 1 次的搜索词（0 点击曝光不入表），总花费略低于活动日报属亚马逊官方口径；比率分母为 0 显示 —；广告组含多个 ASIN 时仅标组级对照，不按单个 ASIN 强行拆分。</p>
       <div class="st-cards" data-st-cards></div>
       <details class="st-reconcile" data-st-reconcile-wrap hidden>
-        <summary>同区间三表对账（搜索词 vs 推广商品 vs 活动日报）</summary>
+        <summary data-st-reconcile-summary>同区间三表对账（搜索词 vs 推广商品 vs 活动日报）</summary>
         <div class="ads-table-wrap">
           <table class="st-mini-table">
             <thead>
@@ -239,6 +261,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     if (state.minClicks !== '') p.set('minClicks', state.minClicks);
     if (state.minCost !== '') p.set('minCost', state.minCost);
     if (state.onlyZeroOrders) p.set('onlyZeroOrders', 'true');
+    appendCreatedParams(p);
     p.set('sortBy', state.sortBy);
     p.set('sortDir', state.sortDir);
     if (includePaging) {
@@ -347,6 +370,11 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
     const subParts = [];
     if (breakdown?.dateRange) subParts.push(`${breakdown.dateRange.startDate} 至 ${breakdown.dateRange.endDate}`);
+    const cr = breakdown?.createdRange?.active ? breakdown.createdRange : (state.lastMeta?.createdRange?.active ? state.lastMeta.createdRange : null);
+    if (cr?.active) {
+      const sc = cr.scope === 'ad_group' ? '新增广告组' : '新增活动';
+      subParts.push(`仅含 ${cr.startDate} ~ ${cr.endDate} ${sc}`);
+    }
     subParts.push(`${termObj.campaignCount} 活动 · ${termObj.targetingCount} 投放`);
     if (termObj.asins?.length) subParts.push(`推广 ASIN: ${termObj.asins.slice(0, 3).join(', ')}${termObj.asins.length > 3 ? ` +${termObj.asins.length - 3}` : ''}`);
     el('drawer-sub').textContent = subParts.join(' · ');
@@ -508,7 +536,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     syncActiveRowHighlight();
 
     const cc = activeCountry();
-    const cacheKey = `${getStoreId()}|${cc}|${state.startDate}|${state.endDate}|${termObj.searchTermNorm}`;
+    const cacheKey = breakdownCacheKey(termObj.searchTermNorm);
     if (state.breakdownCache.has(cacheKey)) {
       const cached = state.breakdownCache.get(cacheKey);
       renderDrawerHeader(termObj, cached);
@@ -528,6 +556,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       const p = new URLSearchParams({ storeId: getStoreId(), countryCode: cc, termNorm: termObj.searchTermNorm });
       if (state.startDate) p.set('startDate', state.startDate);
       if (state.endDate) p.set('endDate', state.endDate);
+      appendCreatedParams(p);
       const data = await call(`/ads-auth/search-terms/breakdown?${p.toString()}`);
       state.breakdownCache.set(cacheKey, data);
       if (rev !== state.drawerRev || state.activeTermNorm !== termObj.searchTermNorm) return;
@@ -658,6 +687,11 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       } else {
         el('scope').textContent = `${data.meta.store?.name ?? ''} · ${sInfo.shortLabel} · 暂无已入库的搜索词日报。`;
       }
+      if (el('reconcile-summary')) {
+        el('reconcile-summary').textContent = data.meta.createdRange?.active
+          ? '同区间全站三表对账（搜索词 vs 推广商品 vs 活动日报 · 全站基准，未按新增广告筛选）'
+          : '同区间三表对账（搜索词 vs 推广商品 vs 活动日报）';
+      }
       renderAsinOptions(data.facets.asins);
       renderCards(data.summary, cur);
       renderReconcile(data.meta.reconciliation);
@@ -671,8 +705,10 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       el('prev').disabled = state.offset <= 0;
       el('next').disabled = state.offset + state.limit >= total;
       el('export').disabled = total === 0;
+      return data;
     } catch (e) {
       if (rev === state.revision) onError?.(e);
+      return null;
     }
   }
 
@@ -706,18 +742,18 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   for (const tabBtn of container.querySelectorAll('[data-st-dtab]')) {
     tabBtn.addEventListener('click', () => {
       state.drawerTab = tabBtn.dataset.stDtab;
-      const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+      const cacheKey = breakdownCacheKey(state.activeTermNorm);
       if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
     });
   }
   el('drawer-q').addEventListener('input', e => {
     state.drawerQuery = e.target.value;
-    const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    const cacheKey = breakdownCacheKey(state.activeTermNorm);
     if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
   });
   el('drawer-status').addEventListener('change', e => {
     state.drawerStatus = e.target.value;
-    const cacheKey = `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${state.activeTermNorm}`;
+    const cacheKey = breakdownCacheKey(state.activeTermNorm);
     if (state.breakdownCache.has(cacheKey)) renderDrawerBody(state.breakdownCache.get(cacheKey));
   });
   document.addEventListener('keydown', e => {
@@ -764,12 +800,41 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   });
 
   return {
+    applyExternalScope({ createdFilter = null, statsDateRange = null } = {}) {
+      const prevCreatedKey = createdScopeKey();
+      if (createdFilter) {
+        state.externalCreated = {
+          active: Boolean(createdFilter.active),
+          scope: createdFilter.scope || 'campaign',
+          preset: createdFilter.preset || 'all',
+          startDate: createdFilter.startDate || '',
+          endDate: createdFilter.endDate || '',
+        };
+      }
+      if (statsDateRange?.startDate && statsDateRange?.endDate) {
+        const nextStatsKey = `${statsDateRange.startDate}|${statsDateRange.endDate}`;
+        if (nextStatsKey !== state.lastSyncedStatsKey) {
+          state.lastSyncedStatsKey = nextStatsKey;
+          state.startDate = statsDateRange.startDate;
+          state.endDate = statsDateRange.endDate;
+          el('start').value = state.startDate;
+          el('end').value = state.endDate;
+        }
+      }
+      if (prevCreatedKey !== createdScopeKey()) {
+        state.offset = 0;
+        state.breakdownCache.clear();
+        closeDrawer({ restoreFocus: false });
+      }
+    },
     reload() {
       state.breakdownCache.clear();
       return load();
     },
     resetForStore() {
       state.startDate = ''; state.endDate = ''; state.offset = 0;
+      state.lastSyncedStatsKey = '';
+      state.externalCreated = { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' };
       state.breakdownCache.clear();
       closeDrawer({ restoreFocus: false });
       el('start').value = ''; el('end').value = '';

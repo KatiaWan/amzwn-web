@@ -93,7 +93,11 @@
 #ads-workbench .am-field-search{grid-column:span 2}
 #ads-workbench .am-filter-btns{align-items:center}
 #ads-workbench .am-chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-#ads-workbench .am-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;background:rgba(23,58,57,.1);color:var(--teal,#173a39);font-size:13px;font-weight:650}
+#ads-workbench .am-chips-global{margin:4px 0 8px}
+#ads-workbench .am-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;background:var(--amz-brand-soft,#e2ebe9);color:var(--amz-brand,#173a39);font-size:13px;font-weight:650}
+#ads-workbench .am-chip-muted{background:var(--amz-panel-2,#f7f8f6);color:var(--amz-sub,#56605c);border:1px solid var(--amz-line,#e0e3de)}
+#ads-workbench .am-created-ts{font-family:var(--amz-mono,ui-monospace,Consolas,monospace);font-variant-numeric:tabular-nums}
+#ads-workbench .am-created-date{font-size:12.5px;color:var(--amz-ink,#17201e);white-space:nowrap}
 #ads-workbench .am-chip-x{border:0;background:transparent;color:inherit;cursor:pointer;font-weight:700;padding:0 2px;line-height:1}
 #ads-workbench .am-today-warn{margin:0;padding:10px 14px;border-left:4px solid var(--ochre,#e8b94a);background:rgba(232,185,74,.18);border-radius:10px;color:#7a4b00;font-size:13px;font-weight:600}
 #ads-workbench .am-meta-line{margin:0;font-size:12.5px}
