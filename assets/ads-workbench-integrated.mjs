@@ -1,4 +1,4 @@
-import { mountAdsWorkbench } from '../ads-auth/workbench.mjs';
+import { mountAdsWorkbench } from '../ads-auth/workbench.mjs?v=20261225-req006-p1e';
 
 // The private report and its sandbox remain unchanged. Only its live viewer is extended.
 const css = `
@@ -42,7 +42,7 @@ export function installAdsWorkbenchIntegration({ app=window.AMZWN, stage=documen
     menu.append(button);
     const panel=doc.createElement('section');panel.id='ads-workbench-panel';panel.className='module-panel';panel.dataset.module='ads';panel.setAttribute('aria-label','店铺授权');
     const root=doc.createElement('div');root.id='ads-workbench';panel.append(root);content.append(panel);
-    const link=doc.createElement('link');link.rel='stylesheet';link.href=new URL('../ads-auth/ads-auth.css',import.meta.url).href;doc.head.append(link);
+    const link=doc.createElement('link');link.rel='stylesheet';link.href=new URL('../ads-auth/ads-auth.css?v=20261225-req006-p1e',import.meta.url).href;doc.head.append(link);
     const style=doc.createElement('style');style.dataset.adsIntegration='';style.textContent=css;doc.head.append(style);
     const viewerStyle=stage.ownerDocument.createElement('style');viewerStyle.textContent='.amzwn-ads-open .report-follow-scroll{display:none!important}';stage.ownerDocument.head.append(viewerStyle);
     let component=null, removed=false;

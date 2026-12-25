@@ -1,4 +1,4 @@
-import { mountAdsWorkbench } from './workbench.mjs?v=20261224-req2-wherefix';
+import { mountAdsWorkbench } from './workbench.mjs?v=20261225-req006-p1e';
 
 const ALLOWED_TABS = new Set(['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'proposal-workbench', 'negative-manager', 'ops-cards', 'keyword-promote', 'kb-thresholds']);
 

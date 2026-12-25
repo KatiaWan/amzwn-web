@@ -1,5 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261225-req006-p1e';
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
@@ -128,6 +129,38 @@ function formatKbError(err) {
     AI_AUTH_COOLDOWN: '大模型密钥鉴权失败已触发 10 分钟熔断，请检查服务器 .env 的 ARK_API_KEY。',
     AI_AUTH_FAILED: '大模型密钥鉴权失败，请检查服务器 .env 的 ARK_API_KEY。',
     MANUAL_NOTES_TOO_LONG: '人工补充定位说明不能超过 4000 字。',
+    KB_SETTINGS_STALE: '当前知识库配置已被他人更新，请先刷新页面后再保存或采纳。',
+    SETTINGS_VERSION_REQUIRED: '缺少知识库配置版本号，请刷新页面后重试。',
+    INVALID_SETTINGS_VERSION: '知识库配置版本号格式无效，请刷新页面后重试。',
+    INVALID_KEYWORD_LIST: '关键词名单格式无效，请按每行一个关键词填写。',
+    KEYWORD_LIST_TOO_LARGE: `名单条数超出上限（最多 ${d?.maxItems ?? 500} 条）。`,
+    LEARNING_REFRESH_IN_PROGRESS: '该产品正在执行历史否词体检，请稍候几秒再试。',
+    LEARNING_REFRESH_TIMEOUT: '历史否词体检计算超时，请稍后重试。',
+    LEARNING_SNAPSHOT_NOT_FOUND: '未找到对应的体检快照，请重新点击「立即体检」。',
+    LEARNING_SNAPSHOT_STALE: '该体检快照已过期或产品配置已变更，请重新点击「立即体检」。',
+    LEARNING_SNAPSHOT_EXPIRED: '该体检快照已超过 7 天有效期，请重新点击「重新体检」后再采纳。',
+    LEARNING_SNAPSHOT_RULES_CHANGED: '全局或本品否词核心规则（窗口/低效 CVR/保护单数/分界线）在体检后已变更，请先「重新体检」。',
+    LEARNING_EXCLUSIVE_SCOPE_UNAVAILABLE: '当前商品广告同步缺失或无验证通过的单品独占广告组，暂不允许采纳旧快照。',
+    LEARNING_SNAPSHOT_ASIN_MISMATCH: '产品自家 ASIN 列表与快照不一致，请重新体检。',
+    LEARNING_SNAPSHOT_ALREADY_ADOPTED: '该快照已被采纳过，如需再次调整请先重新体检。',
+    LEARNING_SNAPSHOT_ROLLED_BACK: '该体检快照已被撤销，禁止重复采纳，请重新点击「重新体检」。',
+    LEARNING_SNAPSHOT_CUTOFF_MISMATCH: '三档高流量分界线与本次体检快照不一致，请重新体检后再采纳。',
+    TRAFFIC_DATA_UNAVAILABLE: '当前单品西柚词流量数据已过期、截断或不完整，暂不允许开启三档门槛。',
+    TRAFFIC_TIER_MUST_USE_ADOPT_FLOW: '词流量三档门槛的开启与调整必须通过上方「历史否词体检与阈值建议」安全校验后采纳（此处仅可直接关闭三档开关）。',
+    EMPTY_ADOPT_SELECTION: '请至少勾选 1 条候选词根或开启三档门槛后再采纳。',
+    BLOCKLIST_CONFLICT: `候选词根「${d?.root ?? ''}」与保护规则冲突：${d?.reason ?? '禁止采纳'}。`,
+    ROOT_NOT_IN_SNAPSHOT: `词根「${d?.root ?? ''}」不在本次体检候选名单中。`,
+    INVALID_TRAFFIC_TIER_ORDER: '词流量三档门槛必须满足：长尾词 ≤ 普通词 ≤ 高流量大词。',
+    INVALID_THRESHOLD_ORDER_WARN_URGENT: '否词警示线必须小于否词紧急线。',
+    TRAFFIC_TIER_REQUIRES_SINGLE_ASIN_KB: '第一期仅支持单 ASIN 知识库采纳历史否词学习结果。',
+    TRAFFIC_TIER_REQUIRES_VALID_SNAPSHOT: '当前单品样本不足或尚无有效体检快照，禁止开启三档门槛。',
+    TRAFFIC_TIER_NO_SAFE_SOLUTION: '当前 63 组回测均超过 5% 误杀红线，系统禁止直接开启三档门槛。',
+    TRAFFIC_TIER_EXCEEDS_RISK_REDLINE: '所选三档组合超出 5% 误杀红线，禁止直接采纳开启。',
+    KB_HAS_ADOPTED_LEARNING_AUDIT: '该知识库存在已采纳的历史否词学习审计记录，禁止直接删除。',
+    NO_ADOPTED_SNAPSHOT_TO_ROLLBACK: '没有可撤销的体检采纳记录。',
+    ROLLBACK_NOT_LATEST_ADOPTION: '只能撤销最近一次尚未撤销的采纳记录，请刷新页面核对。',
+    ROLLBACK_GENERATION_MISMATCH: '该采纳记录属于变更自家 ASIN 之前的历史配置，已自动失效，无需撤销。',
+    ROLLBACK_CONFLICT_MANUAL_EDIT: '检测到采纳后有人手动改过三档阈值，已阻断自动撤销以防误覆盖，请到下方阈值表手动调整。',
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -233,38 +266,67 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('profile-manual-status').textContent = prof?.manualUpdatedAt
       ? `人工说明保存于 ${formatProfileTime(prof.manualUpdatedAt).replace(/^生成于\s*/, '')}`
       : '';
-    el('profile-regen').disabled = profileBusy || !selectedProfileAsin;
-    el('profile-manual-save').disabled = profileBusy || !selectedProfileAsin;
+    el('profile-regen').disabled = profileBusy || !profileLoaded || !selectedProfileAsin;
+    el('profile-manual-save').disabled = profileBusy || !profileLoaded || !selectedProfileAsin;
   }
+
+  let contextEpoch = 0;
+  let listReqSeq = 0;
+  let detailReadyKbId = null;
+  let profileReqSeq = 0;
+  let profileLoaded = false;
+  let marginsReqSeq = 0;
+  let battleReqSeq = 0;
+  let editingKbVersion = null;
+  let modalStoreId = null;
+  let modalCountryCode = null;
+  let productsReqSeq = 0;
+  let deletingTarget = null;
+  let editingMarginCtx = null;
 
   async function loadProductProfiles() {
     const storeId = getStoreId();
     const kb = kbs.find(x => x.id === selectedId) || null;
-    if (!storeId || !kb) return;
-    const ownList = [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])];
+    const kbIdSnap = kb?.id || null;
+    const ccSnap = countryCode;
+    const seq = ++profileReqSeq;
+    // R2-P0-10 Scenario B: immediately clear previous KB's manual notes & lock buttons until loaded!
+    profileLoaded = false;
+    profileBusy = false;
     profileMap = new Map();
-    selectedProfileAsin = ownList[0] || '';
+    selectedProfileAsin = '';
+    if (el('profile-manual')) el('profile-manual').value = '';
+    if (el('profile-manual-status')) el('profile-manual-status').textContent = '';
+    if (el('profile-regen')) el('profile-regen').disabled = true;
+    if (el('profile-manual-save')) el('profile-manual-save').disabled = true;
+    if (el('blocklist-sync')) el('blocklist-sync').hidden = true;
+    if (!storeId || !kbIdSnap || disposed) return;
+
+    const ownList = [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])];
     el('profile-error').hidden = true;
     el('profile-badge').className = 'kb-profile-badge';
     el('profile-badge').textContent = '加载中…';
     if (!ownList.length) {
+      profileLoaded = true;
       renderProductProfile();
       return;
     }
     try {
       const q = new URLSearchParams({
         storeId,
-        countryCode,
+        countryCode: ccSnap,
         asins: ownList.join(','),
       });
       const res = await call(`/ads-auth/proposals/product-profiles?${q.toString()}`);
-      if (disposed || selectedId !== kb.id) return;
+      if (disposed || seq !== profileReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      selectedProfileAsin = ownList[0] || '';
       for (const p of res?.profiles || []) {
         profileMap.set(p.asin, p);
       }
+      profileLoaded = true;
       renderProductProfile();
     } catch (e) {
-      if (!disposed && selectedId === kb.id) {
+      if (!disposed && seq === profileReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('profile-error').hidden = false;
         el('profile-error').textContent = formatKbError(e);
         renderProductProfile();
@@ -488,11 +550,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             </div>
           </section>
 
+          <section class="kb-card kbnl-card" data-kb-neg-learning-slot></section>
+
           <section class="kb-card" data-kb-settings-card>
             <div class="kb-card-head">
               <div>
                 <h3 class="kb-card-title">⚙️ 判断阈值与三份名单</h3>
-                <p class="ads-subtle kb-card-meta" data-kb-settings-meta>留空 = 跟随全站默认值；本知识库单独改过的值高亮显示，可一键恢复跟随全站。</p>
+                <p class="ads-subtle kb-card-meta" data-kb-settings-meta>留空 = 跟随全站默认值（标「产品默认」的项仅在本单品内生效）；本知识库单独改过的值高亮显示，可一键恢复。</p>
               </div>
               <div class="kb-card-actions">
                 <button type="button" class="ads-button ads-primary" data-kb-thresholds-save>保存阈值并重算</button>
@@ -505,8 +569,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <thead>
                   <tr>
                     <th style="width:165px">阈值名称</th>
-                    <th class="ads-number" style="width:105px">全站值</th>
-                    <th style="width:170px">本知识库值（留空=跟随）</th>
+                    <th class="ads-number" style="width:105px">全站值/产品默认</th>
+                    <th style="width:170px">本知识库值（留空=跟随/默认）</th>
                     <th style="width:270px">说明</th>
                     <th style="width:148px">操作</th>
                   </tr>
@@ -531,7 +595,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             </div>
             <div class="kb-lists-foot">
               <button type="button" class="ads-button ads-primary" data-kb-lists-save>保存三份名单并重算</button>
-              <button type="button" class="ads-button" data-kb-neg-refresh title="立即按最新必否词根名单与阈值重算本站否词建议">立即刷新否词建议</button>
+              <button type="button" class="ads-button" data-kb-neg-refresh title="立即按最新必否词根名单与阈值重算本站否词建议（走站点原有生成流，可能消耗 AI 额度）">立即刷新否词建议</button>
               <span class="ads-subtle" data-kb-lists-status></span>
             </div>
           </section>
@@ -820,27 +884,48 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   }
 
   async function fetchProducts(q = '') {
-    const storeId = getStoreId();
-    if (!storeId) return;
-    const params = new URLSearchParams({ storeId, countryCode });
+    const storeIdSnap = getStoreId();
+    const ccSnap = countryCode;
+    if (!storeIdSnap) return;
+    const seq = ++productsReqSeq;
+    const params = new URLSearchParams({ storeId: storeIdSnap, countryCode: ccSnap });
     if (q.trim()) params.set('q', q.trim());
     if (modalMode === 'edit' && editingKb?.id) params.set('excludeKbId', editingKb.id);
     el('products').innerHTML = '<p class="ads-subtle kb-list-empty">正在加载自家产品…</p>';
     try {
       const res = await call(`/ads-auth/kb/products?${params.toString()}`);
-      if (disposed) return;
+      if (
+        disposed
+        || seq !== productsReqSeq
+        || el('modal').hidden
+        || getStoreId() !== storeIdSnap
+        || countryCode !== ccSnap
+        || (modalStoreId && modalStoreId !== storeIdSnap)
+        || (modalCountryCode && modalCountryCode !== ccSnap)
+      ) return;
       products = res.products || [];
       renderProductsList();
       renderCompetitorInputs();
       updateHeroSummaryAndAutoName();
     } catch (e) {
-      if (!disposed) showModalError(formatKbError(e));
+      if (
+        !disposed
+        && seq === productsReqSeq
+        && !el('modal').hidden
+        && getStoreId() === storeIdSnap
+        && countryCode === ccSnap
+      ) showModalError(formatKbError(e));
     }
   }
 
   async function openModal(mode, kb = null, { focusCompetitors = false } = {}) {
+    productsReqSeq += 1;
     modalMode = mode;
     editingKb = kb;
+    // R3-P0-07: Freeze editingKb's OWN settingsVersion & store/country at open time; NEVER borrow a newer version from settingsData!
+    editingKbVersion = mode === 'edit' ? (kb?.settingsVersion ?? null) : null;
+    modalStoreId = getStoreId();
+    modalCountryCode = countryCode;
     nameManuallyEdited = mode === 'edit';
     showModalError('');
     el('modal-title').textContent = mode === 'edit' ? `编辑知识库：${kb.name}` : '新建 AI 广告知识库';
@@ -867,8 +952,25 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   }
 
   function closeModal() {
+    productsReqSeq += 1;
+    modalStoreId = null;
+    modalCountryCode = null;
+    editingKbVersion = null;
     el('modal').hidden = true;
     showModalError('');
+  }
+
+  function closeDeleteModal() {
+    deletingTarget = null;
+    if (el('delete-modal')) el('delete-modal').hidden = true;
+    if (el('delete-error')) el('delete-error').hidden = true;
+  }
+
+  function closeMarginModal() {
+    editingMarginAsin = null;
+    editingMarginCtx = null;
+    if (el('margin-modal')) el('margin-modal').hidden = true;
+    if (el('margin-modal-error')) el('margin-modal-error').hidden = true;
   }
 
   let marginData = null;
@@ -892,6 +994,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   function openMarginModal(item) {
     editingMarginAsin = item.asin;
+    editingMarginCtx = {
+      asin: item.asin,
+      kbId: selectedId,
+      storeId: getStoreId(),
+      countryCode,
+    };
     el('margin-modal-title').textContent = `维护产品毛利：${item.asin}`;
     el('margin-modal-sub').textContent = item.title || item.asin;
     el('margin-modal-error').hidden = true;
@@ -912,14 +1020,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const tbody = el('margin-tbody');
     tbody.replaceChildren();
     el('margin-error').hidden = true;
-    if (!marginData) {
+    if (!marginData || marginData._kbId !== selectedId) {
       el('margin-meta').textContent = '正在加载毛利与两条 CPA 线…';
+      if (el('target-net')) el('target-net').value = '';
+      if (el('target-ad')) el('target-ad').value = '';
+      if (el('targets-save')) el('targets-save').disabled = true;
       return;
     }
     const w = marginData.window || {};
     el('margin-meta').textContent = `统计窗口：${w.startDate || '—'} ~ ${w.endDate || '—'}（近 ${marginData.targets?.stats_days ?? 30} 个完整美西当地日）· 广告订单口径：${marginData.adOrderBasisLabel || '同 SKU 订单（7 天归因）'}`;
     el('target-net').value = marginData.targets?.target_net_margin_pct ?? 10;
     el('target-ad').value = marginData.targets?.ad_order_target_profit_pct ?? 0;
+    if (el('targets-save')) el('targets-save').disabled = false;
 
     for (const item of marginData.items || []) {
       const tr = document.createElement('tr');
@@ -1014,18 +1126,22 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   async function loadMargins(weekStart = selectedWeek) {
     const storeId = getStoreId();
-    if (!storeId || !selectedId || disposed) return;
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const seq = ++marginsReqSeq;
+    // R2-P0-10 Scenario A: immediately clear previous KB's margin inputs & lock save button until new KB margins load!
     marginData = null;
     renderMargins();
+    if (!storeId || !kbIdSnap || disposed) return;
     try {
-      const qs = new URLSearchParams({ storeId, countryCode });
+      const qs = new URLSearchParams({ storeId, countryCode: ccSnap });
       if (weekStart) qs.set('weekStart', weekStart);
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margins?${qs.toString()}`);
-      if (disposed) return;
-      marginData = res;
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/margins?${qs.toString()}`);
+      if (disposed || seq !== marginsReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      marginData = { ...res, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap };
       renderMargins();
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && seq === marginsReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('margin-error').hidden = false;
         el('margin-error').textContent = formatKbError(e);
       }
@@ -1283,7 +1399,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const bmThead = el('benchmark-thead');
     const bmTbody = el('benchmark-tbody');
 
-    if (!battleData) {
+    if (!battleData || battleData._kbId !== selectedId || battleData._storeId !== getStoreId() || battleData._countryCode !== countryCode) {
       meta.textContent = '正在加载本周作战总表…';
       revMeta.textContent = '';
       filtersWrap.replaceChildren();
@@ -1553,25 +1669,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           saveBtn.dataset.saveAdviceKw = kw.keyword;
           saveBtn.textContent = '保存';
           saveBtn.addEventListener('click', async () => {
+            const targetStoreId = battleData?._storeId || getStoreId();
+            const targetKbId = battleData?._kbId || selectedId;
+            const targetCc = battleData?._countryCode || countryCode;
+            const targetWeek = battleData?.weekStart;
+            const epochSnap = contextEpoch;
+            // R3-P0-07: Strictly verify rendered battle table still belongs to current store/country/KB before posting advice!
+            if (!targetStoreId || !targetKbId || detailReadyKbId !== targetKbId || getStoreId() !== targetStoreId || selectedId !== targetKbId || countryCode !== targetCc) {
+              return;
+            }
             saveBtn.disabled = true;
             try {
-              const saved = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/advice`, {
+              const saved = await call(`/ads-auth/kb/${encodeURIComponent(targetKbId)}/advice`, {
                 method: 'POST',
                 body: {
-                  storeId: getStoreId(),
-                  countryCode,
-                  weekStart: battleData.weekStart,
+                  storeId: targetStoreId,
+                  countryCode: targetCc,
+                  weekStart: targetWeek,
                   keyword: kw.keyword,
                   aiAdvice: inp.value,
                 },
               });
-              if (disposed) return;
+              if (disposed || epochSnap !== contextEpoch || getStoreId() !== targetStoreId || selectedId !== targetKbId || countryCode !== targetCc) return;
               kw.aiAdvice = saved.aiAdvice;
               kw.aiAdviceEdited = saved.aiAdviceEdited;
               editingAdviceKw = null;
               renderBattle();
             } catch (e) {
-              if (!disposed) {
+              if (!disposed && epochSnap === contextEpoch && selectedId === targetKbId && countryCode === targetCc) {
                 el('battle-error').hidden = false;
                 el('battle-error').textContent = formatKbError(e);
               }
@@ -1777,20 +1902,24 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   async function loadBattle(weekStart = selectedWeek) {
     const storeId = getStoreId();
-    if (!storeId || !selectedId || disposed) return;
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const seq = ++battleReqSeq;
     battleData = null;
+    editingAdviceKw = null;
     renderBattle();
+    if (!storeId || !kbIdSnap || disposed) return;
     try {
-      const qs = new URLSearchParams({ storeId, countryCode });
+      const qs = new URLSearchParams({ storeId, countryCode: ccSnap });
       if (weekStart) qs.set('weekStart', weekStart);
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/battle?${qs.toString()}`);
-      if (disposed) return;
-      battleData = res;
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/battle?${qs.toString()}`);
+      if (disposed || seq !== battleReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      battleData = { ...res, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap };
       selectedWeek = res.weekStart || weekStart || null;
       el('battle-error').hidden = true;
       renderBattle();
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && seq === battleReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('battle-error').hidden = false;
         el('battle-error').textContent = formatKbError(e);
       }
@@ -1827,7 +1956,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
       const tdGlobal = document.createElement('td');
       tdGlobal.className = 'ads-number';
-      tdGlobal.textContent = `${globalVals[def.key] ?? def.defaultValue} ${def.unit}`;
+      tdGlobal.textContent = def.kbOnly
+        ? `默认 ${def.defaultValue} ${def.unit}`
+        : `${globalVals[def.key] ?? def.defaultValue} ${def.unit}`;
 
       const tdOverride = document.createElement('td');
       const wrap = document.createElement('div');
@@ -1838,10 +1969,23 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       input.min = String(def.min);
       input.max = String(def.max);
       input.step = String(def.step ?? (def.integer ? 1 : 0.5));
-      input.placeholder = `跟随 (${globalVals[def.key] ?? def.defaultValue})`;
+      input.placeholder = def.kbOnly
+        ? `默认 (${def.defaultValue})`
+        : `跟随 (${globalVals[def.key] ?? def.defaultValue})`;
       input.value = hasOverride ? String(overrides[def.key]) : '';
       input.dataset.kbThresholdInput = def.key;
       input.setAttribute('aria-label', `${def.label}（本知识库覆写值）`);
+      // R2-P0-02: Traffic-tier numeric keys are managed solely via the safe adopt flow; switch only allows disabling (1 -> 0).
+      const isTierNumeric = TRAFFIC_TIER_NUMERIC_KEYS.has(def.key);
+      const isTierSwitch = def.key === 'neg_traffic_tier_enabled';
+      const curTierEnabled = Number(settingsData.effectiveValues?.neg_traffic_tier_enabled ?? 0) === 1;
+      if (isTierNumeric) {
+        input.disabled = true;
+        input.title = '三档点击阈值需在上方「历史否词体检与阈值建议」通过 5% 误杀红线回测后采纳';
+      } else if (isTierSwitch && !curTierEnabled) {
+        input.disabled = true;
+        input.title = '开启三档需在上方「历史否词体检与阈值建议」通过安全回测后采纳；此处仅支持关闭已开启的三档';
+      }
       const unit = document.createElement('span');
       unit.className = 'ads-subtle';
       unit.textContent = def.unit;
@@ -1853,18 +1997,21 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tdDesc.textContent = def.description;
 
       const tdAct = document.createElement('td');
-      if (hasOverride) {
+      if (hasOverride && !isTierNumeric) {
         const resetBtn = document.createElement('button');
         resetBtn.type = 'button';
         resetBtn.className = 'ads-button kb-btn-xs';
         resetBtn.dataset.kbThresholdReset = def.key;
-        resetBtn.textContent = '恢复跟随全站';
-        resetBtn.addEventListener('click', () => saveKbThresholdOverrides({ [def.key]: null }, `已将「${def.label}」恢复跟随全站`));
+        resetBtn.textContent = isTierSwitch ? '关闭三档' : (def.kbOnly ? '恢复产品默认' : '恢复跟随全站');
+        resetBtn.addEventListener('click', () => saveKbThresholdOverrides(
+          { [def.key]: null },
+          isTierSwitch ? '已关闭本单品三档点击门槛' : (def.kbOnly ? `已将「${def.label}」恢复产品默认` : `已将「${def.label}」恢复跟随全站`),
+        ));
         tdAct.append(resetBtn);
       } else {
         const sp = document.createElement('span');
         sp.className = 'ads-subtle';
-        sp.textContent = '跟随全站';
+        sp.textContent = isTierNumeric ? '体检卡托管' : (def.kbOnly ? '产品默认' : '跟随全站');
         tdAct.append(sp);
       }
 
@@ -1875,21 +2022,220 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('manual-core').value = (settingsData.manualCoreKeywords || []).join('\n');
     el('allowlist').value = (settingsData.allowlistKeywords || []).join('\n');
     el('blocklist').value = (settingsData.blocklistKeywords || []).join('\n');
+    if (el('thresholds-save')) el('thresholds-save').disabled = false;
+    if (el('lists-save')) el('lists-save').disabled = false;
   }
 
-  async function loadSettings() {
-    const storeId = getStoreId();
-    if (!storeId || !selectedId || disposed) return;
-    settingsData = null;
-    el('thresholds-tbody').replaceChildren();
-    try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/settings?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
-      if (disposed) return;
-      settingsData = res;
-      el('settings-error').hidden = true;
+  const TRAFFIC_TIER_NUMERIC_KEYS = new Set([
+    'neg_high_traffic_cutoff',
+    'neg_high_traffic_min_clicks',
+    'neg_mid_traffic_min_clicks',
+    'neg_tail_traffic_min_clicks',
+  ]);
+  const TRAFFIC_TIER_KEYS = new Set([
+    'neg_traffic_tier_enabled',
+    ...TRAFFIC_TIER_NUMERIC_KEYS,
+  ]);
+  let settingsReqSeq = 0;
+
+  function hasUnsavedSettingsDraft() {
+    if (!settingsData || settingsData._kbId !== selectedId) return false;
+    const normLines = v => String(v || '').split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean).join('\n');
+    if (normLines(el('manual-core')?.value) !== normLines((settingsData.manualCoreKeywords || []).join('\n'))) return true;
+    if (normLines(el('allowlist')?.value) !== normLines((settingsData.allowlistKeywords || []).join('\n'))) return true;
+    if (normLines(el('blocklist')?.value) !== normLines((settingsData.blocklistKeywords || []).join('\n'))) return true;
+    const overrides = settingsData.overrides || {};
+    for (const inp of root.querySelectorAll('[data-kb-threshold-input]')) {
+      const key = inp.dataset.kbThresholdInput;
+      const cur = Object.hasOwn(overrides, key) && overrides[key] !== null && overrides[key] !== '' ? String(overrides[key]) : '';
+      if (String(inp.value ?? '').trim() !== cur) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Monotonic, context-verified settings state updater (R2-P0-10 Scenario D).
+   * Rejects cross-KB responses, rejects older settingsVersion regressions, invalidates earlier GETs on mutation,
+   * and preserves unsaved drafts when requested.
+   */
+  function applySettingsSafely(nextSettings, kbIdSnap, ccSnap, {
+    fromMutation = false,
+    preserveDrafts = false,
+    clearListDrafts = false,
+    changedThresholdKeys = [],
+    addedRoots = [],
+    removedRoots = [],
+  } = {}) {
+    if (!nextSettings || disposed || selectedId !== kbIdSnap || countryCode !== ccSnap) return false;
+    const nextVer = Number(nextSettings.settingsVersion || 0);
+    const curVer = (settingsData && settingsData._kbId === kbIdSnap) ? Number(settingsData.settingsVersion || 0) : 0;
+    if (curVer > 0 && nextVer > 0 && nextVer < curVer) return false;
+    if (fromMutation) settingsReqSeq += 1;
+
+    const tagged = { ...nextSettings, _kbId: kbIdSnap };
+    if (!preserveDrafts) {
+      settingsData = tagged;
       renderSettings();
+      return true;
+    }
+
+    const changedKeySet = new Set(changedThresholdKeys);
+    const prevSettings = settingsData && settingsData._kbId === kbIdSnap ? settingsData : null;
+    const prevManualDraft = el('manual-core')?.value ?? '';
+    const prevAllowDraft = el('allowlist')?.value ?? '';
+    const prevBlockDraft = el('blocklist')?.value ?? '';
+    const keepManual = !clearListDrafts && Boolean(prevSettings && prevManualDraft !== (prevSettings.manualCoreKeywords || []).join('\n'));
+    const keepAllow = !clearListDrafts && Boolean(prevSettings && prevAllowDraft !== (prevSettings.allowlistKeywords || []).join('\n'));
+
+    let mergedBlockDraft = null;
+    if (!clearListDrafts && prevSettings && prevBlockDraft !== (prevSettings.blocklistKeywords || []).join('\n')) {
+      const parseLines = v => String(v || '').split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      const oldServerSet = new Set((prevSettings.blocklistKeywords || []).map(s => s.toLowerCase()));
+      const draftLines = parseLines(prevBlockDraft);
+      const draftSet = new Set(draftLines);
+      const userAdded = draftLines.filter(x => !oldServerSet.has(x));
+      const userRemoved = new Set([...oldServerSet].filter(x => !draftSet.has(x)));
+      const removedByAction = new Set((removedRoots || []).map(s => String(s).toLowerCase()));
+      const addedByAction = new Set((addedRoots || []).map(s => String(s).toLowerCase()));
+      const out = [];
+      const seen = new Set();
+      for (const kw of (tagged.blocklistKeywords || [])) {
+        const lk = String(kw).toLowerCase();
+        if (userRemoved.has(lk) && !addedByAction.has(lk)) continue;
+        if (!seen.has(lk)) { seen.add(lk); out.push(kw); }
+      }
+      for (const kw of userAdded) {
+        if (removedByAction.has(kw)) continue;
+        if (!seen.has(kw)) { seen.add(kw); out.push(kw); }
+      }
+      mergedBlockDraft = out.join('\n');
+    }
+
+    const unsavedThresholds = new Map();
+    if (prevSettings) {
+      const prevOverrides = prevSettings.overrides || {};
+      for (const inp of root.querySelectorAll('[data-kb-threshold-input]')) {
+        const key = inp.dataset.kbThresholdInput;
+        if (!key || changedKeySet.has(key)) continue;
+        const prevVal = Object.hasOwn(prevOverrides, key) && prevOverrides[key] !== null && prevOverrides[key] !== ''
+          ? String(prevOverrides[key]) : '';
+        if (String(inp.value ?? '').trim() !== prevVal) {
+          unsavedThresholds.set(key, inp.value);
+        }
+      }
+    }
+
+    settingsData = tagged;
+    renderSettings();
+    if (keepManual && el('manual-core')) el('manual-core').value = prevManualDraft;
+    if (keepAllow && el('allowlist')) el('allowlist').value = prevAllowDraft;
+    if (mergedBlockDraft !== null && el('blocklist')) el('blocklist').value = mergedBlockDraft;
+    for (const [key, val] of unsavedThresholds.entries()) {
+      const inp = root.querySelector(`[data-kb-threshold-input="${key}"]`);
+      if (inp) inp.value = val;
+    }
+    return true;
+  }
+
+  function resetDetailForms({ hideContent = false } = {}) {
+    contextEpoch += 1;
+    marginsReqSeq += 1;
+    profileReqSeq += 1;
+    settingsReqSeq += 1;
+    battleReqSeq += 1;
+    detailReadyKbId = null;
+    marginData = null;
+    settingsData = null;
+    battleData = null;
+    editingAdviceKw = null;
+    profileMap = new Map();
+    selectedProfileAsin = '';
+    profileLoaded = false;
+    profileBusy = false;
+    closeDeleteModal();
+    closeMarginModal();
+    if (hideContent) {
+      if (el('content')) el('content').hidden = true;
+      if (el('empty')) el('empty').hidden = false;
+      if (el('title')) el('title').textContent = '';
+      if (el('sub')) el('sub').textContent = '';
+      if (el('tags')) el('tags').replaceChildren();
+    }
+    if (el('reverse-run')) el('reverse-run').disabled = true;
+    if (el('target-net')) el('target-net').value = '';
+    if (el('target-ad')) el('target-ad').value = '';
+    if (el('targets-save')) el('targets-save').disabled = true;
+    if (el('targets-status')) el('targets-status').textContent = '';
+    if (el('profile-manual')) el('profile-manual').value = '';
+    if (el('profile-manual-status')) el('profile-manual-status').textContent = '';
+    if (el('profile-regen')) el('profile-regen').disabled = true;
+    if (el('profile-manual-save')) el('profile-manual-save').disabled = true;
+    if (el('blocklist-sync')) el('blocklist-sync').hidden = true;
+    if (el('thresholds-tbody')) el('thresholds-tbody').replaceChildren();
+    if (el('manual-core')) el('manual-core').value = '';
+    if (el('allowlist')) el('allowlist').value = '';
+    if (el('blocklist')) el('blocklist').value = '';
+    if (el('thresholds-save')) el('thresholds-save').disabled = true;
+    if (el('lists-save')) el('lists-save').disabled = true;
+    if (el('settings-status')) el('settings-status').textContent = '';
+    if (el('lists-status')) el('lists-status').textContent = '';
+    negLearningCard.reset();
+  }
+
+  const negLearningCard = mountKbNegLearningCard(el('neg-learning-slot'), {
+    call,
+    getStoreId,
+    getCountryCode: () => countryCode,
+    getKbId: () => (detailReadyKbId && detailReadyKbId === selectedId ? selectedId : null),
+    getSettingsVersion: () => (detailReadyKbId && detailReadyKbId === selectedId && settingsData && settingsData._kbId === selectedId ? settingsData.settingsVersion : null),
+    hasUnsavedSettingsDraft,
+    formatError: formatKbError,
+    onAdopted(res) {
+      if (res?.settings) {
+        applySettingsSafely(res.settings, selectedId, countryCode, {
+          fromMutation: true,
+          preserveDrafts: true,
+          changedThresholdKeys: res.trafficTierEnabled ? [...TRAFFIC_TIER_KEYS] : [],
+          addedRoots: res.addedRoots || [],
+        });
+      }
+    },
+    onRolledBack(res) {
+      if (res?.settings) {
+        applySettingsSafely(res.settings, selectedId, countryCode, {
+          fromMutation: true,
+          preserveDrafts: true,
+          changedThresholdKeys: Array.isArray(res.restoredThresholdKeys) ? res.restoredThresholdKeys : [...TRAFFIC_TIER_KEYS],
+          removedRoots: res.removedRoots || [],
+        });
+      }
+    },
+  });
+
+  async function loadSettings({ preserveDrafts = false } = {}) {
+    const storeId = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const seq = ++settingsReqSeq;
+    if (!preserveDrafts) {
+      settingsData = null;
+      el('thresholds-tbody').replaceChildren();
+      if (el('manual-core')) el('manual-core').value = '';
+      if (el('allowlist')) el('allowlist').value = '';
+      if (el('blocklist')) el('blocklist').value = '';
+      if (el('thresholds-save')) el('thresholds-save').disabled = true;
+      if (el('lists-save')) el('lists-save').disabled = true;
+      if (el('settings-status')) el('settings-status').textContent = '';
+      if (el('lists-status')) el('lists-status').textContent = '';
+    }
+    if (!storeId || !kbIdSnap || disposed) return;
+    try {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/settings?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(ccSnap)}`);
+      if (disposed || seq !== settingsReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      el('settings-error').hidden = true;
+      applySettingsSafely(res, kbIdSnap, ccSnap, { fromMutation: false, preserveDrafts });
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && seq === settingsReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('settings-error').hidden = false;
         el('settings-error').textContent = formatKbError(e);
       }
@@ -1898,37 +2244,53 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   async function saveKbThresholdOverrides(overrides, okMsg = '已保存本知识库阈值') {
     const storeId = getStoreId();
-    if (!storeId || !selectedId) return;
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !settingsData.settingsVersion) return;
     el('thresholds-save').disabled = true;
     el('settings-error').hidden = true;
     el('settings-status').textContent = '正在保存阈值并重算…';
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/thresholds`, {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/thresholds`, {
         method: 'POST',
-        body: { storeId, countryCode, overrides },
+        body: {
+          storeId,
+          countryCode: ccSnap,
+          overrides,
+          settingsVersion: settingsData.settingsVersion,
+        },
       });
-      if (disposed) return;
-      settingsData = res.settings;
-      if (res.margins) { marginData = res.margins; renderMargins(); }
-      if (res.battle) { battleData = res.battle; renderBattle(); }
-      renderSettings();
+      if (disposed || epochSnap !== contextEpoch || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      applySettingsSafely(res.settings, kbIdSnap, ccSnap, {
+        fromMutation: true,
+        preserveDrafts: true,
+        changedThresholdKeys: Object.keys(overrides || {}),
+      });
+      if (res.margins) { marginData = { ...res.margins, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderMargins(); }
+      if (res.battle) { battleReqSeq += 1; battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderBattle(); }
       el('settings-status').textContent = res.rebuiltBattle ? `${okMsg}，并已立即重算本周作战总表与毛利线` : okMsg;
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('settings-error').hidden = false;
         el('settings-error').textContent = formatKbError(e);
         el('settings-status').textContent = '';
       }
     } finally {
-      if (!disposed) el('thresholds-save').disabled = false;
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
+        el('thresholds-save').disabled = false;
+      }
     }
   }
 
   function renderDetail() {
+    resetDetailForms({ hideContent: true });
     const kb = kbs.find(x => x.id === selectedId) || null;
     el('empty').hidden = Boolean(kb);
     el('content').hidden = !kb;
     if (!kb) return;
+    detailReadyKbId = kb.id;
+    if (el('reverse-run')) el('reverse-run').disabled = reversing;
 
     const sInfo = siteInfo(countryCode);
     el('title').textContent = kb.name;
@@ -1961,6 +2323,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     loadMargins(null);
     loadBattle(null);
     loadSettings();
+    negLearningCard.load();
   }
 
   function renderSidebar() {
@@ -2004,31 +2367,40 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   }
 
-  async function reload() {
-    const storeId = getStoreId();
-    if (!storeId || disposed) return;
+  async function reload({ preferKbId = null } = {}) {
+    const storeIdSnap = getStoreId();
+    if (!storeIdSnap || disposed) return;
     if (typeof getCountryCode === 'function') {
       countryCode = normalizeSiteCode(getCountryCode());
     }
-    const sInfo = siteInfo(countryCode);
+    const ccSnap = countryCode;
+    const seq = ++listReqSeq;
+    const sInfo = siteInfo(ccSnap);
     if (el('waste-cost-th')) el('waste-cost-th').textContent = `花费 ${sInfo.currency}`;
     for (const sp of root.querySelectorAll('[data-kb-m-cur]')) sp.textContent = sInfo.currency;
     try {
-      const res = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
-      if (disposed) return;
+      const res = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(storeIdSnap)}&countryCode=${encodeURIComponent(ccSnap)}`);
+      // R3-P0-07: Reject late /kb/list responses after store or site switch!
+      const liveCc = typeof getCountryCode === 'function' ? normalizeSiteCode(getCountryCode()) : countryCode;
+      if (disposed || seq !== listReqSeq || getStoreId() !== storeIdSnap || liveCc !== ccSnap || countryCode !== ccSnap) return;
       kbs = res.items || [];
       currentWeek = res.currentWeek || '';
-      if (!kbs.some(x => x.id === selectedId)) {
+      if (preferKbId && kbs.some(x => x.id === preferKbId)) {
+        selectedId = preferKbId;
+      } else if (!kbs.some(x => x.id === selectedId)) {
         selectedId = kbs[0]?.id ?? null;
       }
       renderSidebar();
       renderDetail();
     } catch (e) {
-      if (!disposed) onError?.(e);
+      if (!disposed && seq === listReqSeq && getStoreId() === storeIdSnap && countryCode === ccSnap) {
+        onError?.(e);
+      }
     }
   }
 
   function resetForStore() {
+    listReqSeq += 1;
     if (typeof getCountryCode === 'function') {
       countryCode = normalizeSiteCode(getCountryCode());
     }
@@ -2036,7 +2408,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     selectedId = null;
     products = [];
     closeModal();
-    el('delete-modal').hidden = true;
+    closeDeleteModal();
+    closeMarginModal();
+    resetDetailForms({ hideContent: true });
     renderSidebar();
     renderDetail();
   }
@@ -2161,6 +2535,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('modal-save').disabled = true;
     showModalError('');
     try {
+      if (modalStoreId && storeId !== modalStoreId) {
+        return showModalError('当前店铺已切换，请关闭弹窗后重新打开。');
+      }
+      if (modalCountryCode && countryCode !== modalCountryCode) {
+        return showModalError('当前站点已切换，请关闭弹窗后重新打开。');
+      }
       const body = {
         storeId,
         countryCode,
@@ -2170,11 +2550,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         competitorAsins,
         competitorLabels,
       };
-      if (modalMode === 'edit' && editingKb?.id) body.id = editingKb.id;
+      if (modalMode === 'edit' && editingKb?.id) {
+        body.id = editingKb.id;
+        // R3-P0-07: Strictly use the frozen settingsVersion captured when opening this modal (NEVER borrow newer settingsData version!)
+        if (editingKbVersion != null) body.settingsVersion = editingKbVersion;
+      }
       const res = await call('/ads-auth/kb/save', { method: 'POST', body });
       if (disposed) return;
-      selectedId = res.kb?.id ?? selectedId;
-      await reload();
+      // R3-P0-07: Hide & lock entire old KB detail pane BEFORE reloading /kb/list so a failed reload NEVER leaves A's header wired to C!
+      resetDetailForms({ hideContent: true });
+      const createdOrSavedId = res.kb?.id ?? null;
+      await reload({ preferKbId: createdOrSavedId });
       closeModal();
     } catch (e) {
       if (!disposed) showModalError(formatKbError(e));
@@ -2184,30 +2570,48 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
-  // Delete confirmation modal
+  // Delete confirmation modal (R4-P0-09: freeze target kbId + storeId + countryCode at open time)
   el('delete').addEventListener('click', () => {
     const kb = kbs.find(x => x.id === selectedId);
-    if (!kb) return;
+    if (!kb || detailReadyKbId !== kb.id) return;
+    deletingTarget = {
+      kbId: kb.id,
+      name: kb.name,
+      storeId: getStoreId(),
+      countryCode,
+    };
     el('delete-msg').textContent = `确定要删除知识库「${kb.name}」吗？`;
     el('delete-error').hidden = true;
     el('delete-modal').hidden = false;
   });
-  el('delete-cancel').addEventListener('click', () => { el('delete-modal').hidden = true; });
+  el('delete-cancel').addEventListener('click', closeDeleteModal);
   el('delete-confirm').addEventListener('click', async () => {
-    const kb = kbs.find(x => x.id === selectedId);
-    if (!kb) return;
+    const target = deletingTarget;
+    if (
+      !target
+      || target.storeId !== getStoreId()
+      || target.countryCode !== countryCode
+      || selectedId !== target.kbId
+      || !kbs.some(x => x.id === target.kbId)
+    ) {
+      closeDeleteModal();
+      return;
+    }
     el('delete-confirm').disabled = true;
     try {
-      await call(`/ads-auth/kb/${encodeURIComponent(kb.id)}/delete`, {
+      await call(`/ads-auth/kb/${encodeURIComponent(target.kbId)}/delete`, {
         method: 'POST',
-        body: { storeId: getStoreId(), countryCode },
+        body: { storeId: target.storeId, countryCode: target.countryCode },
       });
-      if (disposed) return;
-      el('delete-modal').hidden = true;
+      if (disposed || getStoreId() !== target.storeId || countryCode !== target.countryCode) {
+        closeDeleteModal();
+        return;
+      }
+      closeDeleteModal();
       selectedId = null;
       await reload();
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && deletingTarget?.kbId === target.kbId && getStoreId() === target.storeId && countryCode === target.countryCode) {
         el('delete-error').hidden = false;
         el('delete-error').textContent = formatKbError(e);
       }
@@ -2216,14 +2620,26 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
-  // Stage 4 Margin card event wiring
+  // Stage 4 Margin card event wiring (R4-P0-09: freeze asin + kbId + storeId + countryCode at open time)
   for (const k of ['price', 'cost', 'ship', 'fba', 'ref', 'other']) {
     el(`m-${k}`).addEventListener('input', updateMarginPreview);
   }
-  el('margin-close').addEventListener('click', () => { el('margin-modal').hidden = true; });
-  el('margin-cancel').addEventListener('click', () => { el('margin-modal').hidden = true; });
+  el('margin-close').addEventListener('click', closeMarginModal);
+  el('margin-cancel').addEventListener('click', closeMarginModal);
   el('margin-save').addEventListener('click', async () => {
-    if (!editingMarginAsin) return;
+    const ctx = editingMarginCtx;
+    const epochSnap = contextEpoch;
+    if (
+      !ctx
+      || !editingMarginAsin
+      || ctx.asin !== editingMarginAsin
+      || ctx.storeId !== getStoreId()
+      || ctx.countryCode !== countryCode
+      || selectedId !== ctx.kbId
+    ) {
+      closeMarginModal();
+      return;
+    }
     el('margin-save').disabled = true;
     el('margin-modal-error').hidden = true;
     try {
@@ -2231,9 +2647,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       await call('/ads-auth/kb/margins/save', {
         method: 'POST',
         body: {
-          storeId: getStoreId(),
-          countryCode,
-          asin: editingMarginAsin,
+          storeId: ctx.storeId,
+          countryCode: ctx.countryCode,
+          asin: ctx.asin,
           parentAsin: el('m-parent').value.trim() || null,
           sellingPrice: el('m-price').value.trim(),
           procurementCost: el('m-cost').value.trim(),
@@ -2244,12 +2660,21 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           totalOrders30d: ordersRaw === '' ? null : Number(ordersRaw),
         },
       });
-      if (disposed) return;
+      if (
+        disposed
+        || epochSnap !== contextEpoch
+        || getStoreId() !== ctx.storeId
+        || countryCode !== ctx.countryCode
+        || selectedId !== ctx.kbId
+      ) {
+        closeMarginModal();
+        return;
+      }
       await loadMargins();
       if (battleData) await loadBattle();
-      el('margin-modal').hidden = true;
+      closeMarginModal();
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && editingMarginCtx?.asin === ctx.asin && getStoreId() === ctx.storeId && countryCode === ctx.countryCode && selectedId === ctx.kbId) {
         el('margin-modal-error').hidden = false;
         el('margin-modal-error').textContent = formatKbError(e);
       }
@@ -2259,34 +2684,49 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   });
 
   el('targets-save').addEventListener('click', async () => {
-    if (!selectedId) return;
+    const storeIdSnap = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    // R2-P0-10 & R3-P0-07: Require margins loaded specifically for this store/country/KB AND use marginData's OWN settingsVersion (NEVER borrow from newer settingsData)!
+    if (!storeIdSnap || !kbIdSnap || detailReadyKbId !== kbIdSnap || !marginData || marginData._kbId !== kbIdSnap || marginData._storeId !== storeIdSnap || marginData._countryCode !== ccSnap) return;
+    const sv = marginData.settingsVersion ?? null;
+    if (!sv) {
+      el('margin-error').hidden = false;
+      el('margin-error').textContent = '配置版本尚未加载完成，请稍候 1 秒后再试。';
+      return;
+    }
     el('targets-save').disabled = true;
     el('margin-error').hidden = true;
     el('targets-status').textContent = '重算中…';
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/margin-targets`, {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/margin-targets`, {
         method: 'POST',
         body: {
-          storeId: getStoreId(),
-          countryCode,
+          storeId: storeIdSnap,
+          countryCode: ccSnap,
           targetNetMarginPct: el('target-net').value.trim() === '' ? null : Number(el('target-net').value),
           adOrderTargetProfitPct: el('target-ad').value.trim() === '' ? null : Number(el('target-ad').value),
+          settingsVersion: sv,
         },
       });
-      if (disposed) return;
-      marginData = res;
+      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      marginData = { ...res, _kbId: kbIdSnap, _storeId: storeIdSnap, _countryCode: ccSnap };
       renderMargins();
       if (battleData) loadBattle();
-      loadSettings();
+      // Preserve unsaved keyword-list drafts when refreshing settings after margin target update!
+      loadSettings({ preserveDrafts: true });
       el('targets-status').textContent = '已按新目标重算';
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && getStoreId() === storeIdSnap && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('margin-error').hidden = false;
         el('margin-error').textContent = formatKbError(e);
         el('targets-status').textContent = '';
       }
     } finally {
-      if (!disposed) el('targets-save').disabled = false;
+      if (!disposed && epochSnap === contextEpoch && getStoreId() === storeIdSnap && selectedId === kbIdSnap && countryCode === ccSnap && marginData && marginData._kbId === kbIdSnap) {
+        el('targets-save').disabled = false;
+      }
     }
   });
 
@@ -2336,51 +2776,69 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   });
 
   el('reverse-run').addEventListener('click', async () => {
-    if (!selectedId || reversing) return;
+    const storeIdSnap = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    if (!storeIdSnap || !kbIdSnap || detailReadyKbId !== kbIdSnap || reversing) return;
     reversing = true;
     el('reverse-run').disabled = true;
     el('battle-error').hidden = true;
     el('reverse-meta').textContent = '正在串行反查主推与竞品 ASIN（相邻请求间隔 3 秒，请稍候约 15–30 秒）…';
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/reverse-run`, {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/reverse-run`, {
         method: 'POST',
-        body: { storeId: getStoreId(), countryCode },
+        body: { storeId: storeIdSnap, countryCode: ccSnap },
         timeoutMs: 120000,
       });
-      if (disposed) return;
+      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       if (res?.battle) {
-        battleData = res.battle;
+        battleReqSeq += 1;
+        battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeIdSnap, _countryCode: ccSnap };
         renderBattle();
       } else {
         await loadBattle();
       }
-      // Refresh sidebar badge ("本周已更新")
-      const listRes = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(getStoreId())}&countryCode=${encodeURIComponent(countryCode)}`);
-      if (!disposed && listRes?.items) {
+      // Refresh sidebar badge ("本周已更新") with strict store/country guard
+      const listSeqSnap = listReqSeq;
+      const listRes = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(storeIdSnap)}&countryCode=${encodeURIComponent(ccSnap)}`);
+      if (!disposed && listSeqSnap === listReqSeq && getStoreId() === storeIdSnap && countryCode === ccSnap && listRes?.items) {
         kbs = listRes.items;
         currentWeek = listRes.currentWeek || currentWeek;
         renderSidebar();
       }
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && getStoreId() === storeIdSnap && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('battle-error').hidden = false;
         el('battle-error').textContent = formatKbError(e);
         if (battleData) renderBattle();
       }
     } finally {
       reversing = false;
-      if (!disposed) el('reverse-run').disabled = false;
+      if (!disposed && detailReadyKbId === selectedId) el('reverse-run').disabled = false;
     }
   });
 
   el('thresholds-save').addEventListener('click', () => {
-    if (!settingsData) return;
+    if (!settingsData || settingsData._kbId !== selectedId) return;
+    // R2-P0-02: Diff-only submit — ONLY send threshold keys whose input actually changed!
+    const prevOverrides = settingsData.overrides || {};
     const overrides = {};
     for (const def of settingsData.definitions || []) {
+      if (TRAFFIC_TIER_NUMERIC_KEYS.has(def.key)) continue;
       const input = root.querySelector(`[data-kb-threshold-input="${def.key}"]`);
-      if (!input) continue;
+      if (!input || input.disabled) continue;
       const raw = input.value.trim();
-      overrides[def.key] = raw === '' ? null : Number(raw);
+      const nextVal = raw === '' ? null : Number(raw);
+      const prevRaw = Object.hasOwn(prevOverrides, def.key) && prevOverrides[def.key] !== null && prevOverrides[def.key] !== ''
+        ? Number(prevOverrides[def.key]) : null;
+      if (nextVal !== prevRaw) {
+        overrides[def.key] = nextVal;
+      }
+    }
+    if (Object.keys(overrides).length === 0) {
+      el('settings-status').textContent = '阈值未发生变更。';
+      return;
     }
     saveKbThresholdOverrides(overrides);
   });
@@ -2431,9 +2889,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (res?.skipped) {
         if (statusEl) statusEl.textContent = '本站否词建议正在计算中，请稍候刷新「否词管理」查看。';
       } else {
-        const ins = Number(res?.inserted ?? 0);
-        const upd = Number(res?.updated ?? 0);
-        if (statusEl) statusEl.textContent = `已刷新本站否词建议（新增 ${ins} 条、更新 ${upd} 条），可前往「否词管理」直接验收！`;
+        const ins = Number(res?.insertedCount ?? res?.inserted ?? 0);
+        const upd = Number(res?.updatedCount ?? res?.updated ?? 0);
+        const cln = Number(res?.cleanedCount ?? res?.cleaned ?? 0);
+        if (res?.status === 'partial_stale') {
+          const staleList = Array.isArray(res?.staleKbAsins) && res.staleKbAsins.length ? `（跳过：${res.staleKbAsins.join('、')}）` : '';
+          if (statusEl) statusEl.textContent = `⚠️ 部分完成：计算期间部分知识库或阈值被更新，已安全跳过过期写入${staleList}（已处理新增 ${ins} 条、更新 ${upd} 条${cln > 0 ? `、清理 ${cln} 条` : ''}），请再点一次「立即刷新否词建议」补齐。`;
+        } else {
+          if (statusEl) statusEl.textContent = `已刷新本站否词建议（新增 ${ins} 条、更新 ${upd} 条${cln > 0 ? `、清理 ${cln} 条` : ''}），可前往「否词管理」直接验收！`;
+        }
       }
     } catch (e) {
       if (!disposed && statusEl) {
@@ -2484,16 +2948,31 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       btnAdd.disabled = true;
       btnAdd.textContent = '正在写入必否词根名单…';
       try {
-        const currentList = (settingsData?.blocklistKeywords || sync?.existingBlocklist || []);
+        const currentList = (kbId === selectedId && settingsData?._kbId === kbId && settingsData?.blocklistKeywords)
+          ? settingsData.blocklistKeywords
+          : (sync?.existingBlocklist || []);
         const merged = [...new Set([...currentList, ...newKws])];
+        const ccSnap = countryCode;
+        const sv = (kbId === selectedId && settingsData?._kbId === kbId) ? settingsData?.settingsVersion : null;
+        if (!sv) {
+          el('profile-error').hidden = false;
+          el('profile-error').textContent = '知识库配置版本尚未加载完成，请稍候再试。';
+          btnAdd.disabled = false;
+          btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
+          return;
+        }
         const saveRes = await call(`/ads-auth/kb/${encodeURIComponent(kbId)}/keyword-lists`, {
           method: 'POST',
-          body: { storeId, countryCode, blocklistKeywords: merged },
+          body: {
+            storeId,
+            countryCode: ccSnap,
+            blocklistKeywords: merged,
+            settingsVersion: sv,
+          },
         });
         if (disposed) return;
-        if (kbId === selectedId && saveRes?.settings) {
-          settingsData = saveRes.settings;
-          renderSettings();
+        if (kbId === selectedId && ccSnap === countryCode && saveRes?.settings) {
+          applySettingsSafely(saveRes.settings, kbId, ccSnap, { fromMutation: true, preserveDrafts: true });
         }
         bar.classList.add('is-done');
         bar.replaceChildren();
@@ -2502,7 +2981,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         const btnNow = document.createElement('button');
         btnNow.type = 'button';
         btnNow.className = 'ads-button';
-        btnNow.textContent = '立即刷新否词建议';
+        btnNow.textContent = '立即刷新否词建议（可能消耗 AI 额度）';
+        btnNow.title = '走站点原有生成流重算否词建议，可能消耗 AI 额度';
         btnNow.addEventListener('click', () => triggerNegativeRefresh(doneMsg, btnNow));
         bar.append(doneMsg, btnNow);
       } catch (e) {
@@ -2528,7 +3008,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   el('profile-manual-save').addEventListener('click', async () => {
     const storeId = getStoreId();
-    if (!storeId || !selectedProfileAsin || profileBusy) return;
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const asinSnap = selectedProfileAsin;
+    const epochSnap = contextEpoch;
+    if (!storeId || !kbIdSnap || detailReadyKbId !== kbIdSnap || !asinSnap || !profileLoaded || profileBusy) return;
     profileBusy = true;
     el('profile-error').hidden = true;
     el('profile-manual-save').disabled = true;
@@ -2539,12 +3023,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         method: 'POST',
         body: {
           storeId,
-          countryCode,
-          asin: selectedProfileAsin,
+          countryCode: ccSnap,
+          kbId: kbIdSnap,
+          asin: asinSnap,
           manualNotes: el('profile-manual').value,
         },
       });
-      if (disposed) return;
+      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       if (res?.profile) profileMap.set(res.profile.asin, res.profile);
       renderProductProfile();
       const newCount = res?.blocklistSync?.newKeywords?.length || 0;
@@ -2553,14 +3038,14 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         : '已保存（最高优先级，自动建档永不覆盖）';
       renderBlocklistSyncBar(res?.blocklistSync || null);
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('profile-error').hidden = false;
         el('profile-error').textContent = formatKbError(e);
         el('profile-manual-status').textContent = '';
       }
     } finally {
-      profileBusy = false;
-      if (!disposed) renderProductProfile();
+      if (epochSnap === contextEpoch) profileBusy = false;
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) renderProductProfile();
     }
   });
 
@@ -2570,37 +3055,42 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   el('lists-save').addEventListener('click', async () => {
     const storeId = getStoreId();
-    if (!storeId || !selectedId) return;
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !settingsData.settingsVersion) return;
     el('lists-save').disabled = true;
     el('settings-error').hidden = true;
     el('lists-status').textContent = '正在保存三份名单并重算…';
     try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(selectedId)}/keyword-lists`, {
+      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/keyword-lists`, {
         method: 'POST',
         body: {
           storeId,
-          countryCode,
+          countryCode: ccSnap,
           manualCoreKeywords: el('manual-core').value,
           allowlistKeywords: el('allowlist').value,
           blocklistKeywords: el('blocklist').value,
+          settingsVersion: settingsData.settingsVersion,
         },
       });
-      if (disposed) return;
-      settingsData = res.settings;
-      if (res.battle) { battleData = res.battle; renderBattle(); }
-      renderSettings();
+      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      applySettingsSafely(res.settings, kbIdSnap, ccSnap, { fromMutation: true, preserveDrafts: true, clearListDrafts: true });
+      if (res.battle) { battleReqSeq += 1; battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderBattle(); }
       const mcCount = (res.settings?.manualCoreKeywords || []).length;
       const alCount = (res.settings?.allowlistKeywords || []).length;
       const blCount = (res.settings?.blocklistKeywords || []).length;
       el('lists-status').textContent = `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个、必否词根 ${blCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}；可点「立即刷新否词建议」马上生效`;
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('settings-error').hidden = false;
         el('settings-error').textContent = formatKbError(e);
         el('lists-status').textContent = '';
       }
     } finally {
-      if (!disposed) el('lists-save').disabled = false;
+      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
+        el('lists-save').disabled = false;
+      }
     }
   });
 
@@ -2609,6 +3099,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     resetForStore,
     destroy() {
       disposed = true;
+      negLearningCard.destroy();
       root.replaceChildren();
     },
   };

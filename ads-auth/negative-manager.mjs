@@ -1249,6 +1249,25 @@ export function mountNegativeManager(root, {
       if (row.evidence.allowlistBadge) {
         relWrap.appendChild(makeBadge('放行名单', 'pw-badge-money', row.evidence.allowlistNote || '命中放行名单'));
       }
+      if (row.evidence.thresholdSource === 'traffic_tier' && row.evidence.appliedMinClicks) {
+        const tierLabel = row.evidence.trafficTier === 'high'
+          ? '🔥 高流量词'
+          : (row.evidence.trafficTier === 'mid' ? '📊 普通词' : '🌱 长尾词');
+        const trNote = row.evidence.estKeywordTraffic != null
+          ? `西柚周流量 ${row.evidence.estKeywordTraffic}（${row.evidence.trafficWeekStart || '最新周'}）`
+          : '西柚有效反查范围内未上榜，走长尾档';
+        relWrap.appendChild(makeBadge(
+          `${tierLabel} · ${row.evidence.appliedMinClicks} 次触发`,
+          'pw-badge-muted',
+          trNote,
+        ));
+      } else if (row.evidence.thresholdSource === 'fallback' && row.evidence.appliedMinClicks) {
+        relWrap.appendChild(makeBadge(
+          `流量数据不足 · 沿用 ${row.evidence.appliedMinClicks} 次门槛`,
+          'pw-badge-warn',
+          '西柚词流量过期或截断未补全，自动回退该单品现行有效门槛',
+        ));
+      }
       if (!row.product?.hasProfile) {
         relWrap.appendChild(makeBadge('⚠️ 未建档', 'pw-badge-warn', '该 ASIN 尚未生成产品理解档案'));
       }
@@ -1564,10 +1583,17 @@ export function mountNegativeManager(root, {
       if (res?.skipped) {
         showFlash('本站否词建议正在后台计算中，已刷新当前列表，请稍候再点「刷新」查看。');
       } else {
-        const ins = Number(res?.inserted ?? 0);
-        const upd = Number(res?.updated ?? 0);
-        const cln = Number(res?.cleaned ?? 0);
-        showFlash(`已按最新阈值重算本站否词建议（新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条）。`);
+        const ins = Number(res?.insertedCount ?? res?.inserted ?? 0);
+        const upd = Number(res?.updatedCount ?? res?.updated ?? 0);
+        const cln = Number(res?.cleanedCount ?? res?.cleaned ?? 0);
+        if (res?.status === 'partial_stale') {
+          const staleList = Array.isArray(res?.staleKbAsins) && res.staleKbAsins.length
+            ? `（跳过：${res.staleKbAsins.join('、')}）`
+            : '';
+          showFlash(`⚠️ 部分完成：计算期间部分知识库或阈值已更新，已安全跳过过期写入${staleList}（已处理新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条），请再点一次「按最新阈值重算」补齐。`);
+        } else {
+          showFlash(`已按最新阈值重算本站否词建议（新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条）。`);
+        }
       }
     } catch (e) {
       showFlash(`重算否词建议失败：${e?.message || e?.code || '请稍后重试'}`);
