@@ -1,6 +1,6 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261225-req011-created';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261228-req011-cur';
 import { createCampaignLink } from './campaign-link.mjs';
-import { SITES, normalizeSiteCode } from './sites.mjs?v=20261216-eu-s1';
+import { SITES } from './sites.mjs?v=20261216-eu-s1';
 
 const STATE_LABEL = Object.freeze({
   ENABLED: '投放中',
@@ -71,8 +71,79 @@ const CREATED_SCOPE_LABEL = Object.freeze({
   ad_group: '广告组',
 });
 
+const KNOWN_SITE_BY_CODE = new Map(SITES.map(s => [s.code, s]));
+const KNOWN_CURRENCY_SYMBOLS = Object.freeze({
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  CAD: 'CA$',
+  MXN: 'MX$',
+  JPY: '¥',
+});
+
+function normalizeRawCountry(raw) {
+  if (raw == null) return 'US';
+  const s = String(raw).trim().toUpperCase();
+  if (!s) return 'US';
+  return s === 'GB' ? 'UK' : s;
+}
+
+function normalizeKnownSite(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toUpperCase();
+  if (!s) return null;
+  const code = s === 'GB' ? 'UK' : s;
+  return KNOWN_SITE_BY_CODE.has(code) ? code : null;
+}
+
+function normalizeCurrencyCode(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(s) ? s : null;
+}
+
+function resolveCurrencyContext({ responseCurrency = null, responseCountry = null, expectedCountry = null } = {}) {
+  const rawExpCountry = expectedCountry != null ? String(expectedCountry).trim().toUpperCase() : '';
+  const normExpCountry = rawExpCountry === 'GB' ? 'UK' : rawExpCountry;
+  const rawResCountry = responseCountry != null ? String(responseCountry).trim().toUpperCase() : '';
+  const normResCountry = rawResCountry === 'GB' ? 'UK' : rawResCountry;
+  const expSite = normalizeKnownSite(normExpCountry);
+  const resSite = normalizeKnownSite(normResCountry);
+  const resCur = normalizeCurrencyCode(responseCurrency);
+  const rawResCur = responseCurrency != null ? String(responseCurrency).trim().toUpperCase() : '';
+
+  if (normExpCountry && normResCountry && normResCountry !== normExpCountry) {
+    return { code: null, prefix: '', symbol: null, conflict: true, reason: `期望站点 ${normExpCountry}，响应站点 ${normResCountry}` };
+  }
+
+  const effectiveSite = resSite || expSite;
+  const expectedCurForSite = effectiveSite ? KNOWN_SITE_BY_CODE.get(effectiveSite).currency : null;
+  if (expectedCurForSite && rawResCur) {
+    if (!resCur || resCur !== expectedCurForSite) {
+      return { code: null, prefix: '', symbol: null, conflict: true, reason: `站点 ${effectiveSite} 期望币种 ${expectedCurForSite}，响应币种 ${rawResCur}` };
+    }
+  }
+
+  if (rawResCur && !resCur) {
+    return { code: null, prefix: '', symbol: null, conflict: true, reason: `无效币种代码 ${rawResCur}` };
+  }
+
+  const code = resCur || expectedCurForSite || null;
+  if (!code) {
+    return { code: null, prefix: '', symbol: null, conflict: false, reason: 'missing_currency' };
+  }
+  const knownSym = KNOWN_CURRENCY_SYMBOLS[code] ?? null;
+  return { code, prefix: knownSym ?? `${code} `, symbol: knownSym, conflict: false, reason: null };
+}
+
 const intFmt = v => (v === null || v === undefined ? '—' : Number(v).toLocaleString('zh-CN'));
-const moneyFmt = (v, symbol = '$') => (v === null || v === undefined ? '—' : `${symbol}${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const moneyFmt = (v, curCtx = null) => {
+  if (v === null || v === undefined || v === '') return '—';
+  const num = Number(v);
+  if (!Number.isFinite(num)) return '—';
+  if (!curCtx || curCtx.conflict || !curCtx.prefix) return '—';
+  return `${curCtx.prefix}${num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
 const pctFmt = v => (v === null || v === undefined ? '—' : `${(Number(v) * 100).toFixed(2)}%`);
 const syncFmt = iso => {
   if (!iso) return { text: '未同步', stale: true };
@@ -182,18 +253,18 @@ function makeStateWithSync(state, syncedAt) {
   return box;
 }
 
-function metricCols() {
+function metricCols(curCtx = null) {
   return [
     { key: 'impressions', label: '曝光', width: 92, numeric: true, sort: 'impressions', render: r => intFmt(r.impressions), total: t => intFmt(t.impressions) },
     { key: 'clicks', label: '点击', width: 78, numeric: true, sort: 'clicks', render: r => intFmt(r.clicks), total: t => intFmt(t.clicks) },
     { key: 'ctr', label: 'CTR', width: 78, numeric: true, sort: 'ctr', render: r => pctFmt(r.ctr), total: t => pctFmt(t.ctr) },
-    { key: 'cost', label: '花费', width: 96, numeric: true, sort: 'cost', render: r => moneyFmt(r.cost), total: t => moneyFmt(t.cost) },
-    { key: 'cpc', label: 'CPC', width: 82, numeric: true, sort: 'cpc', render: r => moneyFmt(r.cpc), total: t => moneyFmt(t.cpc) },
+    { key: 'cost', label: '花费', width: 96, numeric: true, sort: 'cost', render: r => moneyFmt(r.cost, curCtx), total: t => moneyFmt(t.cost, curCtx) },
+    { key: 'cpc', label: 'CPC', width: 82, numeric: true, sort: 'cpc', render: r => moneyFmt(r.cpc, curCtx), total: t => moneyFmt(t.cpc, curCtx) },
     { key: 'purchases7d', label: '订单', width: 74, numeric: true, sort: 'purchases7d', render: r => intFmt(r.purchases7d), total: t => intFmt(t.purchases7d) },
     { key: 'cvr', label: 'CVR', width: 78, numeric: true, sort: 'cvr', render: r => pctFmt(r.cvr), total: t => pctFmt(t.cvr) },
-    { key: 'sales7d', label: '销售额', width: 102, numeric: true, sort: 'sales7d', render: r => moneyFmt(r.sales7d), total: t => moneyFmt(t.sales7d) },
+    { key: 'sales7d', label: '销售额', width: 102, numeric: true, sort: 'sales7d', render: r => moneyFmt(r.sales7d, curCtx), total: t => moneyFmt(t.sales7d, curCtx) },
     { key: 'acos', label: 'ACoS', width: 82, numeric: true, sort: 'acos', render: r => pctFmt(r.acos), total: t => pctFmt(t.acos) },
-    { key: 'cpa', label: 'CPA', width: 86, numeric: true, sort: 'cpa', render: r => moneyFmt(r.cpa), total: t => moneyFmt(t.cpa) },
+    { key: 'cpa', label: 'CPA', width: 86, numeric: true, sort: 'cpa', render: r => moneyFmt(r.cpa, curCtx), total: t => moneyFmt(t.cpa, curCtx) },
   ];
 }
 
@@ -352,12 +423,18 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   }
   let stEmbedded = null;
   let reqSeq = 0;
+  let freshnessSeq = 0;
+  let expandEpoch = 0;
+  let expandReqSeq = 0;
+  let renderedListSeq = 0;
+  let renderedProfileId = '';
+  let renderedCurrencyCode = '';
   let expandedProducts = new Map();
   let lastData = null;
 
   // Committed query state (filters only apply after clicking "查询" or drill-down/sort/page)
   const queryState = {
-    countryCode: 'US',
+    countryCode: typeof getCountryCode === 'function' ? normalizeRawCountry(getCountryCode()) : 'US',
     preset: '7d',
     startDate: '',
     endDate: '',
@@ -385,7 +462,54 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   let lastResolvedCreatedRange = null;
 
   function activeTimezone() {
-    return lastData?.marketplace?.timezone || SITE_TZ[queryState.countryCode] || 'America/Los_Angeles';
+    const matched = lastData?.marketplace && normalizeKnownSite(lastData.marketplace.countryCode) === normalizeKnownSite(queryState.countryCode);
+    return (matched ? lastData.marketplace.timezone : null) || SITE_TZ[queryState.countryCode] || 'America/Los_Angeles';
+  }
+
+  function currentDateScopeKey() {
+    return queryState.preset === 'custom'
+      ? `custom:${queryState.startDate || ''}|${queryState.endDate || ''}`
+      : queryState.preset;
+  }
+
+  function productExpandKey(asin, listSeq = renderedListSeq, profileId = renderedProfileId) {
+    return `${getStoreId() || ''}|${queryState.countryCode}|${profileId || ''}|${listSeq}|${currentDateScopeKey()}|${String(asin || '')}`;
+  }
+
+  function invalidateProductExpands() {
+    expandEpoch += 1;
+    expandedProducts.clear();
+  }
+
+  function clearTableDisplay(metaText = '') {
+    lastData = null;
+    renderedListSeq = 0;
+    renderedProfileId = '';
+    renderedCurrencyCode = '';
+    const tbody = el('tbody');
+    if (tbody) tbody.replaceChildren();
+    if (el('page-info')) el('page-info').textContent = '—';
+    if (el('prev')) el('prev').disabled = true;
+    if (el('next')) el('next').disabled = true;
+    if (el('today-warn')) el('today-warn').hidden = true;
+    if (metaText && el('meta')) el('meta').textContent = metaText;
+  }
+
+  function invalidateSiteContext({ clearDom = true, metaText = '正在切换站点…' } = {}) {
+    reqSeq += 1;
+    freshnessSeq += 1;
+    invalidateProductExpands();
+    clearCreatedFilter();
+    queryState.createdScope = 'campaign';
+    queryState.portfolioId = null;
+    queryState.portfolioName = '';
+    queryState.campaignId = null;
+    queryState.campaignName = '';
+    queryState.adGroupId = null;
+    queryState.adGroupName = '';
+    queryState.page = 1;
+    if (clearDom) clearTableDisplay(metaText);
+    else lastData = null;
   }
 
   function isCreatedFilterAppliedOnTab(tab, scope) {
@@ -410,7 +534,16 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   }
 
   function syncFormFromState() {
-    el('country').value = queryState.countryCode;
+    const countrySel = el('country');
+    for (const opt of countrySel.querySelectorAll('option[data-unknown-site]')) opt.remove();
+    if (!KNOWN_SITE_BY_CODE.has(queryState.countryCode)) {
+      const opt = document.createElement('option');
+      opt.value = queryState.countryCode;
+      opt.textContent = `${queryState.countryCode}（未知站点）`;
+      opt.dataset.unknownSite = '1';
+      countrySel.append(opt);
+    }
+    countrySel.value = queryState.countryCode;
     el('preset').value = queryState.preset;
     el('start').value = queryState.startDate;
     el('end').value = queryState.endDate;
@@ -432,7 +565,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   }
 
   function readFormIntoState() {
-    queryState.countryCode = el('country').value;
+    queryState.countryCode = normalizeRawCountry(el('country').value);
     queryState.preset = el('preset').value;
     queryState.startDate = el('start').value;
     queryState.endDate = el('end').value;
@@ -549,13 +682,30 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     });
   }
 
-  function columnsForTab(tab) {
-    const metrics = metricCols();
+  function columnsForTab(tab, curCtx = null) {
+    const metrics = metricCols(curCtx);
     if (tab === 'portfolios') {
       return [
         { key: 'name', label: '组合名称', width: 250, sort: 'name', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.name; s.textContent = r.name; return s; }, total: t => `合计（共 ${intFmt(t.total)} 个组合）` },
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
-        { key: 'budget', label: '预算策略', width: 120, render: r => r.budgetAmount != null ? moneyFmt(r.budgetAmount) : (r.budgetPolicy === 'NO_CAP' ? '无上限' : (r.budgetPolicy || '—')), total: () => '' },
+        { key: 'budget', label: '预算策略', width: 120, render: r => {
+          if (r.budgetAmount == null) return r.budgetPolicy === 'NO_CAP' ? '无上限' : (r.budgetPolicy || '—');
+          const rawRowCur = r.currencyCode != null ? String(r.currencyCode).trim() : '';
+          const rowCurCtx = rawRowCur
+            ? resolveCurrencyContext({ responseCurrency: rawRowCur, expectedCountry: queryState.countryCode })
+            : curCtx;
+          const rowCurMismatch = Boolean(rawRowCur && curCtx?.code && rowCurCtx?.code && rowCurCtx.code !== curCtx.code);
+          if (!rowCurCtx || rowCurCtx.conflict || rowCurMismatch) {
+            const s = document.createElement('span');
+            s.className = 'am-sync-ts am-sync-stale';
+            s.textContent = '—（币种异常）';
+            s.title = rowCurCtx?.conflict
+              ? `币种异常：${rowCurCtx.reason}`
+              : `组合预算币种与主表不一致（期望 ${curCtx?.code || '—'}，返回 ${rowCurCtx?.code || rawRowCur}）`;
+            return s;
+          }
+          return moneyFmt(r.budgetAmount, rowCurCtx);
+        }, total: () => '' },
         { key: 'campaignCount', label: '活动数', width: 84, numeric: true, sort: 'campaignCount', render: r => makeDrillButton(intFmt(r.campaignCount), () => drillTo('campaigns', { portfolioId: r.portfolioId, portfolioName: r.name })), total: () => '' },
         ...metrics,
       ];
@@ -566,7 +716,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
         { key: 'amazonCreatedAt', label: '创建时间', width: 132, sort: 'amazonCreatedAt', render: r => makeCreatedCell(r.amazonCreatedAt, activeTimezone()), total: () => '' },
         { key: 'portfolioName', label: '所属组合', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.portfolioName || ''; s.textContent = r.portfolioName || '—'; return s; }, total: () => '' },
-        { key: 'dailyBudget', label: '每日预算', width: 96, numeric: true, sort: 'dailyBudget', render: r => moneyFmt(r.dailyBudget), total: () => '' },
+        { key: 'dailyBudget', label: '每日预算', width: 96, numeric: true, sort: 'dailyBudget', render: r => moneyFmt(r.dailyBudget, curCtx), total: () => '' },
         { key: 'biddingStrategy', label: '竞价策略', width: 136, render: r => STRATEGY_LABEL[r.biddingStrategy] ?? (r.biddingStrategy || '—'), total: () => '' },
         { key: 'adGroupCount', label: '广告组数', width: 86, numeric: true, sort: 'adGroupCount', render: r => makeDrillButton(intFmt(r.adGroupCount), () => drillTo('ad-groups', { campaignId: r.campaignId, campaignName: r.name, adGroupId: null, adGroupName: '' })), total: () => '' },
         ...metrics,
@@ -578,7 +728,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
         { key: 'amazonCreatedAt', label: '创建时间', width: 132, sort: 'amazonCreatedAt', render: r => makeCreatedCell(r.amazonCreatedAt, activeTimezone()), total: () => '' },
         { key: 'campaignName', label: '所属活动', width: 220, render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
-        { key: 'defaultBid', label: '默认竞价', width: 90, numeric: true, sort: 'defaultBid', render: r => moneyFmt(r.defaultBid), total: () => '' },
+        { key: 'defaultBid', label: '默认竞价', width: 90, numeric: true, sort: 'defaultBid', render: r => moneyFmt(r.defaultBid, curCtx), total: () => '' },
         { key: 'asins', label: '推广 ASIN', width: 140, render: r => { const s = document.createElement('span'); s.className = 'st-asin-list am-ellipsis'; s.textContent = r.asins?.length ? r.asins.join(', ') : '—'; s.title = s.textContent; return s; }, total: () => '' },
         { key: 'targetCount', label: '投放数', width: 80, numeric: true, sort: 'targetCount', render: r => makeDrillButton(intFmt(r.targetCount), () => drillTo('targets', { campaignId: r.campaignId, campaignName: r.campaignName, adGroupId: r.adGroupId, adGroupName: r.name })), total: () => '' },
         ...metrics,
@@ -598,7 +748,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         { key: 'displayText', label: '投放词 / 定向', width: 230, sort: 'displayText', render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.displayText; s.textContent = r.displayText; return s; }, total: t => `合计（共 ${intFmt(t.total)} 条投放）` },
         { key: 'targetKind', label: '类型 / 匹配', width: 112, sort: 'targetKind', render: r => r.targetKind === 'keyword' ? `投放词 · ${MATCH_LABEL[r.matchType] ?? r.matchType}` : `定向 · ${r.expressionType || 'MANUAL'}`, total: () => '' },
         { key: 'state', label: '状态 / 同步时间', width: 150, sort: 'state', render: r => makeStateWithSync(r.state, r.syncedAt), total: () => '' },
-        { key: 'bid', label: '当前竞价', width: 105, numeric: true, sort: 'bid', render: r => { const box = document.createElement('div'); box.className = 'am-cell-stack am-cell-right'; const v = document.createElement('span'); v.textContent = moneyFmt(r.effectiveBid); box.append(v); if (r.bid == null && r.defaultBid != null) { const sub = document.createElement('span'); sub.className = 'am-sync-ts'; sub.textContent = '继承默认'; box.append(sub); } return box; }, total: () => '' },
+        { key: 'bid', label: '当前竞价', width: 105, numeric: true, sort: 'bid', render: r => { const box = document.createElement('div'); box.className = 'am-cell-stack am-cell-right'; const v = document.createElement('span'); v.textContent = moneyFmt(r.effectiveBid, curCtx); box.append(v); if (r.bid == null && r.defaultBid != null) { const sub = document.createElement('span'); sub.className = 'am-sync-ts'; sub.textContent = '继承默认'; box.append(sub); } return box; }, total: () => '' },
         { key: 'campaignName', label: '所属活动', width: 210, render: r => makeCampaignNameNode(r.campaignId, r.campaignName), total: () => '' },
         { key: 'adGroupName', label: '所属广告组', width: 180, render: r => { const s = document.createElement('span'); s.className = 'am-ellipsis'; s.title = r.adGroupName || ''; s.textContent = r.adGroupName || '—'; return s; }, total: () => '' },
         ...metrics,
@@ -621,7 +771,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         btn.type = 'button';
         btn.className = 'st-expand-btn am-product-btn';
         btn.dataset.amExpandAsin = r.asin;
-        const expanded = expandedProducts.has(r.asin);
+        const expanded = expandedProducts.has(productExpandKey(r.asin));
         const arrow = document.createElement('span');
         arrow.className = 'st-arrow';
         arrow.textContent = expanded ? '▾' : '▸';
@@ -649,34 +799,126 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   }
 
   async function toggleProductExpand(asin) {
-    if (expandedProducts.has(asin)) {
-      expandedProducts.delete(asin);
-      if (lastData) renderTable(lastData);
+    if (!lastData || renderedListSeq !== reqSeq) return;
+    const storeId = getStoreId();
+    const cc = queryState.countryCode;
+    const dateKey = currentDateScopeKey();
+    const listSeq = renderedListSeq;
+    const parentProfileId = renderedProfileId;
+    const parentCurrencyCode = renderedCurrencyCode;
+    const key = productExpandKey(asin, listSeq, parentProfileId);
+    if (expandedProducts.has(key)) {
+      expandedProducts.delete(key);
+      if (lastData && renderedListSeq === listSeq) renderTable(lastData, listSeq);
       return;
     }
-    expandedProducts.set(asin, { loading: true, campaigns: [] });
-    if (lastData) renderTable(lastData);
+    const epoch = expandEpoch;
+    const myReqId = ++expandReqSeq;
+    expandedProducts.set(key, { loading: true, reqId: myReqId, listSeq, profileId: parentProfileId, campaigns: [], curCtx: null, error: null });
+    if (lastData && renderedListSeq === listSeq) renderTable(lastData, listSeq);
     try {
-      const storeId = getStoreId();
       const qs = new URLSearchParams({
         storeId,
-        countryCode: queryState.countryCode,
+        countryCode: cc,
         asin,
         preset: queryState.preset,
         ...(queryState.preset === 'custom' && queryState.startDate ? { startDate: queryState.startDate } : {}),
         ...(queryState.preset === 'custom' && queryState.endDate ? { endDate: queryState.endDate } : {}),
       });
       const res = await call(`/ads-auth/manage/products/breakdown?${qs}`);
-      expandedProducts.set(asin, { loading: false, campaigns: res.campaigns ?? [] });
+      const curEntry = expandedProducts.get(key);
+      if (
+        epoch !== expandEpoch
+        || listSeq !== reqSeq
+        || listSeq !== renderedListSeq
+        || parentProfileId !== renderedProfileId
+        || parentCurrencyCode !== renderedCurrencyCode
+        || getStoreId() !== storeId
+        || queryState.countryCode !== cc
+        || currentDateScopeKey() !== dateKey
+        || !curEntry
+        || curEntry.reqId !== myReqId
+      ) {
+        return;
+      }
+      const campaigns = Array.isArray(res.campaigns) ? res.campaigns : [];
+      const mp = res.marketplace && typeof res.marketplace === 'object' ? res.marketplace : null;
+      const mpCountry = mp?.countryCode != null ? String(mp.countryCode).trim() : '';
+      const mpCurrency = mp?.currencyCode != null ? String(mp.currencyCode).trim() : '';
+      const mpProfileId = mp?.profileId != null ? String(mp.profileId).trim() : '';
+      const mpHasAnyKey = Boolean(mp && Object.keys(mp).length > 0);
+      const mpIncomplete = !mp || !mpCountry || !mpCurrency || !mpProfileId;
+      const bCurCtx = resolveCurrencyContext({
+        responseCurrency: mpCurrency || null,
+        responseCountry: mpCountry || null,
+        expectedCountry: cc,
+      });
+      const profileMismatch = Boolean(parentProfileId && mpProfileId && mpProfileId !== parentProfileId);
+      const currencyMismatch = Boolean(parentCurrencyCode && bCurCtx.code && bCurCtx.code !== parentCurrencyCode);
+      const missingMpWithRows = campaigns.length > 0 && mpIncomplete;
+      const emptyObjMp = Boolean(mp && !mpHasAnyKey);
+      const errMsg = bCurCtx.conflict
+        ? `数据归属异常（${bCurCtx.reason}），已停止显示金额`
+        : profileMismatch
+          ? `展开明细广告账户与主表不一致（期望 ${parentProfileId}，返回 ${mpProfileId}），已停止显示金额`
+          : currencyMismatch
+            ? `展开明细币种与主表不一致（主表 ${parentCurrencyCode}，明细 ${bCurCtx.code}），已停止显示金额`
+            : (missingMpWithRows || emptyObjMp)
+              ? '响应缺少完整站点/账户归属信息，已停止显示金额'
+              : null;
+      expandedProducts.set(key, {
+        loading: false,
+        reqId: myReqId,
+        listSeq,
+        profileId: parentProfileId,
+        campaigns: errMsg ? [] : campaigns,
+        curCtx: bCurCtx,
+        error: errMsg,
+      });
     } catch (e) {
-      expandedProducts.set(asin, { loading: false, error: e.code || e.message || 'LOAD_FAILED', campaigns: [] });
+      const curEntry = expandedProducts.get(key);
+      if (
+        epoch !== expandEpoch
+        || listSeq !== reqSeq
+        || listSeq !== renderedListSeq
+        || parentProfileId !== renderedProfileId
+        || getStoreId() !== storeId
+        || queryState.countryCode !== cc
+        || currentDateScopeKey() !== dateKey
+        || !curEntry
+        || curEntry.reqId !== myReqId
+      ) {
+        return;
+      }
+      expandedProducts.set(key, { loading: false, reqId: myReqId, listSeq, profileId: parentProfileId, error: e.code || e.message || 'LOAD_FAILED', campaigns: [], curCtx: null });
     }
-    if (lastData && activeSubTab === 'products') renderTable(lastData);
+    if (lastData && activeSubTab === 'products' && renderedListSeq === listSeq) renderTable(lastData, listSeq);
   }
 
-  function renderTable(data) {
-    lastData = data;
-    const cols = columnsForTab(activeSubTab);
+  function renderTable(data, listSeq = reqSeq) {
+    const mp = data.marketplace && typeof data.marketplace === 'object' ? data.marketplace : null;
+    const mpCountry = mp?.countryCode != null ? String(mp.countryCode).trim() : '';
+    const mpCurrency = mp?.currencyCode != null ? String(mp.currencyCode).trim() : '';
+    const mpProfileId = mp?.profileId != null ? String(mp.profileId).trim() : '';
+    const hasRows = Array.isArray(data.rows) && data.rows.length > 0;
+    const hasNonZeroTotals = Number(data.pagination?.total ?? 0) > 0
+      || ['cost', 'sales7d', 'cpc', 'cpa'].some(k => data.totals?.[k] != null && Number(data.totals[k]) !== 0);
+    const mpEmptyObj = Boolean(mp && Object.keys(mp).length === 0);
+    const mpIncomplete = !mp || !mpCountry || !mpCurrency || !mpProfileId;
+    const mpIncompleteWithData = (hasRows || hasNonZeroTotals) && mpIncomplete;
+    const rawCurCtx = resolveCurrencyContext({
+      responseCurrency: mpCurrency || null,
+      responseCountry: mpCountry || null,
+      expectedCountry: queryState.countryCode,
+    });
+    const curCtx = (mpIncompleteWithData || mpEmptyObj)
+      ? { code: null, prefix: '', symbol: null, conflict: true, reason: '响应缺少完整站点/账户归属信息' }
+      : rawCurCtx;
+    lastData = curCtx.conflict ? null : data;
+    renderedListSeq = curCtx.conflict ? 0 : listSeq;
+    renderedProfileId = curCtx.conflict ? '' : mpProfileId;
+    renderedCurrencyCode = curCtx.conflict ? '' : (curCtx.code || '');
+    const cols = columnsForTab(activeSubTab, curCtx);
     const colgroup = el('colgroup');
     const thead = el('thead');
     const tbody = el('tbody');
@@ -719,24 +961,43 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('table').style.width = `${totalWidth}px`;
     thead.append(headTr);
 
-    // Totals row fixed at the very top of tbody
-    const totalsCtx = { ...(data.totals ?? {}), total: data.pagination?.total ?? 0 };
-    const totTr = document.createElement('tr');
-    totTr.className = 'am-totals-row';
-    for (const col of cols) {
+    if (curCtx.conflict) {
+      lastData = null;
+      const tr = document.createElement('tr');
       const td = document.createElement('td');
-      if (col.numeric) td.className = 'ads-number';
-      td.textContent = col.total ? col.total(totalsCtx) : '';
-      totTr.append(td);
+      td.colSpan = cols.length;
+      td.className = 'am-empty';
+      td.textContent = `⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示该批金额。`;
+      tr.append(td);
+      tbody.append(tr);
+      el('page-info').textContent = '数据归属异常';
+      el('prev').disabled = true;
+      el('next').disabled = true;
+      el('today-warn').hidden = true;
+      el('meta').textContent = `⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示金额。`;
+      return;
     }
-    tbody.append(totTr);
+
+    // Totals row fixed at the very top of tbody (only when bound marketplace exists)
+    if (mp) {
+      const totalsCtx = { ...(data.totals ?? {}), total: data.pagination?.total ?? 0 };
+      const totTr = document.createElement('tr');
+      totTr.className = 'am-totals-row';
+      for (const col of cols) {
+        const td = document.createElement('td');
+        if (col.numeric) td.className = 'ads-number';
+        td.textContent = col.total ? col.total(totalsCtx) : '';
+        totTr.append(td);
+      }
+      tbody.append(totTr);
+    }
 
     if (!data.rows?.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = cols.length;
       td.className = 'am-empty';
-      td.textContent = '当前筛选条件下暂无数据。';
+      td.textContent = mp ? '当前筛选条件下暂无数据。' : '当前站点尚未绑定广告账户，暂无数据。';
       tr.append(td);
       tbody.append(tr);
     } else {
@@ -752,12 +1013,16 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         }
         tbody.append(tr);
 
-        if (activeSubTab === 'products' && expandedProducts.has(row.asin)) {
+        const expandKey = productExpandKey(row.asin, renderedListSeq, renderedProfileId);
+        if (activeSubTab === 'products' && expandedProducts.has(expandKey)) {
+          const info = expandedProducts.get(expandKey);
+          if (info.listSeq !== renderedListSeq || (renderedProfileId && info.profileId && info.profileId !== renderedProfileId)) {
+            continue;
+          }
           const detailTr = document.createElement('tr');
           detailTr.className = 'st-detail-row';
           const detailTd = document.createElement('td');
           detailTd.colSpan = cols.length;
-          const info = expandedProducts.get(row.asin);
           if (info.loading) {
             detailTd.textContent = `正在加载 ${row.asin} 在各活动中的表现…`;
           } else if (info.error) {
@@ -765,6 +1030,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
           } else if (!info.campaigns.length) {
             detailTd.textContent = '暂无对应活动明细。';
           } else {
+            const subCurCtx = info.curCtx || curCtx;
             const subTable = document.createElement('table');
             subTable.className = 'am-subtable';
             subTable.innerHTML = '<thead><tr><th>活动名称</th><th>状态</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">订单</th><th class="ads-number">销售额</th><th class="ads-number">ACoS</th><th class="ads-number">CPA</th></tr></thead>';
@@ -776,11 +1042,11 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
                 makeStateBadge(c.campaignState),
                 intFmt(c.impressions),
                 intFmt(c.clicks),
-                moneyFmt(c.cost),
+                moneyFmt(c.cost, subCurCtx),
                 intFmt(c.purchases7d),
-                moneyFmt(c.sales7d),
+                moneyFmt(c.sales7d, subCurCtx),
                 pctFmt(c.acos),
-                moneyFmt(c.cpa),
+                moneyFmt(c.cpa, subCurCtx),
               ];
               cells.forEach((v, idx) => {
                 const ctd = document.createElement('td');
@@ -815,7 +1081,9 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     }
     const metaParts = [];
     if (dr) {
-      metaParts.push(`统计区间：${dr.startDate} 至 ${dr.endDate}（${data.marketplace?.timezone || '站点当地时间'} · ${data.marketplace?.currencyCode || 'USD'}）`);
+      const tzLabel = data.marketplace?.timezone || (!data.marketplace ? '未绑定当前站点' : '站点当地时间');
+      const curLabel = data.marketplace?.currencyCode || curCtx.code || '—';
+      metaParts.push(`统计区间：${dr.startDate} 至 ${dr.endDate}（${tzLabel} · ${curLabel}）`);
     }
     if (data.createdRange?.active && data.createdRange?.applied) {
       const sc = CREATED_SCOPE_LABEL[data.createdRange.scope] ?? '活动';
@@ -827,11 +1095,26 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('meta').textContent = metaParts.join(' ｜ ');
   }
 
+  function syncCountryWithParent() {
+    if (typeof getCountryCode !== 'function') return;
+    const liveCc = normalizeRawCountry(getCountryCode());
+    if (liveCc !== queryState.countryCode) {
+      queryState.countryCode = liveCc;
+      invalidateSiteContext({ clearDom: true, metaText: '正在切换站点…' });
+      stEmbedded?.resetForStore?.();
+      syncFormFromState();
+    }
+  }
+
   async function loadFreshness() {
     const storeId = getStoreId();
     if (!storeId) return;
+    syncCountryWithParent();
+    const fSeq = ++freshnessSeq;
+    const reqCc = queryState.countryCode;
     try {
-      const f = await call(`/ads-auth/manage/freshness?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(queryState.countryCode)}`);
+      const f = await call(`/ads-auth/manage/freshness?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(reqCc)}`);
+      if (fSeq !== freshnessSeq || getStoreId() !== storeId || queryState.countryCode !== reqCc) return;
       const host = el('freshness');
       host.classList.remove('am-freshness-error');
       const latestDates = (f.reports ?? []).map(r => r.latestDataDate).filter(Boolean).sort();
@@ -845,6 +1128,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         host.textContent = `设置${entSync} ｜ 报表更新至 ${repLatest}`;
       }
     } catch {
+      if (fSeq !== freshnessSeq) return;
       el('freshness').textContent = '数据新鲜度暂不可用';
     }
   }
@@ -852,6 +1136,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   async function loadCurrentTab() {
     const storeId = getStoreId();
     if (!storeId) return;
+    syncCountryWithParent();
     renderChips();
     if (activeSubTab === 'search-terms') {
       if (!stEmbedded) {
@@ -880,9 +1165,12 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     }
 
     const seq = ++reqSeq;
+    invalidateProductExpands();
+    clearTableDisplay('正在加载数据…');
+    const reqCountry = queryState.countryCode;
     const qs = new URLSearchParams({
       storeId,
-      countryCode: queryState.countryCode,
+      countryCode: reqCountry,
       preset: queryState.preset,
       state: queryState.state,
       sortBy: queryState.sortBy,
@@ -913,13 +1201,13 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       if (queryState.negType !== 'all') qs.set('negativeType', queryState.negType);
     }
 
-    el('meta').textContent = '正在加载数据…';
     try {
       const data = await call(`/ads-auth/manage/${activeSubTab}?${qs}`);
-      if (seq !== reqSeq) return;
-      renderTable(data);
+      if (seq !== reqSeq || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
+      renderTable(data, seq);
     } catch (e) {
-      if (seq !== reqSeq) return;
+      if (seq !== reqSeq || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
+      clearTableDisplay('数据加载失败，请重试。');
       onError?.(e);
     }
   }
@@ -964,12 +1252,9 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   });
 
   el('country').addEventListener('change', () => {
-    const cc = normalizeSiteCode(el('country').value);
+    const cc = normalizeRawCountry(el('country').value);
     queryState.countryCode = cc;
-    clearCreatedFilter();
-    queryState.createdScope = 'campaign';
-    expandedProducts.clear();
-    queryState.page = 1;
+    invalidateSiteContext({ clearDom: true, metaText: '正在切换站点…' });
     stEmbedded?.resetForStore?.();
     if (typeof onCountryChange === 'function') onCountryChange(cc);
     else { loadFreshness(); loadCurrentTab(); }
@@ -977,8 +1262,15 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
 
   el('filters').addEventListener('submit', e => {
     e.preventDefault();
+    const prevCc = queryState.countryCode;
     readFormIntoState();
-    expandedProducts.clear();
+    if (queryState.countryCode !== prevCc) {
+      invalidateSiteContext({ clearDom: true, metaText: '正在切换站点…' });
+      stEmbedded?.resetForStore?.();
+    } else {
+      invalidateProductExpands();
+      clearTableDisplay('正在按新条件查询…');
+    }
     loadCurrentTab();
   });
 
@@ -992,7 +1284,8 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       sortBy: defaultSortForTab(activeSubTab), sortDir: 'desc', page: 1,
     });
     lastResolvedCreatedRange = null;
-    expandedProducts.clear();
+    invalidateProductExpands();
+    clearTableDisplay('正在重置查询…');
     syncFormFromState();
     loadCurrentTab();
   });
@@ -1013,40 +1306,24 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     if (queryState.page < totalPages) { queryState.page += 1; loadCurrentTab(); }
   });
 
+  syncFormFromState();
+
   return {
     reload() {
-      if (typeof getCountryCode === 'function') {
-        const nextCc = normalizeSiteCode(getCountryCode());
-        if (nextCc !== queryState.countryCode) {
-          queryState.countryCode = nextCc;
-          clearCreatedFilter();
-          queryState.createdScope = 'campaign';
-          queryState.portfolioId = null;
-          queryState.portfolioName = '';
-          queryState.campaignId = null;
-          queryState.campaignName = '';
-          queryState.adGroupId = null;
-          queryState.adGroupName = '';
-          queryState.page = 1;
-          stEmbedded?.resetForStore?.();
-        }
-        syncFormFromState();
-      }
+      syncCountryWithParent();
+      syncFormFromState();
       loadFreshness();
       return loadCurrentTab();
     },
-    resetForStore() {
-      expandedProducts.clear();
-      clearCreatedFilter();
-      queryState.createdScope = 'campaign';
-      queryState.portfolioId = null;
-      queryState.portfolioName = '';
-      queryState.campaignId = null;
-      queryState.campaignName = '';
-      queryState.adGroupId = null;
-      queryState.adGroupName = '';
-      queryState.page = 1;
-      stEmbedded?.resetForStore();
+    resetForStore({ countryCode: nextCc = null } = {}) {
+      if (nextCc != null) {
+        queryState.countryCode = normalizeRawCountry(nextCc);
+      } else if (typeof getCountryCode === 'function') {
+        queryState.countryCode = normalizeRawCountry(getCountryCode());
+      }
+      invalidateSiteContext({ clearDom: true, metaText: '正在切换店铺/站点…' });
+      syncFormFromState();
+      stEmbedded?.resetForStore?.();
     },
     setSubTab,
   };

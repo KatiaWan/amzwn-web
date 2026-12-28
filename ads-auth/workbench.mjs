@@ -1,6 +1,6 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261225-req011-created';
-import { mountAdsManage } from './ads-manage.mjs?v=20261225-req011-created';
-import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261228-req011-cur';
+import { mountAdsManage } from './ads-manage.mjs?v=20261228-req011-cur';
+import { mountCampaignDetail } from './campaign-detail.mjs?v=20261228-req011-cur';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261228-p23-blpill';
@@ -9,7 +9,25 @@ import { mountOpsCards } from './ops-cards.mjs?v=20261228-help-ab';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261228-help-ab';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261228-help-ab2';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
-import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+import { SITES } from './sites.mjs?v=20261216-eu-s1';
+
+const KNOWN_SITES_BY_CODE = new Map(SITES.map(s => [s.code, s]));
+function normalizeWorkbenchCountry(raw = 'US') {
+  const s = String(raw || '').trim().toUpperCase();
+  if (!s) return 'US';
+  return s === 'GB' ? 'UK' : s;
+}
+function safeSiteInfo(raw = 'US') {
+  const cc = normalizeWorkbenchCountry(raw);
+  return KNOWN_SITES_BY_CODE.get(cc) || {
+    code: cc,
+    region: '',
+    currency: '',
+    symbol: '',
+    label: `${cc}（未知站点）`,
+    shortLabel: `站点 ${cc}`,
+  };
+}
 
 const CONSENT_ORIGINS = {
   NA: 'https://www.amazon.com',
@@ -75,9 +93,24 @@ const count = v => v == null ? '—' : BigInt(v).toLocaleString('zh-CN');
 const money = v => v == null ? '—' : Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession = null, onUnauthenticated = null, transport = fetch, clipboard = globalThis.navigator?.clipboard, pollMs = 10000, demo = false, initialTab = 'overview' }) {
-  let storeId = '', countryCode = 'US', stores = [], requestId = null, authorizationUrl = '', expiresAt = 0, profiles = [], selectedProfiles = new Set(), busy = false, disposed = false, revision = 0, timer, activeTab = initialTab;
+  let storeId = '', countryCode = 'US', stores = [], requestId = null, authorizationUrl = '', expiresAt = 0, profiles = [], selectedProfiles = new Set(), busy = false, disposed = false, revision = 0, activeRefreshRev = 0, timer, activeTab = initialTab;
   let boundCodes = new Set();
+  const KNOWN_SITE_ONLY_TABS = new Set(['knowledge-base', 'proposal-workbench', 'negative-manager', 'ops-cards', 'keyword-promote', 'kb-thresholds']);
   const lifecycle = new AbortController();
+  let contextEpoch = 0;
+  let contextAbort = new AbortController();
+  let detailEpoch = 0;
+  let detailAbort = new AbortController();
+  function resetContextRequests() {
+    contextEpoch += 1;
+    contextAbort.abort();
+    contextAbort = new AbortController();
+  }
+  function resetDetailRequests() {
+    detailEpoch += 1;
+    detailAbort.abort();
+    detailAbort = new AbortController();
+  }
   const origin = new URL(apiOrigin).origin;
   if (!(origin === 'https://api.amzwn.com' || (demo && /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)))) throw new Error('UNAPPROVED_API_ORIGIN');
 
@@ -121,8 +154,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         <div class="ads-row"><h2>广告数据（活动日报）</h2><span data-sync class="ads-subtle">尚未绑定当前站点广告账户</span></div>
         <div class="ads-row kb-site-chips" data-bindings-bar hidden></div>
         <p data-warning class="ads-error" hidden></p>
-        <p class="ads-subtle" data-daily-caption>USD · 站点当地日期 · 7天归因，近期销售额和订单可能回补。</p>
-        <div class="ads-table-wrap"><table><thead><tr><th>日期</th><th class="ads-number">活动数</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number" data-th-cost>花费 USD</th><th class="ads-number" data-th-sales>广告销售额 USD</th><th class="ads-number">广告订单</th></tr></thead><tbody data-daily></tbody></table></div>
+        <p class="ads-subtle" data-daily-caption>站点当地日期 · 7天归因，近期销售额和订单可能回补。</p>
+        <div class="ads-table-wrap"><table><thead><tr><th>日期</th><th class="ads-number">活动数</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number" data-th-cost>花费</th><th class="ads-number" data-th-sales>广告销售额</th><th class="ads-number">广告订单</th></tr></thead><tbody data-daily></tbody></table></div>
         <details><summary>数据状态</summary><div data-details></div></details><button class="ads-button" data-disable hidden>停用此大区的 Ads 接入</button>
       </section>
     </div>
@@ -134,9 +167,13 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     <div data-view-negative-manager class="ads-view-stack" hidden></div>
     <div data-view-ops-cards class="ads-view-stack" hidden></div>
     <div data-view-keyword-promote class="ads-view-stack" hidden></div>
-    <div data-view-kb-thresholds class="ads-view-stack" hidden></div>`;
+    <div data-view-kb-thresholds class="ads-view-stack" hidden></div>
+    <section class="ads-panel" data-unsupported-site-panel hidden>
+      <h2 data-unsupported-site-title>当前站点暂未开放此模块</h2>
+      <p class="ads-error" data-unsupported-site-msg></p>
+    </section>`;
 
-  const el = k => root.querySelector(`[data-${k}]`), say = t => { if (!disposed) el('status').textContent = t; }, error = e => { if (disposed) return; el('error').hidden = !e; el('error').textContent = e ? message(e.code ?? e.message) : ''; };
+  const el = k => root.querySelector(`[data-${k}]`), say = t => { if (!disposed) el('status').textContent = t; }, error = e => { if (disposed) return; if (e && (e.code === 'CONTEXT_CHANGED' || e.name === 'AbortError')) return; el('error').hidden = !e; el('error').textContent = e ? message(e.code ?? e.message) : ''; };
   el('demo').hidden = !demo;
   const controls = () => {
     if (disposed) return;
@@ -147,48 +184,249 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('auth-region').disabled = busy || !canManage;
     el('copy').disabled = !authorizationUrl || Date.now() >= expiresAt;
   };
-  const callRaw = async (path, { method = 'GET', body, timeoutMs = 15000 } = {}) => {
-    const doFetch = async token => transport(origin + path, {
-      method, credentials: 'omit', redirect: 'error', cache: 'no-store',
-      signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(timeoutMs)]),
-      headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    });
+  const callRaw = async (path, { method = 'GET', body, timeoutMs = 15000, extraSignal = null, extraCheck = null, contextScoped = true } = {}) => {
+    const startEpoch = contextEpoch;
+    const startStoreId = storeId;
+    const startCountry = countryCode;
+    const ctxSignal = contextScoped ? contextAbort.signal : null;
+    const ensureSameContext = (beforeSend = false) => {
+      if (disposed) throw Object.assign(new Error(), { code: 'UNAUTHENTICATED' });
+      if (contextScoped && (startEpoch !== contextEpoch || storeId !== startStoreId || countryCode !== startCountry || ctxSignal?.aborted)) {
+        throw Object.assign(new Error('CONTEXT_CHANGED'), { code: 'CONTEXT_CHANGED', aborted: true, beforeSend });
+      }
+      if (extraSignal?.aborted || (extraCheck && !extraCheck())) {
+        throw Object.assign(new Error('CONTEXT_CHANGED'), { code: 'CONTEXT_CHANGED', aborted: true, beforeSend });
+      }
+    };
+    const doFetch = async token => {
+      ensureSameContext(true);
+      const signals = [lifecycle.signal, AbortSignal.timeout(timeoutMs)];
+      if (ctxSignal) signals.push(ctxSignal);
+      if (extraSignal) signals.push(extraSignal);
+      return transport(origin + path, {
+        method, credentials: 'omit', redirect: 'error', cache: 'no-store',
+        signal: AbortSignal.any(signals),
+        headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    };
+    ensureSameContext(true);
     const session = await getSession();
-    if (disposed) throw Object.assign(new Error(), { code: 'UNAUTHENTICATED' });
+    ensureSameContext(true);
     if (!session?.access_token) { onUnauthenticated?.(); throw Object.assign(new Error('UNAUTHENTICATED'), { code: 'UNAUTHENTICATED' }); }
     let r = await doFetch(session.access_token);
-    if (disposed) throw Object.assign(new Error(), { code: 'UNAUTHENTICATED' });
+    ensureSameContext(false);
     if (r.status === 401 && typeof refreshSession === 'function') {
       const refreshed = await refreshSession().catch(() => null);
-      if (disposed) throw Object.assign(new Error(), { code: 'UNAUTHENTICATED' });
+      ensureSameContext(false);
       if (refreshed?.access_token) {
         r = await doFetch(refreshed.access_token);
-        if (disposed) throw Object.assign(new Error(), { code: 'UNAUTHENTICATED' });
+        ensureSameContext(false);
       }
     }
     if (r.status === 401) { onUnauthenticated?.(); throw Object.assign(new Error('UNAUTHENTICATED'), { code: 'UNAUTHENTICATED' }); }
-    if (!r.ok) { let payload = null; try { payload = await r.json(); } catch {} const err = payload?.error || 'REQUEST_FAILED'; throw Object.assign(new Error(err), { code: err, details: payload?.details ?? null }); }
+    if (!r.ok) { let payload = null; try { payload = await r.json(); } catch {} ensureSameContext(false); const err = payload?.error || 'REQUEST_FAILED'; throw Object.assign(new Error(err), { code: err, details: payload?.details ?? null }); }
     return r;
   };
   const call = async (path, opts = {}) => (await callRaw(path, opts)).json();
+  const detailCall = async (path, opts = {}) => {
+    const startDetailEpoch = detailEpoch;
+    const dSignal = detailAbort.signal;
+    return call(path, { ...opts, extraSignal: dSignal, extraCheck: () => startDetailEpoch === detailEpoch });
+  };
+  function createKnownSiteScope() {
+    const mountedEpoch = contextEpoch;
+    const mountedStoreId = storeId;
+    const mountedCountry = countryCode;
+    const mountedSignal = contextAbort.signal;
+    const isCurrent = () => Boolean(
+      mountedStoreId
+      && storeId === mountedStoreId
+      && countryCode === mountedCountry
+      && mountedEpoch === contextEpoch
+      && !mountedSignal.aborted
+      && KNOWN_SITES_BY_CODE.has(countryCode),
+    );
+    const scopedCall = async (path, opts = {}) => {
+      if (!KNOWN_SITES_BY_CODE.has(countryCode)) {
+        throw Object.assign(new Error('REGION_NOT_ENABLED'), { code: 'REGION_NOT_ENABLED' });
+      }
+      if (!isCurrent()) {
+        throw Object.assign(new Error('CONTEXT_CHANGED'), { code: 'CONTEXT_CHANGED', aborted: true });
+      }
+      if (opts?.body && typeof opts.body === 'object') {
+        if (opts.body.storeId && opts.body.storeId !== mountedStoreId) {
+          throw Object.assign(new Error('CONTEXT_CHANGED'), { code: 'CONTEXT_CHANGED', aborted: true });
+        }
+        if (opts.body.countryCode && normalizeWorkbenchCountry(opts.body.countryCode) !== mountedCountry) {
+          throw Object.assign(new Error('CONTEXT_CHANGED'), { code: 'CONTEXT_CHANGED', aborted: true });
+        }
+      }
+      return call(path, { ...opts, extraSignal: mountedSignal, extraCheck: isCurrent });
+    };
+    return {
+      call: scopedCall,
+      getStoreId: () => (isCurrent() ? mountedStoreId : ''),
+      getCountryCode: () => mountedCountry,
+      getStoreName: () => (isCurrent() ? (stores.find(s => s.id === mountedStoreId)?.name || '') : ''),
+      getCanManage: () => Boolean(isCurrent() && stores.find(s => s.id === mountedStoreId)?.can_manage),
+    };
+  }
+  function createSubviewHost(viewKey) {
+    const container = el(`view-${viewKey}`);
+    const host = document.createElement('div');
+    host.dataset.subviewInstance = viewKey;
+    container.replaceChildren(host);
+    return host;
+  }
+  function teardownKnownSiteViews() {
+    kbView?.destroy?.(); kbView = null;
+    thView?.destroy?.(); thView = null;
+    pwView = null; nmView = null; ocView = null; kpView = null;
+    for (const k of KNOWN_SITE_ONLY_TABS) {
+      el(`view-${k}`)?.replaceChildren();
+    }
+  }
 
   let stView = null, amView = null, cdView = null, kbView = null, thView = null, pwView = null, nmView = null, ocView = null, kpView = null, detailOpen = false, returnSnapshot = null;
-  function setCountryCode(nextCode, { reload = true } = {}) {
-    const cc = normalizeSiteCode(nextCode);
-    if (cc === countryCode && !reload) return;
+  let amLoadedKey = '', stLoadedKey = '';
+  let storesInitialized = false, userChangedTabDuringInit = false, userChangedCountryDuringInit = false;
+  function readCurrentUrlTarget() {
+    const camp = parseCampaignFromUrl();
+    const params = (typeof window !== 'undefined' && window.location)
+      ? new URLSearchParams(window.location.search)
+      : null;
+    return {
+      campaignId: camp?.campaignId || null,
+      storeId: camp?.storeId || (params?.get('storeId') || '').trim() || null,
+      countryCode: camp?.countryCode || (params?.get('countryCode') || '').trim() || null,
+    };
+  }
+  let pendingInitUrl = readCurrentUrlTarget();
+  function syncCountrySelect(cc) {
+    const sel = el('country');
+    if (!sel) return;
+    for (const opt of sel.querySelectorAll('option[data-unknown-site]')) opt.remove();
+    if (!KNOWN_SITES_BY_CODE.has(cc)) {
+      const opt = document.createElement('option');
+      opt.value = cc;
+      opt.textContent = `${cc}（未知站点）`;
+      opt.dataset.unknownSite = '1';
+      sel.append(opt);
+    }
+    if (sel.value !== cc) sel.value = cc;
+  }
+
+  function clearDisableButton() {
+    el('disable').hidden = true;
+    el('disable').dataset.grantId = '';
+    el('disable').dataset.storeId = '';
+    el('disable').dataset.countryCode = '';
+    el('disable').dataset.region = '';
+    el('disable').dataset.shared = '0';
+  }
+
+  function clearStoreAuthState() {
+    boundCodes = new Set();
+    updateCountryDropdownLabels();
+    el('bindings-bar').replaceChildren();
+    el('bindings-bar').hidden = true;
+    el('discover-eu').hidden = true;
+    clearDisableButton();
+  }
+
+  const DEFAULT_READY_STATUS = '顶部可随时切换美国 US 或欧洲五国（DE/FR/ES/IT/UK）；未绑定的站点先在下方选择大区完成授权即可自动同步。';
+  function clearOverviewDailyDisplay() {
+    el('daily').replaceChildren();
+    el('daily-caption').textContent = '正在加载所选站点活动日报…';
+    el('th-cost').textContent = '花费';
+    el('th-sales').textContent = '广告销售额';
+    el('sync').textContent = '正在切换站点…';
+    el('details').textContent = '';
+    el('warning').hidden = true;
+    el('warning').textContent = '';
+  }
+
+  function setCountryCode(nextCode, { reload = true, keepDetail = false } = {}) {
+    const cc = normalizeWorkbenchCountry(nextCode);
+    if (cc === countryCode) {
+      if (reload && storeId) refresh();
+      return;
+    }
+    const prevRegion = safeSiteInfo(countryCode).region;
+    revision++;
+    resetContextRequests();
+    if (!keepDetail) resetDetailRequests();
+    if (!storesInitialized) {
+      userChangedCountryDuringInit = true;
+      pendingInitUrl = { ...pendingInitUrl, campaignId: null };
+    }
     countryCode = cc;
-    if (el('country').value !== cc) el('country').value = cc;
-    el('auth-region').value = siteInfo(cc).region;
+    if (returnSnapshot) returnSnapshot.invalidated = true;
+    syncCountrySelect(cc);
+    const nextRegion = safeSiteInfo(cc).region;
+    if (nextRegion) el('auth-region').value = nextRegion;
+    if (authorizationUrl && prevRegion !== nextRegion) {
+      clearLink();
+      requestId = null;
+    }
+    error(null);
+    clearDisableButton();
+    clearOverviewDailyDisplay();
+    if (storeId) say(DEFAULT_READY_STATUS);
+    amLoadedKey = ''; stLoadedKey = '';
     stView?.resetForStore?.();
-    kbView?.resetForStore?.();
-    thView?.resetForStore?.();
-    pwView?.resetForStore?.();
-    nmView?.resetForStore?.();
-    ocView?.resetForStore?.();
-    kpView?.resetForStore?.();
-    if (detailOpen) setTab('ads-manage', { reloadView: false });
+    amView?.resetForStore?.({ countryCode: cc });
+    if (!keepDetail) cdView?.resetForStore?.({ preserveAutoRefresh: true });
+    teardownKnownSiteViews();
+    resetHelpAssistantForContext();
+    if (detailOpen && !keepDetail) setTab('ads-manage', { reloadView: false });
+    else if (!detailOpen) setTab(activeTab, { reloadView: false, clearCampaignUrl: false });
     if (reload && storeId) refresh();
+  }
+
+  function invalidateUnavailableStoreContext(msg) {
+    revision++;
+    resetContextRequests();
+    resetDetailRequests();
+    storeId = '';
+    el('store').value = '';
+    requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
+    el('profiles').dataset.signature = ''; el('confirm-panel').hidden = true;
+    clearStoreAuthState();
+    clearOverviewDailyDisplay();
+    amLoadedKey = ''; stLoadedKey = '';
+    stView?.resetForStore?.(); amView?.resetForStore?.({ countryCode }); cdView?.resetForStore?.({ preserveAutoRefresh: true });
+    teardownKnownSiteViews();
+    resetHelpAssistantForContext();
+    if (detailOpen) setTab(activeTab, { reloadView: false, clearCampaignUrl: false });
+    controls();
+    error({ code: 'NOT_FOUND' });
+    say(msg);
+  }
+
+  function switchStoreContext(nextStoreId, { keepDetail = false } = {}) {
+    if (!nextStoreId || nextStoreId === storeId) return false;
+    if (!stores.some(s => s.id === nextStoreId)) return false;
+    revision++;
+    resetContextRequests();
+    if (!keepDetail) resetDetailRequests();
+    storeId = nextStoreId;
+    if (el('store').value !== storeId) el('store').value = storeId;
+    if (returnSnapshot) returnSnapshot.invalidated = true;
+    requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
+    el('profiles').dataset.signature = ''; el('confirm-panel').hidden = true;
+    clearStoreAuthState();
+    clearOverviewDailyDisplay();
+    error(null);
+    if (storeId) say(DEFAULT_READY_STATUS);
+    amLoadedKey = ''; stLoadedKey = '';
+    stView?.resetForStore?.(); amView?.resetForStore?.({ countryCode });
+    if (!keepDetail) cdView?.resetForStore?.();
+    teardownKnownSiteViews();
+    resetHelpAssistantForContext();
+    controls();
+    return true;
   }
 
   const ensureStView = () => { if (!stView) stView = mountSearchTermDashboard(el('view-search-terms'), { call, callRaw, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return stView; };
@@ -196,13 +434,13 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   const ensureCdView = () => {
     if (!cdView) {
       cdView = mountCampaignDetail(el('view-campaign-detail'), {
-        call,
+        call: detailCall,
         getStoreId: () => storeId,
         onBack: () => closeCampaign(),
         onError: e => error(e),
         onOpenProposalLedger: proposalId => {
           setTab('proposal-workbench', { reloadView: false });
-          ensurePwView().openProposalInLedger(proposalId);
+          if (KNOWN_SITES_BY_CODE.has(countryCode) && storeId) ensurePwView().openProposalInLedger(proposalId);
         },
       });
     }
@@ -220,14 +458,21 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     'kb-thresholds': '阈值设置',
   };
   let helpAssistant = null;
+  function resetHelpAssistantForContext() {
+    if (!helpAssistant) return;
+    helpAssistant.destroy();
+    helpAssistant = (typeof document !== 'undefined' && !disposed)
+      ? mountHelpAssistant({ call, getContext: getHelpContext })
+      : null;
+  }
   function getHelpContext() {
     const storeObj = stores.find(s => s.id === storeId) || null;
-    const sInfo = siteInfo(countryCode);
+    const sInfo = safeSiteInfo(countryCode);
     const base = {
       storeId,
       storeName: storeObj?.name || '',
       countryCode,
-      currencySymbol: sInfo.symbol || '$',
+      currencySymbol: sInfo.symbol || '',
       tab: activeTab,
       tabLabel: TAB_TITLES[activeTab] || activeTab,
     };
@@ -253,18 +498,32 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     helpAssistant?.refreshContext();
   };
 
-  const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }), onAskHelp, onHelpContextChange }); return kbView; };
-  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, getCanManage: () => Boolean(stores.find(s => s.id === storeId)?.can_manage), onError: e => error(e), onAskHelp, onHelpContextChange }); return thView; };
+  const ensureKbView = () => {
+    if (!kbView) {
+      const s = createKnownSiteScope();
+      kbView = mountKnowledgeBase(createSubviewHost('knowledge-base'), { call: s.call, getStoreId: s.getStoreId, getCountryCode: s.getCountryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }), onAskHelp, onHelpContextChange });
+    }
+    return kbView;
+  };
+  const ensureThView = () => {
+    if (!thView) {
+      const s = createKnownSiteScope();
+      thView = mountKbThresholds(createSubviewHost('kb-thresholds'), { call: s.call, getStoreId: s.getStoreId, getStoreName: s.getStoreName, getCountryCode: s.getCountryCode, getCanManage: s.getCanManage, onError: e => error(e), onAskHelp, onHelpContextChange });
+    }
+    return thView;
+  };
   const ensurePwView = () => {
     if (!pwView) {
-      pwView = mountProposalWorkbench(el('view-proposal-workbench'), {
-        call,
-        getStoreId: () => storeId,
-        getCountryCode: () => countryCode,
+      const s = createKnownSiteScope();
+      pwView = mountProposalWorkbench(createSubviewHost('proposal-workbench'), {
+        call: s.call,
+        getStoreId: s.getStoreId,
+        getCountryCode: s.getCountryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onOpenNegativeManager: sub => {
           setTab('negative-manager', { reloadView: false });
+          if (!KNOWN_SITES_BY_CODE.has(countryCode) || !storeId) return;
           if (sub && typeof sub === 'object') {
             ensureNmView().openTab(sub.tab || 'suggested', sub);
           } else {
@@ -272,17 +531,18 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
           }
         },
         onOpenOpsCards: () => setTab('ops-cards'),
-        onOpenKeywordPromote: sub => { setTab('keyword-promote', { reloadView: false }); ensureKpView().openTab(sub || 'pending'); },
+        onOpenKeywordPromote: sub => { setTab('keyword-promote', { reloadView: false }); if (KNOWN_SITES_BY_CODE.has(countryCode) && storeId) ensureKpView().openTab(sub || 'pending'); },
       });
     }
     return pwView;
   };
   const ensureNmView = () => {
     if (!nmView) {
-      nmView = mountNegativeManager(el('view-negative-manager'), {
-        call,
-        getStoreId: () => storeId,
-        getCountryCode: () => countryCode,
+      const s = createKnownSiteScope();
+      nmView = mountNegativeManager(createSubviewHost('negative-manager'), {
+        call: s.call,
+        getStoreId: s.getStoreId,
+        getCountryCode: s.getCountryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onAskHelp,
@@ -292,10 +552,11 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   };
   const ensureOcView = () => {
     if (!ocView) {
-      ocView = mountOpsCards(el('view-ops-cards'), {
-        call,
-        getStoreId: () => storeId,
-        getCountryCode: () => countryCode,
+      const s = createKnownSiteScope();
+      ocView = mountOpsCards(createSubviewHost('ops-cards'), {
+        call: s.call,
+        getStoreId: s.getStoreId,
+        getCountryCode: s.getCountryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onAskHelp,
@@ -306,10 +567,11 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   };
   const ensureKpView = () => {
     if (!kpView) {
-      kpView = mountKeywordPromote(el('view-keyword-promote'), {
-        call,
-        getStoreId: () => storeId,
-        getCountryCode: () => countryCode,
+      const s = createKnownSiteScope();
+      kpView = mountKeywordPromote(createSubviewHost('keyword-promote'), {
+        call: s.call,
+        getStoreId: s.getStoreId,
+        getCountryCode: s.getCountryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onAskHelp,
@@ -326,30 +588,42 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     }
   }
   function setTab(tab, { reloadView = true, clearCampaignUrl = true } = {}) {
+    if (detailOpen) {
+      resetDetailRequests();
+      cdView?.resetForStore?.({ preserveAutoRefresh: true });
+    }
     detailOpen = false;
     activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'proposal-workbench' || tab === 'negative-manager' || tab === 'ops-cards' || tab === 'keyword-promote' || tab === 'kb-thresholds') ? tab : 'overview';
-    el('view-overview').hidden = activeTab !== 'overview';
-    el('view-ads-manage').hidden = activeTab !== 'ads-manage';
+    const unsupportedSiteTab = KNOWN_SITE_ONLY_TABS.has(activeTab) && !KNOWN_SITES_BY_CODE.has(countryCode);
+    el('view-overview').hidden = unsupportedSiteTab || activeTab !== 'overview';
+    el('view-ads-manage').hidden = unsupportedSiteTab || activeTab !== 'ads-manage';
     el('view-campaign-detail').hidden = true;
-    el('view-search-terms').hidden = activeTab !== 'search-terms';
-    el('view-knowledge-base').hidden = activeTab !== 'knowledge-base';
-    el('view-proposal-workbench').hidden = activeTab !== 'proposal-workbench';
-    el('view-negative-manager').hidden = activeTab !== 'negative-manager';
-    el('view-ops-cards').hidden = activeTab !== 'ops-cards';
-    el('view-keyword-promote').hidden = activeTab !== 'keyword-promote';
-    el('view-kb-thresholds').hidden = activeTab !== 'kb-thresholds';
+    el('view-search-terms').hidden = unsupportedSiteTab || activeTab !== 'search-terms';
+    el('view-knowledge-base').hidden = unsupportedSiteTab || activeTab !== 'knowledge-base';
+    el('view-proposal-workbench').hidden = unsupportedSiteTab || activeTab !== 'proposal-workbench';
+    el('view-negative-manager').hidden = unsupportedSiteTab || activeTab !== 'negative-manager';
+    el('view-ops-cards').hidden = unsupportedSiteTab || activeTab !== 'ops-cards';
+    el('view-keyword-promote').hidden = unsupportedSiteTab || activeTab !== 'keyword-promote';
+    el('view-kb-thresholds').hidden = unsupportedSiteTab || activeTab !== 'kb-thresholds';
+    el('unsupported-site-panel').hidden = !unsupportedSiteTab;
+    if (unsupportedSiteTab) {
+      const label = TAB_TITLES[activeTab] || activeTab;
+      el('unsupported-site-title').textContent = `${safeSiteInfo(countryCode).shortLabel}暂未开放「${label}」`;
+      el('unsupported-site-msg').textContent = `当前站点 ${countryCode} 不在已开放站点范围内，为防止跨站误读写（如误操作美国站 US），已拦截「${label}」的加载与写操作。请先在顶部切换至已开放站点（US/DE/FR/ES/IT/UK）。`;
+    }
     syncNavHighlight(activeTab);
     helpAssistant?.refreshContext();
-    if (clearCampaignUrl) syncCampaignUrl(null, { replace: true });
-    if (reloadView) {
-      if (activeTab === 'search-terms') { const view = ensureStView(); if (storeId) view.reload(); }
-      if (activeTab === 'ads-manage') { const view = ensureAmView(); if (storeId) view.reload(); }
-      if (activeTab === 'knowledge-base') { const view = ensureKbView(); if (storeId) view.reload(); }
-      if (activeTab === 'proposal-workbench') { const view = ensurePwView(); if (storeId) view.reload(); }
-      if (activeTab === 'negative-manager') { const view = ensureNmView(); if (storeId) view.reload(); }
-      if (activeTab === 'ops-cards') { const view = ensureOcView(); if (storeId) view.reload(); }
-      if (activeTab === 'keyword-promote') { const view = ensureKpView(); if (storeId) view.reload(); }
-      if (activeTab === 'kb-thresholds') { const view = ensureThView(); if (storeId) view.reload(); }
+    if (clearCampaignUrl && storesInitialized) syncCampaignUrl(null, { replace: true });
+    if (reloadView && !unsupportedSiteTab) {
+      if (activeTab === 'overview' && storeId) refresh({ skipSubView: true });
+      if (activeTab === 'search-terms') { const view = ensureStView(); if (storeId) { stLoadedKey = `${storeId}|${countryCode}`; view.reload(); } }
+      if (activeTab === 'ads-manage') { const view = ensureAmView(); if (storeId) { amLoadedKey = `${storeId}|${countryCode}`; view.reload(); } }
+      if (activeTab === 'knowledge-base' && storeId) ensureKbView().reload();
+      if (activeTab === 'proposal-workbench' && storeId) ensurePwView().reload();
+      if (activeTab === 'negative-manager' && storeId) ensureNmView().reload();
+      if (activeTab === 'ops-cards' && storeId) ensureOcView().reload();
+      if (activeTab === 'keyword-promote' && storeId) ensureKpView().reload();
+      if (activeTab === 'kb-thresholds' && storeId) ensureThView().reload();
     }
   }
   function captureScrollSnapshot(tabKey) {
@@ -373,6 +647,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     const activeEl = (typeof document !== 'undefined' && container && container.contains(document.activeElement)) ? document.activeElement : null;
     return {
       fromTab: tabKey,
+      storeId,
+      countryCode,
       scrollX: typeof globalThis.scrollX === 'number' ? globalThis.scrollX : 0,
       scrollY: typeof globalThis.scrollY === 'number' ? globalThis.scrollY : 0,
       scrollers,
@@ -405,17 +681,25 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       });
     }
   }
-  function openCampaign(campaignId, campaignName = '', { pushUrl = true, countryCode: targetCc = countryCode } = {}) {
+  function openCampaign(campaignId, campaignName = '', { pushUrl = true, countryCode: targetCc = countryCode, storeId: targetStoreId = null } = {}) {
     if (!campaignId) return;
-    const cc = normalizeSiteCode(targetCc || countryCode);
-    if (cc !== countryCode) {
-      countryCode = cc;
-      if (el('country').value !== cc) el('country').value = cc;
+    if (targetStoreId && !stores.some(s => s.id === targetStoreId)) {
+      invalidateUnavailableStoreContext('链接或历史记录指定的店铺不可访问或已失效，已停止加载活动详情。');
+      return;
     }
+    const cc = normalizeWorkbenchCountry(targetCc || countryCode);
     if (!detailOpen) {
       returnSnapshot = captureScrollSnapshot(activeTab);
     }
+    if (targetStoreId && targetStoreId !== storeId) {
+      switchStoreContext(targetStoreId, { keepDetail: true });
+    }
+    if (cc !== countryCode) {
+      setCountryCode(cc, { reload: false, keepDetail: true });
+    }
+    resetDetailRequests();
     detailOpen = true;
+    el('unsupported-site-panel').hidden = true;
     el('view-overview').hidden = true;
     el('view-ads-manage').hidden = true;
     el('view-search-terms').hidden = true;
@@ -427,6 +711,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('view-kb-thresholds').hidden = true;
     el('view-campaign-detail').hidden = false;
     syncNavHighlight('ads-manage');
+    helpAssistant?.refreshContext();
     if (pushUrl) syncCampaignUrl(campaignId, { storeId, countryCode: cc, replace: false });
     const view = ensureCdView();
     if (storeId) view.open(campaignId, { countryCode: cc });
@@ -435,20 +720,88 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   function closeCampaign({ restoreScroll = true, syncUrl = true } = {}) {
     const snap = returnSnapshot;
     returnSnapshot = null;
+    resetDetailRequests();
+    cdView?.resetForStore?.({ preserveAutoRefresh: true });
     const targetTab = snap?.fromTab && ['overview', 'ads-manage', 'search-terms', 'knowledge-base', 'proposal-workbench', 'negative-manager', 'ops-cards', 'kb-thresholds'].includes(snap.fromTab) ? snap.fromTab : 'ads-manage';
-    const hasMountedTarget = (targetTab === 'search-terms' && !!stView) || (targetTab === 'ads-manage' && !!amView) || (targetTab === 'knowledge-base' && !!kbView) || (targetTab === 'proposal-workbench' && !!pwView) || (targetTab === 'negative-manager' && !!nmView) || (targetTab === 'ops-cards' && !!ocView) || (targetTab === 'kb-thresholds' && !!thView) || (targetTab === 'overview');
-    setTab(targetTab, { reloadView: !hasMountedTarget, clearCampaignUrl: syncUrl });
-    if (restoreScroll && snap) {
+    const curCtxKey = `${storeId}|${countryCode}`;
+    const hasMountedTarget = (targetTab === 'search-terms' && !!stView && stLoadedKey === curCtxKey)
+      || (targetTab === 'ads-manage' && !!amView && amLoadedKey === curCtxKey)
+      || (targetTab === 'knowledge-base' && !!kbView)
+      || (targetTab === 'proposal-workbench' && !!pwView)
+      || (targetTab === 'negative-manager' && !!nmView)
+      || (targetTab === 'ops-cards' && !!ocView)
+      || (targetTab === 'kb-thresholds' && !!thView)
+      || (targetTab === 'overview');
+    const contextChanged = Boolean(!snap || snap.countryCode !== countryCode || snap.storeId !== storeId || snap.invalidated);
+    setTab(targetTab, { reloadView: !hasMountedTarget || contextChanged, clearCampaignUrl: syncUrl });
+    if (restoreScroll && snap && !contextChanged) {
       restoreScrollSnapshot(snap);
     }
   }
   const onPopState = () => {
+    if (!storesInitialized) {
+      pendingInitUrl = readCurrentUrlTarget();
+      userChangedTabDuringInit = false;
+      userChangedCountryDuringInit = false;
+      countryCode = pendingInitUrl.countryCode ? normalizeWorkbenchCountry(pendingInitUrl.countryCode) : 'US';
+      syncCountrySelect(countryCode);
+      const nextRegion = safeSiteInfo(countryCode).region;
+      if (nextRegion) el('auth-region').value = nextRegion;
+      clearDisableButton();
+      amView?.resetForStore?.({ countryCode });
+      stView?.resetForStore?.();
+      setTab(activeTab, { reloadView: false, clearCampaignUrl: false });
+      return;
+    }
     const parsed = parseCampaignFromUrl();
-    if (parsed?.campaignId) { openCampaign(parsed.campaignId, '', { pushUrl: false, countryCode: parsed.countryCode || 'US' }); }
-    else if (detailOpen) { closeCampaign({ restoreScroll: true, syncUrl: false }); }
+    if (parsed?.campaignId) {
+      openCampaign(parsed.campaignId, '', {
+        pushUrl: false,
+        countryCode: parsed.countryCode || 'US',
+        storeId: parsed.storeId || null,
+      });
+      return;
+    }
+    const params = (typeof window !== 'undefined' && window.location)
+      ? new URLSearchParams(window.location.search)
+      : null;
+    const rawStoreId = (params?.get('storeId') || '').trim();
+    const rawCountry = (params?.get('countryCode') || '').trim();
+    if (rawStoreId && !stores.some(s => s.id === rawStoreId)) {
+      invalidateUnavailableStoreContext('链接或历史记录指定的店铺不可访问或已失效，已停止加载。');
+      return;
+    }
+    const targetCc = rawCountry ? normalizeWorkbenchCountry(rawCountry) : null;
+    if (detailOpen) {
+      if (rawStoreId && rawStoreId !== storeId) switchStoreContext(rawStoreId, { keepDetail: true });
+      if (targetCc && targetCc !== countryCode) setCountryCode(targetCc, { reload: false, keepDetail: true });
+      closeCampaign({ restoreScroll: true, syncUrl: false });
+      return;
+    }
+    let changed = false;
+    if (rawStoreId && rawStoreId !== storeId) {
+      switchStoreContext(rawStoreId);
+      changed = true;
+    }
+    if (targetCc && targetCc !== countryCode) {
+      setCountryCode(targetCc, { reload: false });
+      changed = true;
+    }
+    if (changed && storeId) refresh();
   };
   if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('popstate', onPopState);
-  for (const btn of root.querySelectorAll('[data-tab]')) btn.addEventListener('click', () => setTab(btn.dataset.tab));
+  for (const btn of root.querySelectorAll('[data-tab]')) {
+    btn.addEventListener('click', () => {
+      if (!storesInitialized) userChangedTabDuringInit = true;
+      setTab(btn.dataset.tab);
+    });
+  }
+  if (pendingInitUrl.countryCode) {
+    countryCode = normalizeWorkbenchCountry(pendingInitUrl.countryCode);
+    syncCountrySelect(countryCode);
+    const initRegion = safeSiteInfo(countryCode).region;
+    if (initRegion) el('auth-region').value = initRegion;
+  }
   setTab(activeTab, { reloadView: false, clearCampaignUrl: false });
 
   function clearLink() { authorizationUrl = ''; expiresAt = 0; if (disposed) return; el('link').value = ''; el('link-panel').hidden = true; controls(); }
@@ -485,7 +838,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         el('ownership').checked = false;
         error(null);
       });
-      const info = siteInfo(p.country_code);
+      const info = safeSiteInfo(p.country_code);
       const text = document.createElement('span');
       text.className = 'ads-id';
       text.textContent = `${p.account_name || '账户未提供名称'} · ${info.shortLabel} · ${p.currency_code} · ${p.timezone} ｜账户 ${p.advertiser_id} ｜profile ${p.profile_id}`;
@@ -496,64 +849,128 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
 
   function updateCountryDropdownLabels() {
     for (const opt of el('country').options) {
-      const s = siteInfo(opt.value);
+      const s = safeSiteInfo(opt.value);
       opt.textContent = boundCodes.has(s.code) ? `${s.label} · 已绑定` : s.label;
     }
   }
 
-  function renderBindingsBar(bindings) {
+  function normBindingCountry(raw) {
+    const s = raw != null ? String(raw).trim().toUpperCase() : '';
+    return s === 'GB' ? 'UK' : s;
+  }
+
+  function filterValidBindings(bindings) {
+    const list = Array.isArray(bindings) ? bindings : [];
+    const countsByCountry = new Map();
+    for (const b of list) {
+      const bcc = normBindingCountry(b?.country_code);
+      if (bcc) countsByCountry.set(bcc, (countsByCountry.get(bcc) || 0) + 1);
+    }
+    return list.filter(b => {
+      const bcc = normBindingCountry(b?.country_code);
+      if (!bcc || countsByCountry.get(bcc) !== 1) return false;
+      const bpid = b?.profile_id != null ? String(b.profile_id).trim() : '';
+      const bcur = b?.currency_code != null ? String(b.currency_code).trim().toUpperCase() : '';
+      if (!bpid || !/^[A-Z]{3}$/.test(bcur)) return false;
+      const knownSite = KNOWN_SITES_BY_CODE.get(bcc);
+      if (knownSite?.currency && bcur !== knownSite.currency) return false;
+      return true;
+    });
+  }
+
+  function renderBindingsBar(validBindings) {
     const bar = el('bindings-bar');
     bar.replaceChildren();
-    if (!bindings || !bindings.length) { bar.hidden = true; return; }
+    if (!validBindings.length) { bar.hidden = true; return; }
     bar.hidden = false;
     const prefix = document.createElement('span');
     prefix.className = 'ads-subtle';
-    prefix.textContent = `已绑定站点（${bindings.length} 个）：`;
+    prefix.textContent = `已绑定站点（${validBindings.length} 个）：`;
     bar.append(prefix);
-    for (const b of bindings) {
-      const info = siteInfo(b.country_code);
+    for (const b of validBindings) {
+      const bcc = normBindingCountry(b.country_code);
+      const info = safeSiteInfo(bcc);
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `ads-button kb-site-chip${b.country_code === countryCode ? ' ads-primary' : ''}`;
-      btn.textContent = `${info.shortLabel} (${b.currency_code})`;
-      btn.addEventListener('click', () => setCountryCode(b.country_code, { reload: true }));
+      btn.className = `ads-button kb-site-chip${bcc === countryCode ? ' ads-primary' : ''}`;
+      btn.textContent = `${info.shortLabel} (${String(b.currency_code).trim().toUpperCase()})`;
+      btn.addEventListener('click', () => setCountryCode(bcc, { reload: true }));
       bar.append(btn);
     }
   }
 
   async function refresh({ skipSubView = false } = {}) {
     if (!storeId || disposed) return;
-    const at = revision, id = storeId, cc = countryCode;
+    const at = ++revision, id = storeId, cc = countryCode;
+    activeRefreshRev = at;
     try {
       const [d, p] = await Promise.all([
         call(`/ads-auth/dashboard?storeId=${id}&countryCode=${encodeURIComponent(cc)}`),
         call(`/ads-auth/discoveries?storeId=${id}`).catch(e => { if (stores.find(s => s.id === id)?.can_manage) throw e; return { profiles: [] }; }),
       ]);
-      if (at !== revision || disposed) return;
+      if (at !== revision || disposed || storeId !== id || countryCode !== cc) return;
       profiles = p.profiles || [];
       renderProfiles(profiles);
       el('confirm-panel').hidden = !profiles.length;
 
       const allBindings = d.bindings || [];
-      boundCodes = new Set(allBindings.filter(b => b.enabled && b.authorization_status === 'active').map(b => b.country_code));
+      const validBindings = filterValidBindings(allBindings);
+      boundCodes = new Set(
+        validBindings
+          .filter(b => b.enabled && b.authorization_status === 'active')
+          .map(b => normBindingCountry(b.country_code)),
+      );
       updateCountryDropdownLabels();
-      renderBindingsBar(allBindings);
+      renderBindingsBar(validBindings);
 
-      const curSite = siteInfo(cc);
-      const binding = allBindings.find(b => b.country_code === cc) || null;
-      const curCurrency = binding?.currency_code || curSite.currency;
-      el('daily-caption').textContent = `${curSite.shortLabel} · ${curCurrency} · 站点当地日期 · 7天归因，近期销售额和订单可能回补。`;
-      el('th-cost').textContent = `花费 ${curCurrency}`;
-      el('th-sales').textContent = `广告销售额 ${curCurrency}`;
+      const curSite = safeSiteInfo(cc);
+      const matchingBindings = allBindings.filter(b => normBindingCountry(b?.country_code) === cc);
+      const duplicateBindingConflict = matchingBindings.length > 1;
+      const binding = matchingBindings.length === 1 ? matchingBindings[0] : null;
+      const bindingProfileId = binding?.profile_id != null ? String(binding.profile_id).trim() : '';
+      const bindingCur = binding?.currency_code != null ? String(binding.currency_code).trim().toUpperCase() : '';
+      const validBindingCur = /^[A-Z]{3}$/.test(bindingCur) ? bindingCur : '';
+      const incompleteBinding = Boolean(binding && (!bindingProfileId || !validBindingCur));
+      const currencyConflict = Boolean(
+        duplicateBindingConflict
+        || incompleteBinding
+        || (binding && curSite.currency && validBindingCur && validBindingCur !== curSite.currency),
+      );
+      const curCurrency = currencyConflict ? '' : (validBindingCur || curSite.currency || '');
+      const curLabel = curCurrency || '—';
+      el('daily-caption').textContent = `${curSite.shortLabel} · ${curLabel} · 站点当地日期 · 7天归因，近期销售额和订单可能回补。`;
+      el('th-cost').textContent = curCurrency ? `花费 ${curCurrency}` : '花费';
+      el('th-sales').textContent = curCurrency ? `广告销售额 ${curCurrency}` : '广告销售额';
 
-      el('sync').textContent = binding
-        ? `${binding.enabled && binding.authorization_status === 'active' ? (d.workerEnabled ? '已连接 · 每日自动更新' : '已绑定 · 自动更新服务待启用') : '更新已暂停'} · 最近成功 ${dt(binding.last_success_at)}`
-        : `尚未绑定${curSite.shortLabel}广告账户`;
-      const warning = binding?.last_error || binding?.job_result_code || (binding?.job_status === 'uncertain' ? 'REPORT_CREATE_UNCERTAIN' : binding?.job_status === 'failed' ? 'REPORT_GENERATION_FAILED' : null);
-      el('warning').hidden = !warning;
-      el('warning').textContent = warning ? message(warning) : '';
+      el('sync').textContent = duplicateBindingConflict
+        ? `${curSite.shortLabel}存在多条冲突绑定记录`
+        : currencyConflict
+          ? `${curSite.shortLabel}绑定记录异常（已拦截）`
+          : binding
+            ? `${binding.enabled && binding.authorization_status === 'active' ? (d.workerEnabled ? '已连接 · 每日自动更新' : '已绑定 · 自动更新服务待启用') : '更新已暂停'} · 最近成功 ${dt(binding.last_success_at)}`
+            : `尚未绑定${curSite.shortLabel}广告账户`;
+      const rawDaily = Array.isArray(d.daily) ? d.daily : [];
+      const unboundHasDaily = !binding && !duplicateBindingConflict && rawDaily.length > 0;
+      const warning = currencyConflict
+        ? null
+        : (binding?.last_error || binding?.job_result_code || (binding?.job_status === 'uncertain' ? 'REPORT_CREATE_UNCERTAIN' : binding?.job_status === 'failed' ? 'REPORT_GENERATION_FAILED' : null));
+      if (currencyConflict) {
+        el('warning').hidden = false;
+        el('warning').textContent = duplicateBindingConflict
+          ? `当前站点 ${curSite.shortLabel} 返回多条冲突绑定记录（共 ${matchingBindings.length} 条），已停止显示日报金额。`
+          : incompleteBinding
+            ? `当前站点 ${curSite.shortLabel} 绑定记录缺少有效账户编号或币种信息，已停止显示日报金额。`
+            : `当前站点 ${curSite.shortLabel} 币种归属异常（期望 ${curSite.currency}，返回 ${bindingCur}），已停止显示日报金额。`;
+      } else if (unboundHasDaily) {
+        el('warning').hidden = false;
+        el('warning').textContent = `当前尚未绑定${curSite.shortLabel}有效广告账户，但接口返回了未归属日报记录，已停止显示金额。`;
+      } else {
+        el('warning').hidden = !warning;
+        el('warning').textContent = warning ? message(warning) : '';
+      }
       el('daily').replaceChildren();
-      for (const row of d.daily || []) {
+      const safeDaily = (!binding || currencyConflict) ? [] : rawDaily;
+      for (const row of safeDaily) {
         const tr = document.createElement('tr');
         for (const [i, v] of [row.date, count(row.campaigns), count(row.impressions), count(row.clicks), money(row.cost), money(row.sales_7d), count(row.purchases_7d)].entries()) {
           const td = document.createElement('td');
@@ -563,59 +980,75 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         }
         el('daily').append(tr);
       }
-      if (!(d.daily || []).length) {
+      if (!safeDaily.length) {
         const tr = document.createElement('tr'), td = document.createElement('td');
         td.colSpan = 7;
-        td.textContent = binding ? '暂无已验证的广告记录；空白不代表零花费或零销售。' : `当前尚未绑定${curSite.shortLabel}，请先在上方选择对应大区完成授权并确认。`;
+        td.textContent = currencyConflict
+          ? '站点绑定或币种归属异常，已停止显示日报金额。'
+          : unboundHasDaily
+            ? `当前尚未绑定${curSite.shortLabel}有效广告账户，已拦截未归属日报金额。`
+            : binding
+              ? '暂无已验证的广告记录；空白不代表零花费或零销售。'
+              : `当前尚未绑定${curSite.shortLabel}，请先在上方选择对应大区完成授权并确认。`;
         tr.append(td);
         el('daily').append(tr);
       }
-      el('details').textContent = binding
+      el('details').textContent = (binding && !currencyConflict)
         ? `${curSite.shortLabel} / ${binding.currency_code} / ${binding.timezone} / profile ${binding.profile_id}。下一次计划：${dt(binding.next_sync_at)}。未返回的日期不补零。`
         : '确认账户后显示更新记录。';
 
       const authorizations = await call(`/ads-auth/authorizations?storeId=${id}`);
-      if (at !== revision || disposed) return;
+      if (at !== revision || disposed || storeId !== id || countryCode !== cc) return;
       const activeGrants = (authorizations.authorizations || []).filter(x => x.status === 'active');
       el('discover-eu').hidden = activeGrants.length === 0;
       const targetRegion = curSite.region;
-      const g = authorizations.authorizations.find(x => x.region === targetRegion) || activeGrants[0] || null;
-      const isSharedGlobal = Boolean(g && g.region !== targetRegion);
-      el('disable').hidden = !g || g.status === 'disabled';
-      el('disable').dataset.grantId = g?.id ?? '';
-      el('disable').dataset.region = g?.region ?? targetRegion;
-      el('disable').dataset.shared = isSharedGlobal ? '1' : '0';
-      el('disable').textContent = isSharedGlobal
-        ? '停用当前店铺的全球联合 Ads 授权（含 US 与欧洲）'
-        : `停用当前店铺 ${targetRegion === 'EU' ? '欧洲大区 (EU)' : '北美大区 (NA)'} 的 Ads 接入`;
+      if (!targetRegion) {
+        clearDisableButton();
+      } else {
+        const g = authorizations.authorizations.find(x => x.region === targetRegion) || activeGrants[0] || null;
+        const isSharedGlobal = Boolean(g && g.region !== targetRegion);
+        el('disable').hidden = !g || g.status === 'disabled';
+        el('disable').dataset.grantId = g?.id ?? '';
+        el('disable').dataset.storeId = g ? id : '';
+        el('disable').dataset.countryCode = g ? cc : '';
+        el('disable').dataset.region = g?.region ?? targetRegion;
+        el('disable').dataset.shared = isSharedGlobal ? '1' : '0';
+        el('disable').textContent = isSharedGlobal
+          ? '停用当前店铺的全球联合 Ads 授权（含 US 与欧洲）'
+          : `停用当前店铺 ${targetRegion === 'EU' ? '欧洲大区 (EU)' : '北美大区 (NA)'} 的 Ads 接入`;
+      }
 
       if (requestId) {
         const r = await call(`/ads-auth/requests/${requestId}`);
-        if (at !== revision || disposed) return;
+        if (at !== revision || disposed || storeId !== id || countryCode !== cc) return;
         if (r.status === 'succeeded') { clearLink(); requestId = null; say(profiles.length ? '已收到亚马逊授权，请在下方核对广告账户并确认。' : '账户状态已更新。'); }
         else if (['failed', 'uncertain', 'cancelled', 'expired'].includes(r.status)) { clearLink(); requestId = null; say(r.status === 'expired' ? '授权链接已过期，请重新生成。' : message(r.resultCode)); }
       }
       if (!skipSubView) {
+        const knownSite = KNOWN_SITES_BY_CODE.has(cc);
         if (detailOpen && cdView) await cdView.reload();
-        else if (activeTab === 'search-terms') await ensureStView().reload();
-        else if (activeTab === 'ads-manage') await ensureAmView().reload();
-        else if (activeTab === 'knowledge-base') await ensureKbView().reload();
-        else if (activeTab === 'proposal-workbench') await ensurePwView().reload();
-        else if (activeTab === 'negative-manager') await ensureNmView().reload();
-        else if (activeTab === 'ops-cards') await ensureOcView().reload();
-        else if (activeTab === 'keyword-promote') await ensureKpView().reload();
-        else if (activeTab === 'kb-thresholds') await ensureThView().reload();
+        else if (activeTab === 'search-terms') { stLoadedKey = `${id}|${cc}`; await ensureStView().reload(); }
+        else if (activeTab === 'ads-manage') { amLoadedKey = `${id}|${cc}`; await ensureAmView().reload(); }
+        else if (knownSite && activeTab === 'knowledge-base') await ensureKbView().reload();
+        else if (knownSite && activeTab === 'proposal-workbench') await ensurePwView().reload();
+        else if (knownSite && activeTab === 'negative-manager') await ensureNmView().reload();
+        else if (knownSite && activeTab === 'ops-cards') await ensureOcView().reload();
+        else if (knownSite && activeTab === 'keyword-promote') await ensureKpView().reload();
+        else if (knownSite && activeTab === 'kb-thresholds') await ensureThView().reload();
       }
       controls();
     } catch (e) { if (at === revision && !disposed) error(e); }
+    finally { if (activeRefreshRev === at) activeRefreshRev = 0; }
   }
 
-  const action = fn => async () => { if (busy) return; busy = true; controls(); error(null); try { await fn(); } catch (e) { error(e); } finally { busy = false; controls(); } };
+  const action = fn => async () => { if (busy) return; const startEpoch = contextEpoch; busy = true; controls(); error(null); try { await fn(); } catch (e) { if (startEpoch === contextEpoch) error(e); } finally { busy = false; controls(); } };
   el('generate').addEventListener('click', action(async () => {
+    const startEpoch = contextEpoch;
     clearLink();
     requestId = null;
     const region = el('auth-region').value === 'EU' ? 'EU' : 'NA';
     const r = await call('/ads-auth/start', { method: 'POST', body: { storeId, region, environmentConfirmed: true } });
+    if (startEpoch !== contextEpoch) return;
     const u = new URL(r.authorizationUrl);
     if (u.origin !== CONSENT_ORIGINS[region] || u.pathname !== '/ap/oa') throw new Error('UNAPPROVED_CONSENT_URL');
     requestId = r.requestId;
@@ -627,9 +1060,12 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     say(`已生成 ${region === 'EU' ? '欧洲五国 (EU)' : '北美 (NA)'} 授权链接，请复制到该店铺对应的紫鸟中打开。`);
   }));
   el('discover-eu').addEventListener('click', action(async () => {
+    const startEpoch = contextEpoch;
     say('正在复用现有全球联合授权扫描欧洲五国（DE/FR/ES/IT/UK），无需打开紫鸟…');
     const r = await call('/ads-auth/discover-region', { method: 'POST', body: { storeId, region: 'EU' } });
+    if (startEpoch !== contextEpoch) return;
     await refresh({ skipSubView: true });
+    if (startEpoch !== contextEpoch) return;
     say(`已免紫鸟扫描出 ${r.profiles} 个欧洲广告账户（DE/FR/ES/IT/UK），请在下方核对并一键确认启用！`);
   }));
   el('copy').addEventListener('click', async () => {
@@ -638,6 +1074,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     catch { el('link').focus(); el('link').select(); error({ code: 'COPY_FAILED' }); }
   });
   el('confirm').addEventListener('click', action(async () => {
+    const startEpoch = contextEpoch;
     const picked = profiles.filter(p => selectedProfiles.has(p.profile_id));
     if (!picked.length || !el('ownership').checked || !el('auto').checked) throw Object.assign(new Error(), { code: 'CONFIRM_ACCOUNT_AND_UPDATES' });
     const grantId = picked[0].grant_id;
@@ -646,32 +1083,45 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       ? { storeId, grantId, profileId: sameGrant[0].profile_id, ownershipConfirmed: true, automaticUpdatesConfirmed: true }
       : { storeId, grantId, profileIds: sameGrant.map(p => p.profile_id), ownershipConfirmed: true, automaticUpdatesConfirmed: true };
     await call('/ads-auth/confirm', { method: 'POST', body });
+    if (startEpoch !== contextEpoch) return;
     const names = sameGrant.map(p => p.country_code).join(' / ');
-    say(`已确认并启用 ${names} 广告账户，服务器将自动同步报表与设置；工作台页面可以关闭。`);
-    if (sameGrant.length && !sameGrant.some(p => p.country_code === countryCode)) {
-      countryCode = normalizeSiteCode(sameGrant[0].country_code);
-      el('country').value = countryCode;
+    if (sameGrant.length && !sameGrant.some(p => { const s = String(p?.country_code || '').trim().toUpperCase(); return (s === 'GB' ? 'UK' : s) === countryCode; })) {
+      setCountryCode(sameGrant[0].country_code, { reload: false });
     }
+    say(`已确认并启用 ${names} 广告账户，服务器将自动同步报表与设置；工作台页面可以关闭。`);
     await refresh();
   }));
   el('disable').addEventListener('click', action(async () => {
+    const startEpoch = contextEpoch;
+    const grantId = el('disable').dataset.grantId;
+    const targetRegion = safeSiteInfo(countryCode).region;
+    if (!storeId || !grantId || !targetRegion || el('disable').dataset.storeId !== storeId || el('disable').dataset.countryCode !== countryCode) return;
     const region = el('disable').dataset.region || 'NA';
     const shared = el('disable').dataset.shared === '1';
     const label = shared ? '全球联合授权（会同时停用 US 与复用该授权的欧洲站点）' : (region === 'EU' ? '欧洲大区 (EU：DE/FR/ES/IT/UK)' : '北美大区 (NA：US)');
     if (!globalThis.confirm(`停用当前店铺 ${label} 的 Ads 接入并清除服务器授权凭据？已保存报表保留。`)) return;
-    await call(`/ads-auth/authorizations/${el('disable').dataset.grantId}/disable`, { method: 'POST', body: { storeId } });
+    await call(`/ads-auth/authorizations/${grantId}/disable`, { method: 'POST', body: { storeId } });
+    if (startEpoch !== contextEpoch) return;
     clearLink();
     await refresh();
+    if (startEpoch !== contextEpoch) return;
     say(`当前店铺 ${label} Ads 接入已停用。`);
   }));
   el('refresh').addEventListener('click', () => { error(null); refresh(); });
   for (const key of ['ownership', 'auto']) el(key).addEventListener('change', () => error(null));
   el('store').addEventListener('change', () => {
-    revision++; storeId = el('store').value; requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
+    revision++; resetContextRequests(); resetDetailRequests();
+    storeId = el('store').value; requestId = null; clearLink(); profiles = []; selectedProfiles = new Set();
     el('profiles').dataset.signature = ''; el('confirm-panel').hidden = true;
-    stView?.resetForStore(); amView?.resetForStore(); cdView?.resetForStore(); kbView?.resetForStore(); pwView?.resetForStore(); nmView?.resetForStore(); ocView?.resetForStore(); kpView?.resetForStore(); thView?.resetForStore();
+    clearStoreAuthState();
+    clearOverviewDailyDisplay();
+    if (storeId) say(DEFAULT_READY_STATUS);
+    amLoadedKey = ''; stLoadedKey = '';
+    stView?.resetForStore(); amView?.resetForStore({ countryCode }); cdView?.resetForStore();
+    teardownKnownSiteViews();
+    resetHelpAssistantForContext();
     if (detailOpen) setTab('ads-manage', { reloadView: false });
-    error(null); refresh();
+    controls(); error(null); refresh();
   });
   el('country').addEventListener('change', () => {
     revision++; error(null); setCountryCode(el('country').value, { reload: true });
@@ -679,21 +1129,34 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
 
   async function init() {
     try {
-      stores = (await call('/ads-auth/stores')).stores;
+      stores = (await call('/ads-auth/stores', { contextScoped: false })).stores;
       if (disposed) return;
+      storesInitialized = true;
       el('store').replaceChildren();
       for (const s of stores) { const o = document.createElement('option'); o.value = s.id; o.textContent = s.name; el('store').append(o); }
-      const urlTarget = parseCampaignFromUrl();
-      if (urlTarget?.storeId && stores.some(s => s.id === urlTarget.storeId)) { storeId = urlTarget.storeId; el('store').value = storeId; }
-      else { storeId = stores[0]?.id ?? ''; }
-      if (urlTarget?.countryCode) {
-        countryCode = normalizeSiteCode(urlTarget.countryCode);
-        el('country').value = countryCode;
+      if (pendingInitUrl.storeId) {
+        if (stores.some(s => s.id === pendingInitUrl.storeId)) {
+          storeId = pendingInitUrl.storeId;
+          el('store').value = storeId;
+        } else {
+          invalidateUnavailableStoreContext('链接中指定的店铺不可访问或已失效，已停止加载。');
+          return;
+        }
+      } else {
+        storeId = stores[0]?.id ?? '';
       }
       controls();
+      helpAssistant?.refreshContext();
       say(storeId ? '顶部可随时切换美国 US 或欧洲五国（DE/FR/ES/IT/UK）；未绑定的站点先在下方选择大区完成授权即可自动同步。' : '尚未登记可访问的试点店铺，请联系工作台管理员。');
-      if (urlTarget?.campaignId && storeId) { openCampaign(urlTarget.campaignId, '', { pushUrl: false, countryCode }); await refresh({ skipSubView: true }); }
-      else { await refresh(); }
+      if (pendingInitUrl.campaignId && storeId && !userChangedTabDuringInit && !userChangedCountryDuringInit) {
+        openCampaign(pendingInitUrl.campaignId, '', { pushUrl: false, countryCode, storeId });
+        await refresh({ skipSubView: true });
+      } else {
+        if ((userChangedTabDuringInit || userChangedCountryDuringInit) && parseCampaignFromUrl()?.campaignId) {
+          syncCampaignUrl(null, { replace: true });
+        }
+        await refresh();
+      }
     } catch (e) { if (disposed) return; error(e); say('暂时无法读取接入状态。'); controls(); }
   }
   if (typeof document !== 'undefined') {
@@ -702,10 +1165,10 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   init();
   timer = setInterval(() => {
     if (authorizationUrl && Date.now() >= expiresAt) { clearLink(); say('链接已过期，请重新生成。'); }
-    if (!busy && !detailOpen && activeTab === 'overview') refresh();
+    if (!busy && activeRefreshRev !== revision && !detailOpen && activeTab === 'overview') refresh({ skipSubView: true });
   }, pollMs);
   return {
     refresh, setTab, openCampaign, closeCampaign,
-    destroy() { disposed = true; clearInterval(timer); helpAssistant?.destroy(); if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('popstate', onPopState); lifecycle.abort(); clearLink(); root.replaceChildren(); },
+    destroy() { disposed = true; clearInterval(timer); resetContextRequests(); resetDetailRequests(); teardownKnownSiteViews(); helpAssistant?.destroy(); if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('popstate', onPopState); lifecycle.abort(); clearLink(); root.replaceChildren(); },
   };
 }

@@ -1,5 +1,82 @@
 import { createCampaignLink } from './campaign-link.mjs';
-import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+import { SITES } from './sites.mjs?v=20261216-eu-s1';
+
+const KNOWN_SITE_BY_CODE = new Map(SITES.map(s => [s.code, s]));
+const KNOWN_CURRENCY_SYMBOLS = Object.freeze({
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  CAD: 'CA$',
+  MXN: 'MX$',
+  JPY: '¥',
+});
+
+function normalizeRawCountry(raw) {
+  if (raw == null) return 'US';
+  const s = String(raw).trim().toUpperCase();
+  if (!s) return 'US';
+  return s === 'GB' ? 'UK' : s;
+}
+
+function siteShortLabel(cc) {
+  return KNOWN_SITE_BY_CODE.get(cc)?.shortLabel || `站点 ${cc}`;
+}
+
+function normalizeKnownSite(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toUpperCase();
+  if (!s) return null;
+  const code = s === 'GB' ? 'UK' : s;
+  return KNOWN_SITE_BY_CODE.has(code) ? code : null;
+}
+
+function normalizeCurrencyCode(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(s) ? s : null;
+}
+
+function resolveCurrencyContext({ responseCurrency = null, responseCountry = null, expectedCountry = null } = {}) {
+  const rawExpCountry = expectedCountry != null ? String(expectedCountry).trim().toUpperCase() : '';
+  const normExpCountry = rawExpCountry === 'GB' ? 'UK' : rawExpCountry;
+  const rawResCountry = responseCountry != null ? String(responseCountry).trim().toUpperCase() : '';
+  const normResCountry = rawResCountry === 'GB' ? 'UK' : rawResCountry;
+  const expSite = normalizeKnownSite(normExpCountry);
+  const resSite = normalizeKnownSite(normResCountry);
+  const resCur = normalizeCurrencyCode(responseCurrency);
+  const rawResCur = responseCurrency != null ? String(responseCurrency).trim().toUpperCase() : '';
+
+  if (normExpCountry && normResCountry && normResCountry !== normExpCountry) {
+    return { code: null, prefix: '', symbol: null, conflict: true, reason: `期望站点 ${normExpCountry}，响应站点 ${normResCountry}` };
+  }
+
+  const effectiveSite = resSite || expSite;
+  const expectedCurForSite = effectiveSite ? KNOWN_SITE_BY_CODE.get(effectiveSite).currency : null;
+  if (expectedCurForSite && rawResCur) {
+    if (!resCur || resCur !== expectedCurForSite) {
+      return { code: null, prefix: '', symbol: null, conflict: true, reason: `站点 ${effectiveSite} 期望币种 ${expectedCurForSite}，响应币种 ${rawResCur}` };
+    }
+  }
+
+  if (rawResCur && !resCur) {
+    return { code: null, prefix: '', symbol: null, conflict: true, reason: `无效币种代码 ${rawResCur}` };
+  }
+
+  const code = resCur || expectedCurForSite || null;
+  if (!code) {
+    return { code: null, prefix: '', symbol: null, conflict: false, reason: 'missing_currency' };
+  }
+  const knownSym = KNOWN_CURRENCY_SYMBOLS[code] ?? null;
+  return { code, prefix: knownSym ?? `${code} `, symbol: knownSym, conflict: false, reason: null };
+}
+
+function fmtMoneyWithCtx(v, curCtx) {
+  if (v == null || v === '') return '—';
+  const num = Number(v);
+  if (!Number.isFinite(num)) return '—';
+  if (!curCtx || curCtx.conflict || !curCtx.prefix) return '—';
+  return `${curCtx.prefix}${num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
 
 const MATCH_LABELS = {
   EXACT: '精准 EXACT',
@@ -24,8 +101,13 @@ const fmtSignedMoney = (a, b) => {
 };
 
 export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, getCountryCode = null, onError, onOpenCampaign = null }) {
-  const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
-  const activeCurrency = () => state.lastMeta?.currency || siteInfo(activeCountry()).currency;
+  const activeCountry = () => normalizeRawCountry(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
+  const activeCurrencyCtx = (responseCurrency = null, responseCountry = null) => resolveCurrencyContext({
+    responseCurrency: responseCurrency ?? state.lastMeta?.currency ?? state.lastMeta?.binding?.currencyCode ?? null,
+    responseCountry: responseCountry ?? state.lastMeta?.binding?.countryCode ?? null,
+    expectedCountry: activeCountry(),
+  });
+  const activeCurrency = () => activeCurrencyCtx().code || '';
   const state = {
     startDate: '',
     endDate: '',
@@ -60,7 +142,57 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   }
 
   function breakdownCacheKey(termNorm) {
-    return `${getStoreId()}|${activeCountry()}|${state.startDate}|${state.endDate}|${createdScopeKey()}|${termNorm}`;
+    const pid = state.lastMeta?.binding?.profileId != null ? String(state.lastMeta.binding.profileId) : '';
+    const cur = state.lastMeta?.currency || activeCurrency() || '';
+    return `${getStoreId()}|${activeCountry()}|${pid}|${cur}|${state.startDate}|${state.endDate}|${createdScopeKey()}|${termNorm}`;
+  }
+
+  function validateBreakdownAttribution(data, cc) {
+    const expectedProfile = state.lastMeta?.binding?.profileId != null ? String(state.lastMeta.binding.profileId).trim() : null;
+    const expectedListCur = state.lastMeta?.currency ? normalizeCurrencyCode(state.lastMeta.currency) : null;
+    const rawCountries = [data?.countryCode, data?.marketplace?.countryCode, data?.binding?.countryCode]
+      .filter(v => v != null && String(v).trim() !== '')
+      .map(v => { const s = String(v).trim().toUpperCase(); return s === 'GB' ? 'UK' : s; });
+    const rawProfiles = [data?.profileId, data?.marketplace?.profileId, data?.binding?.profileId]
+      .filter(v => v != null && String(v).trim() !== '')
+      .map(v => String(v).trim());
+    const rawCurrencies = [
+      data?.currency,
+      data?.currencyCode,
+      data?.marketplace?.currency,
+      data?.marketplace?.currencyCode,
+      data?.binding?.currency,
+      data?.binding?.currencyCode,
+    ]
+      .filter(v => v != null && String(v).trim() !== '')
+      .map(v => String(v).trim().toUpperCase());
+
+    const uniqCountries = [...new Set(rawCountries)];
+    const uniqProfiles = [...new Set(rawProfiles)];
+    const uniqCurrencies = [...new Set(rawCurrencies)];
+    const layerConflictReason = uniqCountries.length > 1
+      ? `响应多层站点字段冲突（${uniqCountries.join(' / ')}）`
+      : uniqProfiles.length > 1
+        ? `响应多层账户字段冲突（${uniqProfiles.join(' / ')}）`
+        : uniqCurrencies.length > 1
+          ? `响应多层币种字段冲突（${uniqCurrencies.join(' / ')}）`
+          : null;
+
+    const bCurCtx = resolveCurrencyContext({
+      responseCurrency: uniqCurrencies[0] ?? null,
+      responseCountry: uniqCountries[0] ?? null,
+      expectedCountry: cc,
+    });
+    const profileMismatch = Boolean(expectedProfile && uniqProfiles.length > 0 && uniqProfiles[0] !== expectedProfile);
+    const listCurMismatch = Boolean(expectedListCur && bCurCtx.code && bCurCtx.code !== expectedListCur);
+    if (layerConflictReason || bCurCtx.conflict || profileMismatch || listCurMismatch) {
+      const reason = layerConflictReason
+        || (bCurCtx.conflict ? bCurCtx.reason : null)
+        || (profileMismatch ? `账户不匹配（期望 ${expectedProfile}，返回 ${uniqProfiles[0]}）` : null)
+        || `币种与主表不一致（期望 ${expectedListCur}，返回 ${bCurCtx.code}）`;
+      return { ok: false, reason };
+    }
+    return { ok: true, curCtx: bCurCtx };
   }
 
   function appendCreatedParams(p) {
@@ -83,7 +215,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         </div>
         <div class="ads-row">
           <button class="ads-button" type="button" data-st-reset>重置筛选</button>
-          <button class="ads-button ads-primary" type="button" data-st-export>导出 CSV</button>
+          <button class="ads-button ads-primary" type="button" data-st-export disabled>导出 CSV</button>
         </div>
       </div>
       <p class="st-note">口径说明：SP 搜索词报表仅包含至少被点击 1 次的搜索词（0 点击曝光不入表），总花费略低于活动日报属亚马逊官方口径；比率分母为 0 显示 —；广告组含多个 ASIN 时仅标组级对照，不按单个 ASIN 强行拆分。</p>
@@ -153,7 +285,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
           <input type="number" min="0" step="1" data-st-min-clicks placeholder="0">
         </label>
         <label class="st-field st-field-sm">
-          <span>花费 ≥ USD</span>
+          <span data-st-min-cost-label>花费 ≥</span>
           <input type="number" min="0" step="0.01" data-st-min-cost placeholder="0">
         </label>
         <label class="st-field">
@@ -249,6 +381,37 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
   const el = k => container.querySelector(`[data-st-${k}]`);
 
+  function syncCurrencyLabels(curCode = activeCurrency()) {
+    const code = curCode || '';
+    if (el('min-cost-label')) el('min-cost-label').textContent = code ? `花费 ≥ ${code}` : '花费 ≥';
+    if (el('th-cost')) el('th-cost').textContent = code ? `花费 ${code}` : '花费';
+    if (el('th-sales')) el('th-sales').textContent = code ? `7天销售 ${code}` : '7天销售';
+    if (el('rec-cost')) el('rec-cost').textContent = code ? `花费 ${code}` : '花费';
+    if (el('rec-sales')) el('rec-sales').textContent = code ? `7天销售额 ${code}` : '7天销售额';
+  }
+
+  function clearRenderedData(message = '正在切换站点/店铺，暂未加载新数据…') {
+    state.terms = [];
+    el('cards').replaceChildren();
+    el('reconcile-wrap').hidden = true;
+    el('reconcile').replaceChildren();
+    const tbody = el('tbody');
+    tbody.replaceChildren();
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 11;
+    td.textContent = message;
+    tr.append(td);
+    tbody.append(tr);
+    el('scope').textContent = message;
+    el('count').textContent = '';
+    el('page-info').textContent = '—';
+    el('prev').disabled = true;
+    el('next').disabled = true;
+    el('export').disabled = true;
+  }
+  syncCurrencyLabels();
+
   function buildParams({ includePaging = true } = {}) {
     const storeId = getStoreId();
     const p = new URLSearchParams({ storeId, countryCode: activeCountry() });
@@ -271,16 +434,16 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     return p;
   }
 
-  function renderCards(summary, currencyCode = activeCurrency()) {
+  function renderCards(summary, curCtx = activeCurrencyCtx()) {
     const wrap = el('cards');
     wrap.replaceChildren();
     if (!summary) return;
-    const sym = currencySymbol(currencyCode);
+    const curLabel = curCtx?.code || '—';
     const items = [
       ['匹配搜索词', fmtInt(summary.termCount), `明细行 ${fmtInt(summary.rowCount)}`],
       ['曝光 / 点击', `${fmtInt(summary.impressions)} / ${fmtInt(summary.clicks)}`, `CTR ${fmtPct(summary.ctr)}`],
-      [`总花费 ${currencyCode}`, `${sym}${fmtMoney(summary.cost)}`, `CPC ${summary.cpc == null ? '—' : sym + fmtMoney(summary.cpc)}`],
-      [`7天销售额 ${currencyCode}`, `${sym}${fmtMoney(summary.sales7d)}`, `ROAS ${fmtRatio(summary.roas)}`],
+      [`总花费 ${curLabel}`, fmtMoneyWithCtx(summary.cost, curCtx), `CPC ${fmtMoneyWithCtx(summary.cpc, curCtx)}`],
+      [`7天销售额 ${curLabel}`, fmtMoneyWithCtx(summary.sales7d, curCtx), `ROAS ${fmtRatio(summary.roas)}`],
       ['7天订单 / 销量', `${fmtInt(summary.purchases7d)} / ${fmtInt(summary.unitsSold7d)}`, `转化率 ${fmtPct(summary.cvr)}`],
       ['ACOS', fmtPct(summary.acos), '按合计分子分母重算'],
     ];
@@ -352,6 +515,21 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     }
   }
 
+  function extractBreakdownCurrency(breakdown) {
+    if (!breakdown || typeof breakdown !== 'object') return null;
+    for (const v of [
+      breakdown.currency,
+      breakdown.currencyCode,
+      breakdown.marketplace?.currency,
+      breakdown.marketplace?.currencyCode,
+      breakdown.binding?.currency,
+      breakdown.binding?.currencyCode,
+    ]) {
+      if (v != null && String(v).trim() !== '') return String(v).trim().toUpperCase();
+    }
+    return null;
+  }
+
   function renderDrawerHeader(termObj, breakdown) {
     const titleEl = el('drawer-title');
     titleEl.replaceChildren();
@@ -381,14 +559,14 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
     const kpis = el('drawer-kpis');
     kpis.replaceChildren();
-    const cur = breakdown?.currency || activeCurrency();
-    const sym = currencySymbol(cur);
+    const drawerCurCtx = activeCurrencyCtx(extractBreakdownCurrency(breakdown), null);
+    const cur = drawerCurCtx.code || '—';
     const zeroOrder = Number(termObj.purchases7d || 0) === 0 && Number(termObj.cost || 0) > 0;
     const metrics = [
       ['曝光', fmtInt(termObj.impressions), ''],
       ['点击 / CTR', `${fmtInt(termObj.clicks)} (${fmtPct(termObj.ctr)})`, ''],
-      [`花费 ${cur}`, `${sym}${fmtMoney(termObj.cost)}`, ''],
-      [`7天销售 ${cur}`, `${sym}${fmtMoney(termObj.sales7d)}`, ''],
+      [`花费 ${cur}`, fmtMoneyWithCtx(termObj.cost, drawerCurCtx), ''],
+      [`7天销售 ${cur}`, fmtMoneyWithCtx(termObj.sales7d, drawerCurCtx), ''],
       ['7天订单', fmtInt(termObj.purchases7d), zeroOrder ? 'is-attn' : ''],
       ['ACOS', fmtPct(termObj.acos), zeroOrder ? 'is-attn' : (termObj.acos != null && Number(termObj.acos) <= 0.25 ? 'is-ok' : '')],
     ];
@@ -451,6 +629,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
               campaignId: p.campaignId,
               campaignName: p.campaignName,
               storeId: getStoreId(),
+              countryCode: activeCountry(),
               onOpenCampaign,
             }),
             document.createTextNode(` (${p.campaignStatus})`),
@@ -482,7 +661,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     } else {
       const dTable = document.createElement('table');
       dTable.className = 'st-sub-table st-drawer-table st-drawer-daily';
-      const dCur = breakdown?.currency || activeCurrency();
+      const dCur = activeCurrencyCtx(extractBreakdownCurrency(breakdown), null).code || '—';
       dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 ${dCur}</th><th class="ads-number">7天销售 ${dCur}</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
       const dBody = document.createElement('tbody');
       if (!breakdown.daily.length) {
@@ -535,17 +714,22 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     el('drawer').hidden = false;
     syncActiveRowHighlight();
 
+    const reqStoreId = getStoreId();
     const cc = activeCountry();
     const cacheKey = breakdownCacheKey(termObj.searchTermNorm);
+    const body = el('drawer-body');
     if (state.breakdownCache.has(cacheKey)) {
       const cached = state.breakdownCache.get(cacheKey);
-      renderDrawerHeader(termObj, cached);
-      renderDrawerBody(cached);
-      return;
+      const check = validateBreakdownAttribution(cached, cc);
+      if (check.ok) {
+        renderDrawerHeader(termObj, cached);
+        renderDrawerBody(cached);
+        return;
+      }
+      state.breakdownCache.delete(cacheKey);
     }
 
     renderDrawerHeader(termObj, null);
-    const body = el('drawer-body');
     body.replaceChildren();
     const loading = document.createElement('p');
     loading.className = 'st-drawer-msg';
@@ -553,13 +737,23 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     body.append(loading);
 
     try {
-      const p = new URLSearchParams({ storeId: getStoreId(), countryCode: cc, termNorm: termObj.searchTermNorm });
+      const p = new URLSearchParams({ storeId: reqStoreId, countryCode: cc, termNorm: termObj.searchTermNorm });
       if (state.startDate) p.set('startDate', state.startDate);
       if (state.endDate) p.set('endDate', state.endDate);
       appendCreatedParams(p);
       const data = await call(`/ads-auth/search-terms/breakdown?${p.toString()}`);
+      if (rev !== state.drawerRev || state.activeTermNorm !== termObj.searchTermNorm || activeCountry() !== cc || getStoreId() !== reqStoreId) return;
+      const check = validateBreakdownAttribution(data, cc);
+      if (!check.ok) {
+        el('drawer-kpis').replaceChildren();
+        body.replaceChildren();
+        const errP = document.createElement('p');
+        errP.className = 'st-drawer-msg';
+        errP.textContent = `⚠ 明细数据归属异常（${check.reason}），已停止显示金额。`;
+        body.append(errP);
+        return;
+      }
       state.breakdownCache.set(cacheKey, data);
-      if (rev !== state.drawerRev || state.activeTermNorm !== termObj.searchTermNorm) return;
       renderDrawerHeader(termObj, data);
       renderDrawerBody(data);
     } catch (e) {
@@ -663,9 +857,65 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     const storeId = getStoreId();
     if (!storeId) return;
     const rev = ++state.revision;
+    const cc = activeCountry();
+    closeDrawer({ restoreFocus: false });
+    clearRenderedData('正在加载搜索词数据…');
+    syncCurrencyLabels(resolveCurrencyContext({ expectedCountry: cc }).code);
     try {
       const data = await call(`/ads-auth/search-terms?${buildParams().toString()}`);
-      if (rev !== state.revision) return;
+      if (rev !== state.revision || getStoreId() !== storeId || activeCountry() !== cc) return;
+      const resBinding = data.meta?.binding && typeof data.meta.binding === 'object' ? data.meta.binding : null;
+      const resCountry = resBinding?.countryCode != null ? String(resBinding.countryCode).trim() : '';
+      const resProfileId = resBinding?.profileId != null ? String(resBinding.profileId).trim() : '';
+      const metaCurRaw = data.meta?.currency != null ? String(data.meta.currency).trim() : '';
+      const bindingCurRaw = resBinding?.currencyCode != null ? String(resBinding.currencyCode).trim() : '';
+      const metaCurNorm = normalizeCurrencyCode(metaCurRaw);
+      const bindingCurNorm = normalizeCurrencyCode(bindingCurRaw);
+      const dualCurConflict = Boolean(
+        (metaCurRaw && !metaCurNorm)
+        || (bindingCurRaw && !bindingCurNorm)
+        || (metaCurNorm && bindingCurNorm && metaCurNorm !== bindingCurNorm),
+      );
+      const hasTerms = Array.isArray(data.terms) && data.terms.length > 0;
+      const rec = data.meta?.reconciliation;
+      const hasReconcileData = Boolean(rec && ['campaignDaily', 'advertisedProduct', 'searchTerm'].some(k => {
+        const r = rec[k];
+        return r && (
+          Number(r.rows ?? 0) > 0
+          || Number(r.days ?? 0) > 0
+          || Number(r.cost ?? 0) !== 0
+          || Number(r.sales_7d ?? 0) !== 0
+          || Number(r.impressions ?? 0) > 0
+          || Number(r.clicks ?? 0) > 0
+        );
+      }));
+      const hasNonZeroSummary = Number(data.totalTerms ?? 0) > 0
+        || Number(data.summary?.termCount ?? 0) > 0
+        || Number(data.summary?.rowCount ?? 0) > 0
+        || ['cost', 'sales7d', 'cpc'].some(k => data.summary?.[k] != null && Number(data.summary[k]) !== 0)
+        || hasReconcileData;
+      const bindingEmptyObj = Boolean(resBinding && Object.keys(resBinding).length === 0);
+      const incompleteBindingWithData = (hasTerms || hasNonZeroSummary)
+        && (!resBinding || !resCountry || !resProfileId || !bindingCurRaw || !metaCurRaw);
+
+      const rawCurCtx = resolveCurrencyContext({
+        responseCurrency: metaCurRaw || bindingCurRaw || null,
+        responseCountry: resCountry || null,
+        expectedCountry: cc,
+      });
+      if (rawCurCtx.conflict || dualCurConflict || bindingEmptyObj || incompleteBindingWithData) {
+        const reason = dualCurConflict
+          ? `双币种字段冲突（meta.currency=${metaCurRaw || '空'}，binding.currencyCode=${bindingCurRaw || '空'}）`
+          : rawCurCtx.conflict
+            ? rawCurCtx.reason
+            : '响应缺少完整站点、账户或币种归属信息';
+        state.lastMeta = null;
+        closeDrawer({ restoreFocus: false });
+        clearRenderedData(`⚠ 搜索词数据归属站点/币种异常（${reason}），已停止显示金额。`);
+        el('count').textContent = '数据归属异常';
+        return null;
+      }
+      const curCtx = rawCurCtx;
       state.lastMeta = data.meta;
       const avail = data.meta.availableDateRange;
       const applied = data.meta.appliedDateRange;
@@ -673,28 +923,29 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
         if (!state.startDate) { state.startDate = applied.startDate; el('start').value = applied.startDate; }
         if (!state.endDate) { state.endDate = applied.endDate; el('end').value = applied.endDate; }
       }
-      const cc = activeCountry();
-      const sInfo = siteInfo(cc);
-      const cur = data.meta.currency || sInfo.currency;
-      if (el('th-cost')) el('th-cost').textContent = `花费 ${cur}`;
-      if (el('th-sales')) el('th-sales').textContent = `7天销售 ${cur}`;
-      if (el('rec-cost')) el('rec-cost').textContent = `花费 ${cur}`;
-      if (el('rec-sales')) el('rec-sales').textContent = `7天销售额 ${cur}`;
+      const cur = curCtx.code || '—';
+      syncCurrencyLabels(curCtx.code);
       if (avail) {
         el('start').min = avail.minDate; el('start').max = avail.maxDate;
         el('end').min = avail.minDate; el('end').max = avail.maxDate;
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${sInfo.shortLabel} · ${cur} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
+        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${siteShortLabel(cc)} · ${cur} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
       } else {
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${sInfo.shortLabel} · 暂无已入库的搜索词日报。`;
+        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${siteShortLabel(cc)} · 暂无已入库的搜索词日报。`;
       }
       if (el('reconcile-summary')) {
         el('reconcile-summary').textContent = data.meta.createdRange?.active
           ? '同区间全站三表对账（搜索词 vs 推广商品 vs 活动日报 · 全站基准，未按新增广告筛选）'
           : '同区间三表对账（搜索词 vs 推广商品 vs 活动日报）';
       }
-      renderAsinOptions(data.facets.asins);
-      renderCards(data.summary, cur);
-      renderReconcile(data.meta.reconciliation);
+      renderAsinOptions(data.facets?.asins || []);
+      if (resBinding) {
+        renderCards(data.summary, curCtx);
+        renderReconcile(data.meta.reconciliation);
+      } else {
+        el('cards').replaceChildren();
+        el('reconcile-wrap').hidden = true;
+        el('reconcile').replaceChildren();
+      }
       renderTable(data.terms);
 
       const total = data.totalTerms;
@@ -707,7 +958,11 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       el('export').disabled = total === 0;
       return data;
     } catch (e) {
-      if (rev === state.revision) onError?.(e);
+      if (rev === state.revision) {
+        state.lastMeta = null;
+        clearRenderedData('搜索词加载失败，请重试。');
+        onError?.(e);
+      }
       return null;
     }
   }
@@ -783,6 +1038,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   el('prev').addEventListener('click', () => { state.offset = Math.max(0, state.offset - state.limit); load(); });
   el('next').addEventListener('click', () => { state.offset += state.limit; load(); });
   el('export').addEventListener('click', async () => {
+    if (!getStoreId()) return;
     try {
       const p = buildParams({ includePaging: false });
       const res = await callRaw(`/ads-auth/search-terms/export?${p.toString()}`);
@@ -832,12 +1088,17 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       return load();
     },
     resetForStore() {
+      state.revision += 1;
+      state.drawerRev += 1;
+      state.lastMeta = null;
       state.startDate = ''; state.endDate = ''; state.offset = 0;
       state.lastSyncedStatsKey = '';
       state.externalCreated = { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' };
       state.breakdownCache.clear();
       closeDrawer({ restoreFocus: false });
       el('start').value = ''; el('end').value = '';
+      clearRenderedData('正在切换站点/店铺，等待加载新数据…');
+      syncCurrencyLabels(resolveCurrencyContext({ expectedCountry: activeCountry() }).code);
     },
   };
 }
