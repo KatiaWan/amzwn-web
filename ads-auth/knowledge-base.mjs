@@ -513,10 +513,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <p class="ads-subtle kb-card-meta" data-kb-battle-meta>正在加载本周作战总表…</p>
               </div>
               <div class="kb-card-actions">
+                <button type="button" class="ads-button kb-btn-xs kb-toggle-comps-btn" data-kb-toggle-comps hidden title="默认收起竞品自然位列，聚焦自家埋词、投放与建议；点击可随时展开或收起">👁 展开竞品自然位 ▸</button>
                 <button type="button" class="ads-button kb-btn-xs" data-kb-rename-comps hidden title="为已填竞品 ASIN 设置自定义名称，在表头一眼区分谁是谁">✎ 命名竞品</button>
               </div>
             </div>
             <p class="ads-subtle kb-reverse-meta" data-kb-reverse-meta></p>
+            <div class="kb-usage-banner" data-kb-usage-banner hidden></div>
             <div class="kb-source-row">
               <p class="ads-subtle kb-source-note">自然位来自西柚「近 7 天」反查，只算纯自然搜索位；词流量是估算相对值，不等于搜索量；首次反查无前一周快照，走势需第二周才出现。</p>
               <details class="kb-guide-details" data-kb-rank-guide>
@@ -532,7 +534,21 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
               </details>
             </div>
             <p class="ads-error" data-kb-battle-error role="alert" hidden></p>
-            <div class="kb-filter-bar" data-kb-battle-filters role="tablist" aria-label="作战总表分组筛选"></div>
+            <div class="kb-battle-toolbar">
+              <div class="kb-filter-bar" data-kb-battle-filters role="tablist" aria-label="作战总表分组筛选"></div>
+              <label class="kb-usage-filter-wrap">
+                <span class="ads-subtle">使用位置：</span>
+                <select class="kb-input kb-usage-filter-select" data-kb-usage-filter aria-label="按自家使用位置筛选">
+                  <option value="all">全部位置</option>
+                  <option value="high_gap">⚠️ 缺标题或缺SP精准（核心/出单词）</option>
+                  <option value="sp_live">有在投 SP 词</option>
+                  <option value="sp_paused_only">仅剩已停 SP 词</option>
+                  <option value="sp_shared">⚠️ 含多品混投</option>
+                  <option value="listing_hit">已埋标题或五点</option>
+                  <option value="none">未埋未投</option>
+                </select>
+              </label>
+            </div>
             <div class="ads-table-wrap kb-battle-table-wrap kb-matrix-wrap">
               <table class="kb-battle-table kb-sticky-first" data-kb-battle-table>
                 <thead data-kb-battle-thead></thead>
@@ -740,6 +756,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           <div class="kb-cm-tabs" data-kb-cm-tabs role="tablist" aria-label="本库竞品列表"></div>
           <div data-kb-cm-detail></div>
         </div>
+      </div>
+    </div>
+
+    <div class="kb-modal-backdrop kb-usage-backdrop" data-kb-usage-modal hidden>
+      <div class="kb-usage-drawer" role="dialog" aria-modal="true" aria-labelledby="kb-usage-modal-title">
+        <div class="kb-usage-drawer-head">
+          <div>
+            <h3 id="kb-usage-modal-title" data-kb-usage-title>使用位置核验明细</h3>
+            <p class="ads-subtle kb-usage-drawer-sub" data-kb-usage-sub>基于自家 Listing 档案与 SP 四层投放核验 · 0 额外费用</p>
+          </div>
+          <button type="button" class="ads-button kb-btn-xs" data-kb-usage-close aria-label="关闭使用位置明细">关闭</button>
+        </div>
+        <div class="kb-usage-drawer-body" data-kb-usage-body></div>
       </div>
     </div>
   `;
@@ -1201,6 +1230,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   let battleData = null;
   let battleFilter = 'all';
+  let battleUsageFilter = 'all';
+  let showBattleComps = false;
   let reversing = false;
 
   const BATTLE_FILTERS = [
@@ -1233,14 +1264,248 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function filterBattleKeywords(list, filterKey) {
-    if (filterKey === 'core') return list.filter(k => (k.tags || []).includes('核心词') || (k.tags || []).includes('核心词（手动）'));
-    if (filterKey === 'dropped') return list.filter(k => k.trendFlag === 'dropped');
-    if (filterKey === 'chase') return list.filter(k => k.trendFlag === 'chase');
-    if (filterKey === 'stable') return list.filter(k => k.trendFlag === 'stable');
-    if (filterKey === 'rising_watch') return list.filter(k => k.trendFlag === 'rising_watch');
-    if (filterKey === 'broad') return list.filter(k => (k.tags || []).includes('泛流量'));
-    return list;
+  const SP_MATCH_CN = Object.freeze({ EXACT: 'SP精准', PHRASE: 'SP词组', BROAD: 'SP广泛' });
+
+  function evalBattleUsage(kw, usageMeta) {
+    const u = kw?.usage || null;
+    const sp = u?.sp || { exact: 'none', phrase: 'none', broad: 'none', liveCount: 0, pausedCount: 0, hasShared: false, totalCount: 0, configs: [] };
+    const hasProfile = Boolean(usageMeta?.hasProfile);
+    const titleHit = Boolean(hasProfile && (u?.titleExact || u?.titleBag));
+    const titleBagOnly = Boolean(hasProfile && !u?.titleExact && u?.titleBag);
+    const bulletExact = Array.isArray(u?.bulletExact) ? u.bulletExact : [];
+    const bulletBag = Array.isArray(u?.bulletBag) ? u.bulletBag : [];
+    const bulletHit = Boolean(hasProfile && (bulletExact.length > 0 || bulletBag.length > 0));
+    const bulletBagOnly = Boolean(hasProfile && bulletExact.length === 0 && bulletBag.length > 0);
+    const isHigh = (kw?.tags || []).some(t => t === '核心词' || t === '核心词（手动）' || t === '出单词');
+    const gaps = [];
+    if (isHigh && hasProfile && !titleHit) gaps.push('缺标题');
+    if (isHigh && sp.exact !== 'live' && sp.exact !== 'shared') gaps.push('缺SP精准');
+    const isEmpty = hasProfile && !titleHit && !bulletHit && sp.liveCount === 0 && sp.pausedCount === 0;
+    return { u, sp, hasProfile, titleHit, titleBagOnly, bulletExact, bulletBag, bulletHit, bulletBagOnly, isHigh, gaps, isEmpty };
+  }
+
+  function filterBattleKeywords(list, filterKey, usageKey = 'all', usageMeta = null) {
+    let out = list;
+    if (filterKey === 'core') out = out.filter(k => (k.tags || []).includes('核心词') || (k.tags || []).includes('核心词（手动）'));
+    else if (filterKey === 'dropped') out = out.filter(k => k.trendFlag === 'dropped');
+    else if (filterKey === 'chase') out = out.filter(k => k.trendFlag === 'chase');
+    else if (filterKey === 'stable') out = out.filter(k => k.trendFlag === 'stable');
+    else if (filterKey === 'rising_watch') out = out.filter(k => k.trendFlag === 'rising_watch');
+    else if (filterKey === 'broad') out = out.filter(k => (k.tags || []).includes('泛流量'));
+    if (usageKey && usageKey !== 'all') {
+      out = out.filter(k => {
+        const ev = evalBattleUsage(k, usageMeta);
+        if (usageKey === 'high_gap') return ev.gaps.length > 0;
+        if (usageKey === 'sp_live') return ev.sp.liveCount > 0;
+        if (usageKey === 'sp_paused_only') return ev.sp.liveCount === 0 && ev.sp.pausedCount > 0;
+        if (usageKey === 'sp_shared') return ev.sp.hasShared;
+        if (usageKey === 'listing_hit') return ev.titleHit || ev.bulletHit;
+        if (usageKey === 'none') return ev.isEmpty;
+        return true;
+      });
+    }
+    return out;
+  }
+
+  function appendHighlightedSnippet(container, text, keyword, isBagOnly = false) {
+    const raw = String(text ?? '');
+    const cleanKw = String(keyword ?? '').trim();
+    if (!raw || !cleanKw) {
+      container.textContent = raw || '—';
+      return;
+    }
+    const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let re = null;
+    if (!isBagOnly) {
+      const pat = cleanKw.split(/[\s\-]+/).filter(Boolean).map(escRe).join('[\\s\\-]+');
+      if (pat) re = new RegExp(`(${pat})`, 'gi');
+    } else {
+      const toks = [...new Set(cleanKw.toLowerCase().split(/[\s\-]+/).filter(t => t.length >= 2))];
+      if (toks.length) re = new RegExp(`(${toks.map(escRe).join('|')})`, 'gi');
+    }
+    if (!re) {
+      container.textContent = raw;
+      return;
+    }
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) container.append(document.createTextNode(raw.slice(last, m.index)));
+      const mk = document.createElement('mark');
+      mk.className = 'kb-usage-mark';
+      mk.textContent = m[0];
+      container.append(mk);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex += 1;
+    }
+    if (last < raw.length) container.append(document.createTextNode(raw.slice(last)));
+  }
+
+  function closeUsageModal() {
+    const modal = el('usage-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function openUsageModal(kw) {
+    const modal = el('usage-modal');
+    const titleEl = el('usage-title');
+    const subEl = el('usage-sub');
+    const bodyEl = el('usage-body');
+    if (!modal || !battleData) return;
+
+    const usageMeta = battleData.usageMeta || {};
+    const ev = evalBattleUsage(kw, usageMeta);
+    titleEl.textContent = `使用位置核验：「${kw.keyword}」`;
+    const metaParts = [
+      usageMeta.listingAsin ? `主推 ASIN：${usageMeta.listingAsin}` : null,
+      usageMeta.isCurrentSnapshotOnly ? '历史周提示：仅反映当前最新配置' : '实时读取已入库档案与 SP 四层实体',
+    ].filter(Boolean);
+    subEl.textContent = metaParts.join(' · ');
+    bodyEl.replaceChildren();
+
+    // Section 1: Listing Title & Bullets
+    const sec1 = document.createElement('section');
+    sec1.className = 'kb-usage-sec';
+    const h1 = document.createElement('div');
+    h1.className = 'kb-usage-sec-head';
+    const h1Title = document.createElement('strong');
+    h1Title.textContent = '1. 自家 Listing 文本匹配（标题 / 五点）';
+    const h1Pill = document.createElement('span');
+    h1Pill.className = `kb-upill ${ev.hasProfile ? (usageMeta.profileStale ? 'kb-upill-shared' : 'kb-upill-listing') : 'kb-upill-missing'}`;
+    h1Pill.textContent = !ev.hasProfile
+      ? '待建档'
+      : (usageMeta.profileStale ? `档案超30天（${fmtDateTime(usageMeta.profileUpdatedAt)}）` : `档案更新于 ${fmtDateTime(usageMeta.profileUpdatedAt)}`);
+    h1.append(h1Title, h1Pill);
+    sec1.append(h1);
+
+    if (!ev.hasProfile) {
+      const p = document.createElement('p');
+      p.className = 'ads-subtle';
+      p.textContent = '当前主推 ASIN 尚未生成 SP-API 产品理解档案，暂不判断标题和五点是否埋词；可在上方「🧠 产品理解」点击「重新生成」后自动比对。';
+      sec1.append(p);
+    } else {
+      const titleBox = document.createElement('div');
+      titleBox.className = 'kb-usage-snippet';
+      const titleHead = document.createElement('div');
+      titleHead.className = 'kb-usage-snippet-head';
+      const tLbl = document.createElement('strong');
+      tLbl.textContent = '商品标题（Title）';
+      const tBadge = document.createElement('span');
+      tBadge.className = ev.titleHit
+        ? (ev.titleBagOnly ? 'kb-upill kb-upill-listing-bag' : 'kb-upill kb-upill-listing')
+        : 'ads-subtle';
+      tBadge.textContent = ev.titleHit ? (ev.titleBagOnly ? '拆词全在' : '短语命中') : '未命中';
+      titleHead.append(tLbl, tBadge);
+      const tBody = document.createElement('div');
+      if (ev.titleHit) appendHighlightedSnippet(tBody, usageMeta.title || '', kw.keyword, ev.titleBagOnly);
+      else tBody.textContent = usageMeta.title || '—';
+      titleBox.append(titleHead, tBody);
+      sec1.append(titleBox);
+
+      const bullets = Array.isArray(usageMeta.bullets) ? usageMeta.bullets : [];
+      bullets.forEach((bText, idx) => {
+        const num = idx + 1;
+        const isExact = ev.bulletExact.includes(num);
+        const isBag = !isExact && ev.bulletBag.includes(num);
+        const bBox = document.createElement('div');
+        bBox.className = 'kb-usage-snippet';
+        const bHead = document.createElement('div');
+        bHead.className = 'kb-usage-snippet-head';
+        const bLbl = document.createElement('strong');
+        bLbl.textContent = `五点 #${num}`;
+        const bBadge = document.createElement('span');
+        bBadge.className = isExact
+          ? 'kb-upill kb-upill-listing'
+          : (isBag ? 'kb-upill kb-upill-listing-bag' : 'ads-subtle');
+        bBadge.textContent = isExact ? '短语命中' : (isBag ? '拆词全在' : '未命中');
+        bHead.append(bLbl, bBadge);
+        const bBody = document.createElement('div');
+        if (isExact || isBag) appendHighlightedSnippet(bBody, bText, kw.keyword, isBag);
+        else bBody.textContent = bText.length > 180 ? `${bText.slice(0, 180)}…` : bText;
+        bBox.append(bHead, bBody);
+        sec1.append(bBox);
+      });
+    }
+    bodyEl.append(sec1);
+
+    // Section 2: SP 4-layer targeting configs
+    const sec2 = document.createElement('section');
+    sec2.className = 'kb-usage-sec';
+    const h2 = document.createElement('div');
+    h2.className = 'kb-usage-sec-head';
+    const h2Title = document.createElement('strong');
+    h2Title.textContent = '2. 自家 SP 关键词投放四层核验（精准 / 词组 / 广泛）';
+    const h2Pill = document.createElement('span');
+    h2Pill.className = 'kb-upill kb-upill-sp';
+    h2Pill.textContent = `共 ${ev.sp.totalCount} 条（在投 ${ev.sp.liveCount} / 已停 ${ev.sp.pausedCount}）`;
+    h2.append(h2Title, h2Pill);
+    sec2.append(h2);
+
+    if (!ev.sp.configs?.length) {
+      const p = document.createElement('p');
+      p.className = 'ads-subtle';
+      p.textContent = '当前 SP 关键词实体表中未查到本知识库自家 ASIN 针对该词的关键词投放配置（若有广告花费，通常由自动广告或广泛/词组匹配带出）。';
+      sec2.append(p);
+    } else {
+      for (const cfg of ev.sp.configs) {
+        const rowDiv = document.createElement('div');
+        rowDiv.className = 'kb-usage-sp-row';
+        const left = document.createElement('div');
+        left.className = 'kb-usage-sp-main';
+        const topLine = document.createElement('div');
+        topLine.className = 'kb-usage-sp-top';
+        const mtTag = document.createElement('strong');
+        mtTag.textContent = `${SP_MATCH_CN[cfg.matchType] || cfg.matchType} · `;
+        topLine.append(mtTag, createCampaignLink({
+          campaignId: cfg.campaignId,
+          campaignName: cfg.campaignName,
+          storeId: battleData._storeId || getStoreId(),
+          countryCode: battleData._countryCode || countryCode,
+          onOpenCampaign: (ctx) => {
+            closeUsageModal();
+            onOpenCampaign?.(ctx);
+          },
+        }));
+        const agLine = document.createElement('div');
+        agLine.className = 'ads-subtle kb-usage-sp-sub';
+        agLine.textContent = `广告组：${cfg.adGroupName} · 出价 ${cfg.bid != null ? fmtMoney(cfg.bid) : '默认'}`;
+        const stateLine = document.createElement('div');
+        stateLine.className = 'ads-subtle kb-usage-sp-sub';
+        stateLine.textContent = `四层状态：活动(${cfg.campaignState}) → 广告组(${cfg.adGroupState}) → 投放词(${cfg.targetState}) → 自家商品(${cfg.ownPaEnabled ? 'ENABLED' : 'PAUSED'})`;
+        left.append(topLine, agLine, stateLine);
+        if (cfg.shared && cfg.otherAsins?.length) {
+          const shLine = document.createElement('div');
+          shLine.className = 'kb-usage-sp-shared';
+          shLine.textContent = `⚠️ 同广告组混投其他产品：${cfg.otherAsins.join('、')}`;
+          left.append(shLine);
+        }
+        const badge = document.createElement('span');
+        badge.className = `kb-upill ${!cfg.live ? 'kb-upill-paused' : (cfg.shared ? 'kb-upill-shared' : 'kb-upill-sp')}`;
+        badge.textContent = !cfg.live ? '已暂停' : (cfg.shared ? '在投·混投' : '正常在投');
+        rowDiv.append(left, badge);
+        sec2.append(rowDiv);
+      }
+    }
+    bodyEl.append(sec2);
+
+    // Section 3: Phase 2 unsupported notice (honest disclosure)
+    const sec3 = document.createElement('section');
+    sec3.className = 'kb-usage-sec kb-usage-sec-dashed';
+    const h3 = document.createElement('div');
+    h3.className = 'kb-usage-sec-head';
+    const h3Title = document.createElement('strong');
+    h3Title.textContent = '3. 二期待接入来源（暂未接入，绝不靠 AI 猜测）';
+    const h3Pill = document.createElement('span');
+    h3Pill.className = 'kb-upill kb-upill-none';
+    h3Pill.textContent = '暂未接入';
+    h3.append(h3Title, h3Pill);
+    const p3 = document.createElement('p');
+    p3.className = 'ads-subtle kb-usage-phase2-note';
+    p3.textContent = 'A+ 页面文案、SB 品牌广告及 SBV 视频广告关键词投放明细当前尚未接入数据源，暂标为「暂未接入」而非「未使用」。';
+    sec3.append(h3, p3);
+    bodyEl.append(sec3);
+
+    modal.hidden = false;
   }
 
   function fmtMonthDayTime(iso) {
@@ -1252,6 +1517,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   }
 
   let editingAdviceKw = null;
+  let editingAdviceDraft = '';
   let selectedWeek = null;
   const expandedKwCampaigns = new Map(); // keyword -> { open, loading, campaigns, error }
 
@@ -1471,6 +1737,31 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       : '主推尚未填写毛利（先在上方填毛利或同步 vzmore）';
     meta.textContent = `周次：${battleData.weekStart} · 候选词 ${battleData.keywords?.length ?? 0} 个 · 标杆竞品：${benchAsin ? `${formatCompDisplay(compLabels, benchAsin)} ★` : '暂无'} · ${cpaRef}`;
     if (el('rename-comps')) el('rename-comps').hidden = comps.length === 0;
+    const toggleCompsBtn = el('toggle-comps');
+    if (toggleCompsBtn) {
+      toggleCompsBtn.hidden = comps.length === 0;
+      const alertCnt = Number(battleData.competitorAlertCount ?? 0);
+      const alertSuffix = !showBattleComps && alertCnt > 0 ? ` · ⚠️ ${alertCnt} 异常` : '';
+      toggleCompsBtn.textContent = showBattleComps
+        ? `▾ 收起竞品自然位 (${comps.length})`
+        : `👁 展开竞品自然位 (${comps.length}${alertSuffix}) ▸`;
+      toggleCompsBtn.classList.toggle('kb-toggle-comps-alert', !showBattleComps && alertCnt > 0);
+      toggleCompsBtn.setAttribute('aria-expanded', String(showBattleComps));
+    }
+    const usageMeta = battleData.usageMeta || null;
+    const usageBanner = el('usage-banner');
+    if (usageBanner) {
+      const notes = [];
+      if (usageMeta?.isCurrentSnapshotOnly) {
+        notes.push(`🕒 正在查看历史周（${battleData.weekStart}）：「使用位置（自家）」反映当前最新 Listing 与 SP 配置，不代表该历史周当时的投放状态。`);
+      }
+      if (usageMeta?.entitySyncWarning) {
+        notes.push(`⚠️ ${usageMeta.entitySyncWarning}`);
+      }
+      usageBanner.hidden = notes.length === 0;
+      usageBanner.textContent = notes.join(' ');
+    }
+    if (el('usage-filter')) el('usage-filter').value = battleUsageFilter;
 
     // Reverse run status line
     const lr = battleData.lastRun;
@@ -1526,16 +1817,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const ownCurrSub = fmtShortWeek(shownWeek);
     const ownPrevSub = fmtShortWeek(prevShownWeek);
     const baseCols = [
-      { label: '关键词', w: 210, num: false },
-      { label: '标签', w: 122, num: false },
-      { label: '词流量(估)', w: 94, num: true },
+      { label: '关键词', w: 196, num: false },
+      { label: '标签', w: 112, num: false },
+      { label: '使用位置（自家）', w: 184, num: false, title: '一期覆盖自家标题、五点、SP精准、SP词组、SP广泛；点击单元格可核验原文与四层状态' },
+      { label: '词流量(估)', w: 86, num: true },
       {
         label: ownCurrLabel,
         sub: ownCurrSub,
         title: shownWeek
           ? `当前表格展示的是 ${shownWeek} 周的主推 ASIN 自然搜索位${isViewingCurrentWeek ? '' : '（本周尚未反查或正在查看历史周）'}`
           : '',
-        w: 88,
+        w: 80,
         num: true,
       },
       {
@@ -1544,10 +1836,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         title: prevShownWeek
           ? `对比的是前一周（${prevShownWeek} 周）的主推 ASIN 自然搜索位；首次反查前无快照时显示 —`
           : '',
-        w: 80,
+        w: 72,
         num: true,
       },
-      { label: '变化', w: 72, num: true },
+      { label: '变化', w: 66, num: true },
     ];
     for (const col of baseCols) {
       const th = document.createElement('th');
@@ -1557,12 +1849,14 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         renderWeekHeaderCell(th, col.label, col.sub, col.title);
       } else {
         th.textContent = col.label;
+        if (col.title) th.title = col.title;
       }
       hTr.append(th);
     }
     const curKbForMon = kbs.find(x => x.id === selectedId);
     const compMonitorMap = battleData.competitorMonitor || curKbForMon?.competitorMonitor || {};
-    for (const ca of comps) {
+    const shownComps = showBattleComps ? comps : [];
+    for (const ca of shownComps) {
       const label = getCompLabel(compLabels, ca);
       const th = document.createElement('th');
       th.style.width = label ? '156px' : '106px';
@@ -1577,9 +1871,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       hTr.append(th);
     }
     const tailCols = [
-      { label: '近 30 天花费 / 订单 / CPA', w: 196, num: true },
-      { label: '规则判断', w: 260, num: false },
-      { label: 'AI 建议（可人工修改）', w: 270, num: false },
+      { label: '近 30 天花费 / 订单 / CPA', w: 184, num: true },
+      { label: '规则判断', w: 236, num: false },
+      { label: 'AI 建议（可人工修改）', w: 244, num: false },
     ];
     for (const col of tailCols) {
       const th = document.createElement('th');
@@ -1589,11 +1883,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       hTr.append(th);
     }
     bThead.append(hTr);
+    const bTable = el('battle-table');
+    if (bTable) bTable.classList.toggle('kb-battle-compact', !showBattleComps);
 
     // Battle Table Body
     bTbody.replaceChildren();
-    const visible = filterBattleKeywords(battleData.keywords || [], battleFilter);
-    const totalCols = baseCols.length + comps.length + tailCols.length;
+    const visible = filterBattleKeywords(battleData.keywords || [], battleFilter, battleUsageFilter, usageMeta);
+    const totalCols = baseCols.length + shownComps.length + tailCols.length;
     if (!visible.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
@@ -1646,6 +1942,50 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           tdTags.textContent = '—';
         }
 
+        const tdUsage = document.createElement('td');
+        const usageBtn = document.createElement('button');
+        usageBtn.type = 'button';
+        usageBtn.className = 'kb-usage-btn';
+        usageBtn.dataset.usageKw = kw.keyword;
+        usageBtn.title = '点击查看标题/五点命中原文与 SP 四层投放核验明细';
+        usageBtn.addEventListener('click', () => openUsageModal(kw));
+
+        const ev = evalBattleUsage(kw, usageMeta);
+        const pillsWrap = document.createElement('div');
+        pillsWrap.className = 'kb-usage-pills';
+        const addUpill = (text, cls) => {
+          const sp = document.createElement('span');
+          sp.className = `kb-upill ${cls}`;
+          sp.textContent = text;
+          pillsWrap.append(sp);
+        };
+        if (!ev.hasProfile) {
+          addUpill('Listing待建档', 'kb-upill-missing');
+        } else {
+          if (ev.titleHit) addUpill(ev.titleBagOnly ? '标题·拆词' : '标题', ev.titleBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
+          if (ev.bulletHit) addUpill(ev.bulletBagOnly ? '五点·拆词' : '五点', ev.bulletBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
+        }
+        for (const [mKey, stKey, shKey] of [['EXACT', 'exact', 'exactShared'], ['PHRASE', 'phrase', 'phraseShared'], ['BROAD', 'broad', 'broadShared']]) {
+          const st = ev.sp[stKey];
+          if (st === 'live' || st === 'shared') {
+            const isSh = st === 'shared' || Boolean(ev.sp[shKey]);
+            addUpill(isSh ? `${SP_MATCH_CN[mKey]}(混投)` : SP_MATCH_CN[mKey], isSh ? 'kb-upill-shared' : 'kb-upill-sp');
+          } else if (st === 'paused') {
+            addUpill(`${SP_MATCH_CN[mKey]}(已停)`, 'kb-upill-paused');
+          }
+        }
+        if (ev.isEmpty) {
+          addUpill('未埋未投', 'kb-upill-none');
+        }
+        usageBtn.append(pillsWrap);
+        if (ev.gaps.length) {
+          const gapEl = document.createElement('span');
+          gapEl.className = 'kb-usage-gap';
+          gapEl.textContent = `⚠ ${ev.gaps.join(' / ')}`;
+          usageBtn.append(gapEl);
+        }
+        tdUsage.append(usageBtn);
+
         const tdTr = document.createElement('td');
         tdTr.className = 'ads-number';
         tdTr.textContent = fmtInt(kw.estKeywordTraffic);
@@ -1673,9 +2013,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           tdDelta.textContent = '0';
         }
 
-        tr.append(tdKw, tdTags, tdTr, tdOwn, tdPrev, tdDelta);
+        tr.append(tdKw, tdTags, tdUsage, tdTr, tdOwn, tdPrev, tdDelta);
 
-        for (const ca of comps) {
+        for (const ca of shownComps) {
           const tdC = document.createElement('td');
           tdC.className = 'ads-number';
           tdC.textContent = fmtRank(kw.competitorRanks?.[ca]);
@@ -1716,9 +2056,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           inp.type = 'text';
           inp.className = 'kb-input kb-advice-input';
           inp.maxLength = 200;
-          inp.value = kw.aiAdvice || '';
+          inp.value = editingAdviceDraft;
           inp.placeholder = '输入不超过 40 字的执行建议…';
           inp.dataset.adviceInput = kw.keyword;
+          inp.addEventListener('input', () => {
+            editingAdviceDraft = inp.value;
+          });
 
           const actRow = document.createElement('div');
           actRow.className = 'kb-advice-actions';
@@ -1753,6 +2096,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
               kw.aiAdvice = saved.aiAdvice;
               kw.aiAdviceEdited = saved.aiAdviceEdited;
               editingAdviceKw = null;
+              editingAdviceDraft = '';
               renderBattle();
             } catch (e) {
               if (!disposed && epochSnap === contextEpoch && selectedId === targetKbId && countryCode === targetCc) {
@@ -1768,6 +2112,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           cancelBtn.textContent = '取消';
           cancelBtn.addEventListener('click', () => {
             editingAdviceKw = null;
+            editingAdviceDraft = '';
             renderBattle();
           });
           actRow.append(saveBtn, cancelBtn);
@@ -1792,6 +2137,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           editBtn.textContent = kw.aiAdvice ? '改建议' : '写建议';
           editBtn.addEventListener('click', () => {
             editingAdviceKw = kw.keyword;
+            editingAdviceDraft = kw.aiAdvice || '';
             renderBattle();
           });
           metaRow.append(editBtn);
@@ -1972,6 +2318,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const seq = ++battleReqSeq;
     battleData = null;
     editingAdviceKw = null;
+    editingAdviceDraft = '';
+    closeUsageModal();
     renderBattle();
     if (!storeId || !kbIdSnap || disposed) return;
     try {
@@ -2213,6 +2561,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     settingsData = null;
     battleData = null;
     editingAdviceKw = null;
+    editingAdviceDraft = '';
+    battleUsageFilter = 'all';
+    showBattleComps = false;
+    closeUsageModal();
     profileMap = new Map();
     selectedProfileAsin = '';
     profileLoaded = false;
@@ -2415,7 +2767,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tags.append(chip);
     }
     battleFilter = 'all';
+    battleUsageFilter = 'all';
+    showBattleComps = false;
     selectedWeek = null;
+    closeUsageModal();
     expandedKwCampaigns.clear();
     loadProductProfiles();
     loadMargins(null);
@@ -2543,6 +2898,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   el('edit').addEventListener('click', () => {
     const kb = kbs.find(x => x.id === selectedId);
     if (kb) openModal('edit', kb);
+  });
+  el('toggle-comps')?.addEventListener('click', () => {
+    showBattleComps = !showBattleComps;
+    renderBattle();
+  });
+  el('usage-filter')?.addEventListener('change', (e) => {
+    battleUsageFilter = e.target.value || 'all';
+    renderBattle();
+  });
+  el('usage-close')?.addEventListener('click', closeUsageModal);
+  el('usage-modal')?.addEventListener('click', (e) => {
+    if (e.target === el('usage-modal')) closeUsageModal();
   });
   el('rename-comps')?.addEventListener('click', () => {
     const kb = kbs.find(x => x.id === selectedId);

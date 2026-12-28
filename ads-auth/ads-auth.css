@@ -2526,3 +2526,247 @@
   flex-direction: column;
   gap: 4px;
 }
+
+/* Req #008 Phase 1: Battle Table Default-Folded Competitors & First-Party Usage Position */
+#ads-workbench .kb-battle-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+#ads-workbench .kb-battle-toolbar .kb-filter-bar {
+  margin-bottom: 0;
+}
+#ads-workbench .kb-usage-filter-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+#ads-workbench .kb-usage-filter-select {
+  width: auto;
+  min-width: 150px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+#ads-workbench .kb-toggle-comps-btn {
+  background: var(--amz-brand-soft, #e2ebe9);
+  border-color: rgba(23, 58, 57, 0.25);
+  color: var(--amz-brand, #173a39);
+  font-weight: 600;
+}
+#ads-workbench .kb-toggle-comps-btn.kb-toggle-comps-alert {
+  background: var(--amz-attn-soft, #fbe7ee);
+  border-color: rgba(214, 61, 108, 0.35);
+  color: var(--amz-attn, #d63d6c);
+}
+#ads-workbench .kb-usage-banner {
+  margin: 0 0 10px;
+  padding: 7px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--amz-money-soft, #fbf1e1);
+  border: 1px solid rgba(154, 93, 18, 0.28);
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .kb-battle-table.kb-battle-compact {
+  min-width: 1120px;
+}
+#ads-workbench .kb-usage-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 3px 4px;
+  margin: -3px -4px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font: inherit;
+  color: inherit;
+}
+#ads-workbench .kb-usage-btn:hover {
+  background: var(--amz-panel-2, #f7f8f6);
+  border-color: var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .kb-usage-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3.5px;
+}
+#ads-workbench .kb-upill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+#ads-workbench .kb-upill-listing {
+  background: var(--amz-brand-soft, #e2ebe9);
+  color: var(--amz-brand, #173a39);
+  border: 1px solid rgba(23, 58, 57, 0.2);
+}
+#ads-workbench .kb-upill-listing-bag {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-brand, #173a39);
+  border: 1px dashed rgba(23, 58, 57, 0.36);
+}
+#ads-workbench .kb-upill-sp {
+  background: var(--amz-ok-soft, #e2f1e8);
+  color: var(--amz-ok, #2a7f53);
+  border: 1px solid rgba(42, 127, 83, 0.24);
+}
+#ads-workbench .kb-upill-shared {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border: 1px solid rgba(154, 93, 18, 0.3);
+}
+#ads-workbench .kb-upill-paused {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-faint, #8b9390);
+  border: 1px dashed var(--amz-line-2, #cfd4ce);
+  text-decoration: line-through;
+}
+#ads-workbench .kb-upill-missing {
+  background: var(--amz-run-soft, #ebe8f9);
+  color: var(--amz-run, #5a48bb);
+  border: 1px dashed rgba(90, 72, 187, 0.35);
+}
+#ads-workbench .kb-upill-none {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-faint, #8b9390);
+  border: 1px solid var(--amz-line, #e0e3de);
+}
+#ads-workbench .kb-usage-gap {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amz-attn, #d63d6c);
+}
+#ads-workbench .kb-usage-backdrop {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 0;
+}
+#ads-workbench .kb-usage-drawer {
+  width: min(600px, 95vw);
+  height: 100%;
+  background: var(--amz-panel, #ffffff);
+  box-shadow: -8px 0 30px rgba(23, 32, 30, 0.16);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#ads-workbench .kb-usage-drawer-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--amz-line, #e0e3de);
+  background: var(--amz-panel-2, #f7f8f6);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+#ads-workbench .kb-usage-drawer-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .kb-usage-drawer-sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+#ads-workbench .kb-usage-drawer-body {
+  padding: 14px 18px 28px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+#ads-workbench .kb-usage-sec {
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 8px;
+  padding: 12px 13px;
+  background: var(--amz-panel, #ffffff);
+}
+#ads-workbench .kb-usage-sec-dashed {
+  background: var(--amz-panel-2, #f7f8f6);
+  border-style: dashed;
+}
+#ads-workbench .kb-usage-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+#ads-workbench .kb-usage-snippet {
+  background: var(--amz-panel-2, #f7f8f6);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 6px;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .kb-usage-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+#ads-workbench .kb-usage-mark {
+  background: var(--amz-ok-soft, #e2f1e8);
+  color: var(--amz-ok, #2a7f53);
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 700;
+}
+#ads-workbench .kb-usage-sp-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--amz-line, #e0e3de);
+  font-size: 12px;
+}
+#ads-workbench .kb-usage-sp-row:first-of-type {
+  border-top: 0;
+  padding-top: 2px;
+}
+#ads-workbench .kb-usage-sp-main {
+  min-width: 0;
+  flex: 1;
+}
+#ads-workbench .kb-usage-sp-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#ads-workbench .kb-usage-sp-sub {
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+#ads-workbench .kb-usage-sp-shared {
+  font-size: 11.5px;
+  color: var(--amz-money, #9a5d12);
+  font-weight: 600;
+  margin-top: 2px;
+}
+#ads-workbench .kb-usage-phase2-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
