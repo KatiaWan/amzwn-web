@@ -1,5 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261217-p23-s6b';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261228-help-ab';
 
 const CAND_TYPE_LABEL = {
   exact_term: '具体词',
@@ -134,6 +135,7 @@ export function mountNegativeManager(root, {
   getCountryCode = () => 'US',
   onError = () => {},
   onOpenCampaign = null,
+  onAskHelp = null,
 }) {
   let tab = 'suggested'; // 'suggested' | 'applied' | 'ignored'
   let q = '';
@@ -165,7 +167,7 @@ export function mountNegativeManager(root, {
       <div class="ads-panel nm-top-panel">
         <div class="pw-header-main">
           <div>
-            <h2 class="pw-title">否词管理</h2>
+            <h2 class="pw-title" data-nm-title-row>否词管理</h2>
             <p class="ads-subtle pw-subtitle">数据列表批量审批否词建议，并统一查看「AI 提案 + 亚马逊后台手动」全量否词总账</p>
           </div>
           <div class="pw-header-right">
@@ -199,6 +201,8 @@ export function mountNegativeManager(root, {
   `;
 
   const el = k => root.querySelector(`[data-nm-${k}]`);
+  const nmTitleEl = el('title-row');
+  if (nmTitleEl) nmTitleEl.append(' ', createHelpTipButton('neg_rules', () => ({}), { onAskAi: onAskHelp }));
   const showFlash = msg => {
     flashMsg = msg || '';
     const box = el('flash');

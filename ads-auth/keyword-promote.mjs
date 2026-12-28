@@ -1,5 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261221-p25-s8';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261228-help-ab';
 
 const STATUS_META = {
   pending:        { label: '待处理', cls: 'pw-badge-muted' },
@@ -47,6 +48,7 @@ export function mountKeywordPromote(root, {
   getCountryCode = () => 'US',
   onError = () => {},
   onOpenCampaign = null,
+  onAskHelp = null,
 }) {
   let tab = 'pending'; // 'pending' | 'ledger' | 'ignored'
   let matchTypeFilter = 'all';
@@ -65,7 +67,7 @@ export function mountKeywordPromote(root, {
       <div class="pw-header-bar ads-panel">
         <div class="pw-header-main">
           <div>
-            <h2 class="pw-title">转正 / 词组放量</h2>
+            <h2 class="pw-title" data-kp-title-row>转正 / 词组放量</h2>
             <p class="ads-subtle pw-subtitle">词根聚合词组（第 25 期）与出单词精准转正（第 26 期预留）· 新建关键词，回滚仅设 PAUSED 绝不归档</p>
           </div>
           <div class="pw-header-right">
@@ -101,6 +103,8 @@ export function mountKeywordPromote(root, {
   `;
 
   const el = k => root.querySelector(`[data-kp-${k}]`);
+  const kpTitleEl = el('title-row');
+  if (kpTitleEl) kpTitleEl.append(' ', createHelpTipButton('promote_stem', () => ({}), { onAskAi: onAskHelp }));
   const showFlash = (msg, kind = 'info') => {
     const box = el('flash');
     box.hidden = !msg;

@@ -1,5 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261216-eu-s1';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261228-help-ab';
 
 const STANDARD_PLACEMENTS = ['PLACEMENT_TOP', 'PLACEMENT_REST_OF_SEARCH', 'PLACEMENT_PRODUCT_PAGE'];
 const PLACEMENT_LABEL = {
@@ -64,6 +65,8 @@ export function mountOpsCards(root, {
   getCountryCode = () => 'US',
   onError = () => {},
   onOpenCampaign = null,
+  onAskHelp = null,
+  onHelpContextChange = null,
 }) {
   let cardsData = null;
   let page = 1;
@@ -338,13 +341,42 @@ export function mountOpsCards(root, {
     statsLeft.className = 'oc-stats-line';
     statsLeft.innerHTML = `
       <span>近 7 天：花费 <strong class="pw-mono">${fmtMoney(m7.cost, sym)}</strong> · 点击 <strong class="pw-mono">${fmtNum(m7.clicks)}</strong> · 订单 <strong class="pw-mono">${fmtNum(m7.orders)}</strong> · CPA <strong class="pw-mono">${m7.cpa != null ? fmtMoney(m7.cpa, sym) : '零转化'}</strong> · ACoS <strong class="pw-mono">${fmtPct1(m7.acos)}</strong></span>
-      <span class="oc-lines-chip">两条线：加码线 <strong class="pw-mono">${formatCpaLine(card.cpaLines?.scaleUpLine, sym)}</strong> · 可承受 <strong class="pw-mono">${formatCpaLine(card.cpaLines?.affordableCpa, sym)}</strong></span>
+      <span class="oc-lines-chip" data-oc-lines-chip>两条线：加码线 <strong class="pw-mono">${formatCpaLine(card.cpaLines?.scaleUpLine, sym)}</strong> · 可承受 <strong class="pw-mono">${formatCpaLine(card.cpaLines?.affordableCpa, sym)}</strong></span>
     `;
+    const cardHelpCtx = () => ({
+      tab: 'ops-cards',
+      campaignId: card.campaignId,
+      focusedCard: card,
+      currencySymbol: sym,
+    });
+    const linesChipEl = statsLeft.querySelector('[data-oc-lines-chip]');
+    if (linesChipEl) {
+      linesChipEl.append(' ', createHelpTipButton('affordable_cpa', cardHelpCtx, { onAskAi: onAskHelp }));
+    }
+    const headRightWrap = document.createElement('div');
+    headRightWrap.className = 'oc-head-right-wrap';
     const liveBadge = document.createElement('span');
     liveBadge.className = 'oc-live-badge oc-live-loading';
     liveBadge.dataset.ocLiveBadge = card.campaignId;
     liveBadge.textContent = '⏳ 正在现查线上值…';
-    headStats.append(statsLeft, liveBadge);
+    headRightWrap.appendChild(liveBadge);
+    if (typeof onAskHelp === 'function') {
+      const askCardBtn = document.createElement('button');
+      askCardBtn.type = 'button';
+      askCardBtn.className = 'ads-button kb-btn-xs oc-ask-help-btn';
+      askCardBtn.dataset.ocAskCard = card.campaignId;
+      askCardBtn.textContent = '? 解读此卡';
+      askCardBtn.title = '用这张活动的真实数据让只读 AI 助教大白话解读';
+      askCardBtn.addEventListener('click', () => {
+        onAskHelp('请结合这张活动的实盘数据，大白话帮我解读为什么出这些建议、有没有需要注意的风险或暂缓原因？', {
+          tab: 'ops-cards',
+          campaignId: card.campaignId,
+          focusedCard: card,
+        });
+      });
+      headRightWrap.appendChild(askCardBtn);
+    }
+    headStats.append(statsLeft, headRightWrap);
 
 const SPECIAL_TAG_META = {
   price_floor:   { label: '🧪 回到原价', cls: 'oc-special-badge oc-tag-price-floor', rowCls: 'oc-row-special oc-row-price-floor' },
@@ -480,7 +512,11 @@ function buildRetroDiagnosisBlock(retro, sym) {
 
     // Ep 25 Stage 8 Item 1: Retroactive diagnosis bar right below card header
     const retroBlock = buildRetroDiagnosisBlock(card.retroDiagnosis, sym);
-    if (retroBlock) article.appendChild(retroBlock);
+    if (retroBlock) {
+      const copyEl = retroBlock.querySelector('.oc-retro-copy');
+      if (copyEl) copyEl.append(' ', createHelpTipButton('ops_retro_diagnosis', cardHelpCtx, { onAskAi: onAskHelp }));
+      article.appendChild(retroBlock);
+    }
 
     // Ep 25 Stage 8 Item 2: Surface any special-tagged (回到原价 / 退回上一步 / 掉位追回) rows right above normal sections!
     const specialSummaryItems = [];
@@ -523,6 +559,8 @@ function buildRetroDiagnosisBlock(retro, sym) {
       ? `近 7 天平均每天在预算内 ${Number(bh.budgetHours).toFixed(1)} 小时`
       : `近 7 天撞线 ${bh.budgetHitDays7d ?? 0}/7 天`;
     budTitle.innerHTML = `<strong>① 预算</strong><span class="ads-subtle oc-sec-hint">当前每日预算 <span class="pw-mono">${fmtMoney(card.dailyBudget, sym)}</span> · ${bhHint}</span>`;
+    const budHintEl = budTitle.querySelector('.oc-sec-hint');
+    if (budHintEl) budHintEl.append(' ', createHelpTipButton('ops_budget_hours', cardHelpCtx, { onAskAi: onAskHelp }));
     secBudget.appendChild(budTitle);
 
     const budProp = card.proposals.budget;
@@ -1557,6 +1595,13 @@ function buildRetroDiagnosisBlock(retro, sym) {
 
   return {
     reload,
+    getHelpSnapshot() {
+      const first = (cardsData?.items || [])[0] || null;
+      return {
+        campaignId: first?.campaignId || null,
+        focusedCard: first,
+      };
+    },
     resetForStore() {
       cardsData = null;
       page = 1;

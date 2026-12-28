@@ -1,6 +1,11 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261225-req006-p1e';
+import {
+  THRESHOLD_GLOSSARY_MAP,
+  createHelpTipButton,
+  evaluateThresholdWarnings,
+} from './help-glossary.mjs?v=20261228-help-ab';
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
@@ -130,7 +135,7 @@ function formatKbError(err) {
     INVALID_FBA_FEE: '请填写有效的 FBA 配送费（非负数字）。',
     INVALID_REFERRAL_FEE: '请填写有效的平台佣金（非负数字）。',
     INVALID_TOTAL_ORDERS_30D: '请填写有效的近 30 天总订单数（非负整数）。',
-    INVALID_TARGET_NET_MARGIN: '整体目标净利需在 0%–80% 之间。',
+    INVALID_TARGET_NET_MARGIN: '整体目标净利需在 -50%–80% 之间。',
     INVALID_AD_TARGET_PROFIT: '广告单目标利润需在 -50%–80% 之间。',
     VZMORE_SNAPSHOT_NOT_CONFIGURED: '服务器尚未配置 vzmore 只读毛利镜像路径。',
     VZMORE_SNAPSHOT_UNAVAILABLE: '暂未读取到 vzmore 只读毛利镜像，请先手填或稍后重试。',
@@ -218,7 +223,7 @@ function stateLabel(state) {
   return state || '—';
 }
 
-export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = null, onError, onOpenCampaign = null }) {
+export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = null, onError, onOpenCampaign = null, onAskHelp = null, onHelpContextChange = null }) {
   let disposed = false;
   let kbs = [];
   let selectedId = null;
@@ -478,18 +483,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             <p class="kb-cost-ver-preview" data-kb-cost-ver-preview hidden></p>
             <div class="kb-formula-box">
               <p>加码线 = 单件毛利 − 售价 × 广告单目标利润；可承受 CPA =（单件毛利 − 售价 × 整体目标净利）÷ 广告单占比。</p>
-              <p class="ads-subtle">例：售价 40、单件毛利 10、广告单占一半 → 加码线 10、可承受 CPA 12。CPA 12 时，1 单广告单亏 2 + 1 单自然单赚 10 = 赚 8，正好是 80 的 10%。</p>
+              <p class="ads-subtle">新品期不求盈利时，「整体目标净利」可设 0%（整店保本）或填负数（如 -10% 允许整店亏损冲量）；点击下方各列旁的「?」可直接用当前产品真数字现算。</p>
             </div>
             <div class="kb-targets-bar">
-              <label class="kb-target-input-wrap">整体目标净利 (%)
-                <input type="number" step="0.5" min="0" max="80" class="kb-input kb-num-input" data-kb-target-net>
+              <label class="kb-target-input-wrap"><span class="amz-help-label-row" data-kb-lbl-net>整体目标净利 (%)</span>
+                <input type="number" step="0.5" min="-50" max="80" class="kb-input kb-num-input" data-kb-target-net>
               </label>
-              <label class="kb-target-input-wrap">广告单目标利润 (%)
+              <label class="kb-target-input-wrap"><span class="amz-help-label-row" data-kb-lbl-ad>广告单目标利润 (%)</span>
                 <input type="number" step="0.5" min="-50" max="80" class="kb-input kb-num-input" data-kb-target-ad>
               </label>
               <button type="button" class="ads-button ads-primary" data-kb-targets-save>应用重算</button>
               <span class="ads-subtle" data-kb-targets-status></span>
             </div>
+            <div class="amz-help-warn-box" data-kb-targets-warn hidden></div>
             <p class="ads-error" data-kb-margin-error role="alert" hidden></p>
             <div class="ads-table-wrap kb-margin-table-wrap">
               <table class="kb-margin-table">
@@ -497,11 +503,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                   <tr>
                     <th style="width:128px">ASIN</th>
                     <th class="ads-number" style="width:92px">售价</th>
-                    <th class="ads-number" style="width:96px">单件毛利</th>
-                    <th class="ads-number" style="width:104px">广告单占比</th>
-                    <th class="ads-number" style="width:92px">加码线</th>
-                    <th class="ads-number" style="width:136px">可承受 CPA</th>
-                    <th class="ads-number" style="width:96px">实际 CPA</th>
+                    <th class="ads-number" style="width:96px" data-kb-th-help="unit_margin">单件毛利</th>
+                    <th class="ads-number" style="width:104px" data-kb-th-help="ad_order_share">广告单占比</th>
+                    <th class="ads-number" style="width:92px" data-kb-th-help="scale_up_line">加码线</th>
+                    <th class="ads-number" style="width:136px" data-kb-th-help="affordable_cpa">可承受 CPA</th>
+                    <th class="ads-number" style="width:96px" data-kb-th-help="actual_cpa">实际 CPA</th>
                     <th style="width:118px">判断</th>
                     <th style="width:180px">来源 / 更新</th>
                     <th style="width:92px">操作</th>
@@ -616,6 +622,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             </div>
             <p class="ads-subtle" data-kb-settings-status></p>
             <p class="ads-error" data-kb-settings-error role="alert" hidden></p>
+            <div class="amz-help-warn-box" data-kb-th-warn hidden></div>
             <div class="ads-table-wrap kb-threshold-table-wrap kb-matrix-wrap">
               <table class="kb-threshold-table" data-kb-thresholds-table>
                 <thead>
@@ -1225,13 +1232,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         if (item.cappedAtPrice) {
           const capTag = document.createElement('span');
           capTag.className = 'kb-mini-tag kb-tag-warn';
-          capTag.textContent = '已按售价封顶';
+          capTag.textContent = '已按封顶截断';
+          capTag.title = `原算可承受 CPA 为 ${fmtMoney(item.rawAffordableCpa)}，已按当前封顶比例（${marginData.targets?.affordable_cpa_cap_pct ?? 100}%）截断`;
           tdAff.append(' ', capTag);
-        } else if (item.linesInverted) {
+        }
+        if (item.linesInverted) {
           const invTag = document.createElement('span');
           invTag.className = 'kb-mini-tag kb-tag-warn';
           invTag.textContent = '线倒挂';
-          invTag.title = '广告单占比偏高或毛利率低于目标净利，可承受 CPA 低于加码线';
+          invTag.title = '广告单占比偏高、封顶过低或毛利率低于目标净利，可承受 CPA 低于加码线';
           tdAff.append(' ', invTag);
         }
       }
@@ -1288,6 +1297,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tr.append(tdAsin, tdPrice, tdUm, tdShare, tdScale, tdAff, tdActual, tdVerdict, tdSrc, tdAct);
       tbody.append(tr);
     }
+    renderKbMarginTargetWarnings();
+    onHelpContextChange?.();
   }
 
   async function loadMargins(weekStart = selectedWeek) {
@@ -2443,9 +2454,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (hasOverride) tr.className = 'kb-threshold-overridden';
 
       const tdName = document.createElement('td');
+      const nameRow = document.createElement('div');
+      nameRow.className = 'amz-help-label-row';
       const strong = document.createElement('strong');
       strong.textContent = def.label;
-      tdName.append(strong);
+      const tipTermId = THRESHOLD_GLOSSARY_MAP[def.key] || def.key;
+      nameRow.append(
+        strong,
+        createHelpTipButton(tipTermId, () => buildKbLiveHelpCtx({ includeThresholdDrafts: true }), {
+          onAskAi: onAskHelp,
+          fallback: { title: def.label, group: def.group, plain: def.description, formula: def.example },
+        }),
+      );
+      tdName.append(nameRow);
       if (hasOverride) {
         const badge = document.createElement('span');
         badge.className = 'kb-mini-tag kb-tag-core';
@@ -2523,6 +2544,88 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('blocklist').value = (settingsData.blocklistKeywords || []).join('\n');
     if (el('thresholds-save')) el('thresholds-save').disabled = false;
     if (el('lists-save')) el('lists-save').disabled = false;
+    for (const inp of tbody.querySelectorAll('[data-kb-threshold-input]')) {
+      inp.addEventListener('input', () => renderKbThresholdWarnings());
+      inp.addEventListener('change', () => renderKbThresholdWarnings());
+    }
+    renderKbThresholdWarnings();
+    onHelpContextChange?.();
+  }
+
+  function getActiveHeroMargin() {
+    const items = marginData && marginData._kbId === selectedId ? (marginData.items || []) : [];
+    return items.find(it => it.isHero && it.hasMargin) || items.find(it => it.hasMargin) || items[0] || null;
+  }
+
+  function buildKbLiveHelpCtx({ includeThresholdDrafts = false } = {}) {
+    const kb = kbs.find(k => k.id === selectedId) || null;
+    const hero = getActiveHeroMargin();
+    const sym = currencySymbol(hero?.currencyCode || siteInfo(countryCode).currency);
+    const mergedTh = {
+      ...(settingsData?.effectiveValues || {}),
+      ...(marginData?.targets || {}),
+    };
+    const netDraft = el('target-net')?.value;
+    const adDraft = el('target-ad')?.value;
+    if (netDraft !== undefined && netDraft !== '' && Number.isFinite(Number(netDraft))) {
+      mergedTh.target_net_margin_pct = Number(netDraft);
+    }
+    if (adDraft !== undefined && adDraft !== '' && Number.isFinite(Number(adDraft))) {
+      mergedTh.ad_order_target_profit_pct = Number(adDraft);
+    }
+    if (includeThresholdDrafts) {
+      for (const inp of root.querySelectorAll('[data-kb-threshold-input]')) {
+        const k = inp.dataset.kbThresholdInput;
+        if (k && inp.value !== '' && Number.isFinite(Number(inp.value))) {
+          mergedTh[k] = Number(inp.value);
+        }
+      }
+    }
+    return {
+      tab: 'knowledge-base',
+      kbId: selectedId || null,
+      kbName: kb?.name || marginData?.kbName || '',
+      heroMargin: hero,
+      currencySymbol: sym,
+      thresholds: mergedTh,
+    };
+  }
+
+  function paintWarnBox(box, warnings) {
+    if (!box) return;
+    box.replaceChildren();
+    if (!warnings.length) { box.hidden = true; return; }
+    box.hidden = false;
+    const head = document.createElement('div');
+    head.className = 'amz-help-warn-head';
+    head.textContent = '⚠️ 实盘防踩坑提醒：';
+    box.appendChild(head);
+    for (const w of warnings) {
+      const row = document.createElement('div');
+      row.className = `amz-help-warn-row is-${w.level}`;
+      row.textContent = `• ${w.message}`;
+      box.appendChild(row);
+    }
+  }
+
+  function renderKbMarginTargetWarnings() {
+    const ctx = buildKbLiveHelpCtx({ includeThresholdDrafts: false });
+    const warnings = evaluateThresholdWarnings(ctx.thresholds, {
+      heroMargin: ctx.heroMargin,
+      kbName: ctx.kbName,
+      sym: ctx.currencySymbol,
+    }).filter(w => ['affordable_cpa_cap_pct', 'target_net_margin_pct', 'ad_order_target_profit_pct'].includes(w.key));
+    paintWarnBox(el('targets-warn'), warnings);
+  }
+
+  function renderKbThresholdWarnings() {
+    const ctx = buildKbLiveHelpCtx({ includeThresholdDrafts: true });
+    const warnings = evaluateThresholdWarnings(ctx.thresholds, {
+      heroMargin: ctx.heroMargin,
+      kbName: ctx.kbName,
+      sym: ctx.currencySymbol,
+    });
+    paintWarnBox(el('th-warn'), warnings);
   }
 
   const TRAFFIC_TIER_NUMERIC_KEYS = new Set([
@@ -4299,9 +4402,24 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
+  // Mount Scheme A live `?` glossary buttons & target draft warning listeners once
+  const lblNetEl = el('lbl-net');
+  if (lblNetEl) lblNetEl.appendChild(createHelpTipButton('target_net_margin_pct', () => buildKbLiveHelpCtx(), { onAskAi: onAskHelp }));
+  const lblAdEl = el('lbl-ad');
+  if (lblAdEl) lblAdEl.appendChild(createHelpTipButton('ad_order_target_profit_pct', () => buildKbLiveHelpCtx(), { onAskAi: onAskHelp }));
+  for (const th of root.querySelectorAll('[data-kb-th-help]')) {
+    const termId = th.dataset.kbThHelp;
+    th.append(' ', createHelpTipButton(termId, () => buildKbLiveHelpCtx(), { onAskAi: onAskHelp }));
+  }
+  el('target-net')?.addEventListener('input', () => renderKbMarginTargetWarnings());
+  el('target-ad')?.addEventListener('input', () => renderKbMarginTargetWarnings());
+
   return {
     reload,
     resetForStore,
+    getHelpSnapshot() {
+      return buildKbLiveHelpCtx({ includeThresholdDrafts: false });
+    },
     destroy() {
       disposed = true;
       negLearningCard.destroy();

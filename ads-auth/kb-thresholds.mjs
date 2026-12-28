@@ -1,4 +1,9 @@
 import { normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
+import {
+  THRESHOLD_GLOSSARY_MAP,
+  createHelpTipButton,
+  evaluateThresholdWarnings,
+} from './help-glossary.mjs?v=20261228-help-ab';
 
 function fmtDateTime(iso) {
   if (!iso) return '默认值（未修改）';
@@ -31,7 +36,7 @@ function formatThresholdError(err) {
  * Renders purely from backend `definitions` so adding a threshold in src/kb/thresholds.mjs
  * automatically shows up here with zero frontend changes.
  */
-export function mountKbThresholds(root, { call, getStoreId, getStoreName = null, getCountryCode = null, getCanManage = null, onError }) {
+export function mountKbThresholds(root, { call, getStoreId, getStoreName = null, getCountryCode = null, getCanManage = null, onError, onAskHelp = null, onHelpContextChange = null }) {
   let disposed = false;
   const activeCountry = () => normalizeSiteCode(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
   const resolveCanManage = () => {
@@ -45,13 +50,14 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
   );
   let data = null;
   let saving = false;
+  let heroCtx = null; // { kbName, heroMargin, currencySymbol }
 
   root.innerHTML = `
     <section class="ads-panel kb-global-panel" data-kb-global-panel>
       <div class="kb-card-head">
         <div>
           <h2>⚙️ 全站判断阈值设置</h2>
-          <p class="ads-subtle">所有未单独改写的知识库都会跟随这里的全站值；单独在某个知识库里改过的值会优先于全站值生效。普通运营可调整业务判断阈值，「执行器开关」与「单日写操作上限」仅管理员可修改，所有修改均记录操作人与时间。</p>
+          <p class="ads-subtle">所有未单独改写的知识库都会跟随这里的全站值；单独在某个知识库里改过的值会优先于全站值生效。普通运营可调整业务判断阈值，「执行器开关」与「单日写操作上限」仅管理员可修改，所有修改均记录操作人与时间。点击任意项旁的「?」可用本站主推商品真数字现算。</p>
         </div>
         <div class="kb-card-actions">
           <button type="button" class="ads-button" data-gth-reload>刷新</button>
@@ -61,11 +67,52 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       </div>
       <p class="ads-subtle" data-gth-status></p>
       <p class="ads-error" data-gth-error role="alert" hidden></p>
+      <div class="amz-help-warn-box" data-gth-warn hidden></div>
       <div data-gth-groups></div>
     </section>
   `;
 
   const el = k => root.querySelector(`[data-gth-${k}]`);
+
+  function readDraftValues() {
+    const out = { ...(data?.globalValues || {}) };
+    for (const def of data?.definitions || []) {
+      const inp = root.querySelector(`[data-gth-input="${def.key}"]`);
+      if (inp && inp.value !== '') {
+        const n = Number(inp.value);
+        if (Number.isFinite(n)) out[def.key] = n;
+      }
+    }
+    return out;
+  }
+
+  function renderLiveWarnings() {
+    const box = el('warn');
+    if (!box) return;
+    const sInfo = siteInfo(activeCountry());
+    const sym = heroCtx?.currencySymbol || sInfo.symbol || '$';
+    const warnings = evaluateThresholdWarnings(readDraftValues(), {
+      heroMargin: heroCtx?.heroMargin || null,
+      kbName: heroCtx?.kbName || '',
+      sym,
+    });
+    box.replaceChildren();
+    if (!warnings.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const head = document.createElement('div');
+    head.className = 'amz-help-warn-head';
+    head.textContent = '⚠️ 保存前防踩坑提醒（按本站主推实盘现算）：';
+    box.appendChild(head);
+    for (const w of warnings) {
+      const row = document.createElement('div');
+      row.className = `amz-help-warn-row is-${w.level}`;
+      row.textContent = `• ${w.message}`;
+      box.appendChild(row);
+    }
+  }
 
   function render() {
     const groupsWrap = el('groups');
@@ -117,12 +164,34 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
         tr.dataset.gthRow = def.key;
 
         const tdName = document.createElement('td');
+        const nameRow = document.createElement('div');
+        nameRow.className = 'amz-help-label-row';
         const strong = document.createElement('strong');
         strong.textContent = def.label;
+        const termId = THRESHOLD_GLOSSARY_MAP[def.key] || def.key;
+        const tipBtn = createHelpTipButton(
+          termId,
+          () => ({
+            kbName: heroCtx?.kbName || '',
+            heroMargin: heroCtx?.heroMargin || null,
+            currencySymbol: heroCtx?.currencySymbol || siteInfo(activeCountry()).symbol || '$',
+            thresholds: readDraftValues(),
+          }),
+          {
+            onAskAi: onAskHelp,
+            fallback: {
+              title: def.label,
+              group: def.group,
+              plain: def.description,
+              formula: def.example,
+            },
+          },
+        );
+        nameRow.append(strong, tipBtn);
         const defHint = document.createElement('div');
         defHint.className = 'ads-subtle kb-kw-zh';
         defHint.textContent = `默认：${def.defaultValue} ${def.unit}`;
-        tdName.append(strong, defHint);
+        tdName.append(nameRow, defHint);
 
         const tdVal = document.createElement('td');
         if (def.valueType === 'boolean' || def.key === 'executor_enabled') {
@@ -214,6 +283,34 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       block.append(wrap);
       groupsWrap.append(block);
     }
+    for (const inp of groupsWrap.querySelectorAll('[data-gth-input]')) {
+      inp.addEventListener('input', () => renderLiveWarnings());
+      inp.addEventListener('change', () => renderLiveWarnings());
+    }
+    renderLiveWarnings();
+  }
+
+  async function loadSiteHeroMargin(storeId, countryCode) {
+    try {
+      const kbRes = await call(`/ads-auth/kb/list?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed || getStoreId() !== storeId || activeCountry() !== countryCode) return;
+      const firstKb = (kbRes?.items || [])[0];
+      if (!firstKb) { heroCtx = null; renderLiveWarnings(); return; }
+      const mRes = await call(`/ads-auth/kb/${encodeURIComponent(firstKb.id)}/margins?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`);
+      if (disposed || getStoreId() !== storeId || activeCountry() !== countryCode) return;
+      const hero = (mRes?.items || []).find(it => it.isHero && it.hasMargin) || (mRes?.items || []).find(it => it.hasMargin) || (mRes?.items || [])[0] || null;
+      const sInfo = siteInfo(countryCode);
+      heroCtx = {
+        kbId: firstKb.id,
+        kbName: firstKb.name,
+        heroMargin: hero,
+        currencySymbol: sInfo.symbol || '$',
+      };
+      renderLiveWarnings();
+      onHelpContextChange?.();
+    } catch {
+      // Best-effort live example enrichment
+    }
   }
 
   async function reload() {
@@ -228,6 +325,8 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       data = res;
       el('status').textContent = `${sInfo.shortLabel}（${sInfo.currency}）· 共 ${(res.definitions || []).length} 项全站判断阈值`;
       render();
+      onHelpContextChange?.();
+      loadSiteHeroMargin(storeId, countryCode);
     } catch (e) {
       if (!disposed) {
         el('error').hidden = false;
@@ -338,8 +437,17 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
 
   return {
     reload,
+    getHelpSnapshot() {
+      return {
+        kbId: heroCtx?.kbId || null,
+        kbName: heroCtx?.kbName || '',
+        heroMargin: heroCtx?.heroMargin || null,
+        thresholds: readDraftValues(),
+      };
+    },
     resetForStore() {
       data = null;
+      heroCtx = null;
       if (!disposed) render();
     },
     destroy() {

@@ -1,12 +1,13 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261225-req011-created';
 import { mountAdsManage } from './ads-manage.mjs?v=20261225-req011-created';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
-import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-kb-costver1';
-import { mountKbThresholds } from './kb-thresholds.mjs?v=20261223-p23-recalc-all';
+import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
+import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261228-p23-blpill';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261228-p23-blpill';
-import { mountOpsCards } from './ops-cards.mjs?v=20261223-p23-recalc-all';
-import { mountKeywordPromote } from './keyword-promote.mjs?v=20261223-p23-recalc-all';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261228-help-ab';
+import { mountOpsCards } from './ops-cards.mjs?v=20261228-help-ab';
+import { mountKeywordPromote } from './keyword-promote.mjs?v=20261228-help-ab';
+import { mountHelpAssistant } from './help-assistant.mjs?v=20261228-help-ab';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
 
@@ -207,8 +208,53 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     }
     return cdView;
   };
-  const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }) }); return kbView; };
-  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, getCanManage: () => Boolean(stores.find(s => s.id === storeId)?.can_manage), onError: e => error(e) }); return thView; };
+  const TAB_TITLES = {
+    overview: '授权与活动日报',
+    'ads-manage': '广告管理',
+    'search-terms': '搜索词分析看板',
+    'knowledge-base': 'AI 广告知识库',
+    'proposal-workbench': 'AI 提案工作台',
+    'negative-manager': '否词管理',
+    'ops-cards': '活动操作卡',
+    'keyword-promote': '转正 / 词组放量',
+    'kb-thresholds': '阈值设置',
+  };
+  let helpAssistant = null;
+  function getHelpContext() {
+    const storeObj = stores.find(s => s.id === storeId) || null;
+    const sInfo = siteInfo(countryCode);
+    const base = {
+      storeId,
+      storeName: storeObj?.name || '',
+      countryCode,
+      currencySymbol: sInfo.symbol || '$',
+      tab: activeTab,
+      tabLabel: TAB_TITLES[activeTab] || activeTab,
+    };
+    if (activeTab === 'knowledge-base' && kbView?.getHelpSnapshot) {
+      return { ...base, ...kbView.getHelpSnapshot() };
+    }
+    if (activeTab === 'kb-thresholds' && thView?.getHelpSnapshot) {
+      return { ...base, ...thView.getHelpSnapshot() };
+    }
+    if (activeTab === 'ops-cards' && ocView?.getHelpSnapshot) {
+      return { ...base, ...ocView.getHelpSnapshot() };
+    }
+    if (kbView?.getHelpSnapshot) {
+      const snap = kbView.getHelpSnapshot();
+      if (snap?.heroMargin) return { ...base, kbId: snap.kbId, kbName: snap.kbName, heroMargin: snap.heroMargin, thresholds: snap.thresholds };
+    }
+    return base;
+  }
+  const onAskHelp = (question, overrideCtx = null) => {
+    helpAssistant?.openWithQuestion(question, overrideCtx);
+  };
+  const onHelpContextChange = () => {
+    helpAssistant?.refreshContext();
+  };
+
+  const ensureKbView = () => { if (!kbView) kbView = mountKnowledgeBase(el('view-knowledge-base'), { call, getStoreId: () => storeId, getCountryCode: () => countryCode, onError: e => error(e), onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }), onAskHelp, onHelpContextChange }); return kbView; };
+  const ensureThView = () => { if (!thView) thView = mountKbThresholds(el('view-kb-thresholds'), { call, getStoreId: () => storeId, getStoreName: () => stores.find(s => s.id === storeId)?.name || '', getCountryCode: () => countryCode, getCanManage: () => Boolean(stores.find(s => s.id === storeId)?.can_manage), onError: e => error(e), onAskHelp, onHelpContextChange }); return thView; };
   const ensurePwView = () => {
     if (!pwView) {
       pwView = mountProposalWorkbench(el('view-proposal-workbench'), {
@@ -239,6 +285,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         getCountryCode: () => countryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+        onAskHelp,
       });
     }
     return nmView;
@@ -251,6 +298,8 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         getCountryCode: () => countryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+        onAskHelp,
+        onHelpContextChange,
       });
     }
     return ocView;
@@ -263,6 +312,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         getCountryCode: () => countryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
+        onAskHelp,
       });
     }
     return kpView;
@@ -289,6 +339,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
     el('view-keyword-promote').hidden = activeTab !== 'keyword-promote';
     el('view-kb-thresholds').hidden = activeTab !== 'kb-thresholds';
     syncNavHighlight(activeTab);
+    helpAssistant?.refreshContext();
     if (clearCampaignUrl) syncCampaignUrl(null, { replace: true });
     if (reloadView) {
       if (activeTab === 'search-terms') { const view = ensureStView(); if (storeId) view.reload(); }
@@ -645,6 +696,9 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       else { await refresh(); }
     } catch (e) { if (disposed) return; error(e); say('暂时无法读取接入状态。'); controls(); }
   }
+  if (typeof document !== 'undefined') {
+    helpAssistant = mountHelpAssistant({ call, getContext: getHelpContext });
+  }
   init();
   timer = setInterval(() => {
     if (authorizationUrl && Date.now() >= expiresAt) { clearLink(); say('链接已过期，请重新生成。'); }
@@ -652,6 +706,6 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   }, pollMs);
   return {
     refresh, setTab, openCampaign, closeCampaign,
-    destroy() { disposed = true; clearInterval(timer); if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('popstate', onPopState); lifecycle.abort(); clearLink(); root.replaceChildren(); },
+    destroy() { disposed = true; clearInterval(timer); helpAssistant?.destroy(); if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('popstate', onPopState); lifecycle.abort(); clearLink(); root.replaceChildren(); },
   };
 }
