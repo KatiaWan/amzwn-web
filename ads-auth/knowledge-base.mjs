@@ -134,6 +134,7 @@ function formatKbError(err) {
     INVALID_AD_TARGET_PROFIT: '广告单目标利润需在 -50%–80% 之间。',
     VZMORE_SNAPSHOT_NOT_CONFIGURED: '服务器尚未配置 vzmore 只读毛利镜像路径。',
     VZMORE_SNAPSHOT_UNAVAILABLE: '暂未读取到 vzmore 只读毛利镜像，请先手填或稍后重试。',
+    INVALID_COST_VERSION: '所选成本版本无效或已下线，请刷新页面后重试。',
     KB_REVERSE_IN_PROGRESS: '这份知识库正在反查中，请等待本次完成。',
     XIYOU_NETWORK_DISABLED: '当前环境未启用西柚反查网络或缺少令牌，请联系管理员检查配置。',
     XIYOU_RATE_LIMITED: '西柚接口触发限流，请稍后再试。',
@@ -465,11 +466,16 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <h3 class="kb-card-title">💰 定价毛利与两条 CPA 线</h3>
                 <p class="ads-subtle kb-card-meta" data-kb-margin-meta>正在加载毛利与近 30 天广告订单…</p>
               </div>
-              <div class="kb-card-actions">
-                <button type="button" class="ads-button" data-kb-sync-vzmore>从 vzmore 只读同步</button>
-                <button type="button" class="ads-button" data-kb-sync-vzmore-force title="用 vzmore 最新只读快照覆盖所有手填毛利记录">覆盖手填重同步</button>
+              <div class="kb-card-actions kb-cost-ver-actions">
+                <label class="kb-cost-ver-wrap">
+                  <span class="ads-subtle">成本版本</span>
+                  <select class="kb-input kb-cost-ver-select" data-kb-cost-ver-select aria-label="vzmore 成本版本" disabled></select>
+                </label>
+                <button type="button" class="ads-button ads-primary" data-kb-sync-vzmore>按所选版本同步</button>
+                <button type="button" class="ads-button" data-kb-sync-vzmore-force title="用所选 vzmore 成本版本覆盖本产品手填毛利记录">覆盖手填重同步</button>
               </div>
             </div>
+            <p class="kb-cost-ver-preview" data-kb-cost-ver-preview hidden></p>
             <div class="kb-formula-box">
               <p>加码线 = 单件毛利 − 售价 × 广告单目标利润；可承受 CPA =（单件毛利 − 售价 × 整体目标净利）÷ 广告单占比。</p>
               <p class="ads-subtle">例：售价 40、单件毛利 10、广告单占一半 → 加码线 10、可承受 CPA 12。CPA 12 时，1 单广告单亏 2 + 1 单自然单赚 10 = 赚 8，正好是 80 的 10%。</p>
@@ -497,7 +503,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                     <th class="ads-number" style="width:136px">可承受 CPA</th>
                     <th class="ads-number" style="width:96px">实际 CPA</th>
                     <th style="width:118px">判断</th>
-                    <th style="width:130px">来源 / 更新</th>
+                    <th style="width:180px">来源 / 更新</th>
                     <th style="width:92px">操作</th>
                   </tr>
                 </thead>
@@ -1096,6 +1102,68 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('margin-modal').hidden = false;
   }
 
+  function renderCostVersionPreview() {
+    const previewEl = el('cost-ver-preview');
+    const sel = el('cost-ver-select');
+    if (!previewEl || !sel) return;
+    if (!marginData || marginData._kbId !== selectedId || !Array.isArray(marginData.costVersions) || !marginData.costVersions.length) {
+      previewEl.hidden = true;
+      previewEl.textContent = '';
+      previewEl.classList.remove('kb-cost-ver-preview-warn');
+      return;
+    }
+    const vid = sel.value || marginData.selectedCostVersionId || 'official_monthly';
+    const ver = marginData.costVersions.find(v => v.id === vid) || marginData.costVersions[0];
+    const items = marginData.items || [];
+    const matchedParts = [];
+    const missingAsins = [];
+    for (const it of items) {
+      const info = it.availableCostVersions?.[ver.id];
+      if (info && info.procurementCost != null) {
+        matchedParts.push(`${it.asin} 采购 ${fmtMoney(info.procurementCost)} + 头程 ${fmtMoney(info.firstLegShipping)}`);
+      } else {
+        missingAsins.push(it.asin);
+      }
+    }
+    previewEl.hidden = false;
+    if (missingAsins.length > 0 && matchedParts.length === 0) {
+      previewEl.classList.add('kb-cost-ver-preview-warn');
+      previewEl.textContent = `⚠️ 所选版本「${ver.shortLabel || ver.label}」暂缺 ${missingAsins.join('、')} 成本，点击同步不会覆盖原值。`;
+      return;
+    }
+    previewEl.classList.remove('kb-cost-ver-preview-warn');
+    const headNote = ver.includesHeadLeg ? '成本含头程，头程自动归 0' : '不含头程，自动叠加站点头程';
+    const missNote = missingAsins.length > 0 ? ` · ⚠️ 缺 ${missingAsins.join('、')}（同步将跳过）` : '';
+    const detail = matchedParts.length > 0 ? `${matchedParts.slice(0, 2).join('；')}${matchedParts.length > 2 ? ` 等 ${matchedParts.length} 个` : ''}` : '';
+    previewEl.textContent = `预览「${ver.shortLabel || ver.label}」：${detail}（${headNote}）${missNote} · 每日 03:20 按已选版本自动刷新（手填受保护）`;
+  }
+
+  function renderCostVersionSelect() {
+    const sel = el('cost-ver-select');
+    if (!sel) return;
+    sel.replaceChildren();
+    const versions = Array.isArray(marginData?.costVersions) ? marginData.costVersions : [];
+    if (!marginData || marginData._kbId !== selectedId || !versions.length) {
+      const opt = document.createElement('option');
+      opt.value = 'official_monthly';
+      opt.textContent = '官方月度成本（加载中…）';
+      sel.append(opt);
+      sel.disabled = true;
+      renderCostVersionPreview();
+      return;
+    }
+    const targetVid = marginData.selectedCostVersionId || 'official_monthly';
+    for (const v of versions) {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = v.label || v.shortLabel || v.id;
+      sel.append(opt);
+    }
+    sel.value = versions.some(v => v.id === targetVid) ? targetVid : versions[0].id;
+    sel.disabled = false;
+    renderCostVersionPreview();
+  }
+
   function renderMargins() {
     const tbody = el('margin-tbody');
     tbody.replaceChildren();
@@ -1105,6 +1173,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (el('target-net')) el('target-net').value = '';
       if (el('target-ad')) el('target-ad').value = '';
       if (el('targets-save')) el('targets-save').disabled = true;
+      renderCostVersionSelect();
       return;
     }
     const w = marginData.window || {};
@@ -1112,6 +1181,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('target-net').value = marginData.targets?.target_net_margin_pct ?? 10;
     el('target-ad').value = marginData.targets?.ad_order_target_profit_pct ?? 0;
     if (el('targets-save')) el('targets-save').disabled = false;
+    renderCostVersionSelect();
 
     for (const item of marginData.items || []) {
       const tr = document.createElement('tr');
@@ -1180,9 +1250,25 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tdVerdict.append(pill);
 
       const tdSrc = document.createElement('td');
-      const srcLine = document.createElement('span');
-      srcLine.textContent = `${sourceLabel(item.dataSource)} · ${fmtShortDate(item.updatedAt)}`;
-      tdSrc.append(srcLine);
+      const srcLine = document.createElement('div');
+      srcLine.className = 'kb-src-main';
+      if (item.dataSource === 'vzmore_readonly' && item.costVersionLabel) {
+        srcLine.textContent = `${item.costVersionLabel} · ${fmtShortDate(item.updatedAt)}`;
+        const subLine = document.createElement('div');
+        subLine.className = 'ads-subtle kb-src-sub';
+        subLine.textContent = `采购 ${fmtMoney(item.procurementCost)} + 头程 ${fmtMoney(item.firstLegShipping)}`;
+        tdSrc.append(srcLine, subLine);
+        tdSrc.title = `来源：vzmore 只读（${item.costVersionLabel} / ${item.costVersionId || ''}）· 采购 ${fmtMoney(item.procurementCost)} + 头程 ${fmtMoney(item.firstLegShipping)}`;
+      } else {
+        srcLine.textContent = `${sourceLabel(item.dataSource)} · ${fmtShortDate(item.updatedAt)}`;
+        tdSrc.append(srcLine);
+        if (item.hasMargin) {
+          const subLine = document.createElement('div');
+          subLine.className = 'ads-subtle kb-src-sub';
+          subLine.textContent = `采购 ${fmtMoney(item.procurementCost)} + 头程 ${fmtMoney(item.firstLegShipping)}`;
+          tdSrc.append(subLine);
+        }
+      }
       if (item.isStale) {
         const staleTag = document.createElement('span');
         staleTag.className = 'kb-mini-tag kb-tag-stale';
@@ -3203,27 +3289,48 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   });
 
   async function runVzmoreSync(overwriteManual) {
+    const storeIdSnap = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    if (!storeIdSnap || !kbIdSnap) return;
+    const selEl = el('cost-ver-select');
+    const chosenVersionId = selEl?.value || 'official_monthly';
     el('sync-vzmore').disabled = true;
     el('sync-vzmore-force').disabled = true;
+    if (selEl) selEl.disabled = true;
     el('margin-error').hidden = true;
-    el('targets-status').textContent = overwriteManual ? '正在用 vzmore 覆盖同步…' : '正在从 vzmore 只读同步…';
+    el('targets-status').textContent = overwriteManual ? '正在按所选版本覆盖同步…' : '正在按所选版本同步…';
     try {
       const r = await call('/ads-auth/kb/margins/sync-vzmore', {
         method: 'POST',
-        body: { storeId: getStoreId(), countryCode, overwriteManual },
+        body: {
+          storeId: storeIdSnap,
+          countryCode: ccSnap,
+          kbId: kbIdSnap,
+          costVersionId: chosenVersionId,
+          overwriteManual,
+        },
       });
-      if (disposed) return;
+      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       await loadMargins();
       if (battleData) loadBattle();
-      if (overwriteManual) {
-        el('targets-status').textContent = `已用 vzmore 覆盖同步 ${r.synced} 个 ASIN`;
+      const verName = r.costVersionLabel || chosenVersionId;
+      const missingNote = r.skippedMissingCost > 0
+        ? `（⚠️ 该版本暂缺 ${(r.missingAsins || []).join('、')} 成本，未覆盖原值）`
+        : '';
+      if (r.synced === 0 && r.skippedMissingCost > 0) {
+        el('targets-status').textContent = `⚠️ 版本「${verName}」暂缺 ${(r.missingAsins || []).join('、')} 成本，未覆盖原值`;
+      } else if (overwriteManual) {
+        el('targets-status').textContent = `已按「${verName}」覆盖同步 ${r.synced} 个 ASIN${missingNote}`;
+      } else if (r.skippedManual > 0 && r.synced === 0) {
+        el('targets-status').textContent = `已跳过 ${r.skippedManual} 个手填保护 ASIN；如需切换为「${verName}」请点「覆盖手填重同步」`;
       } else {
-        el('targets-status').textContent = r.skippedManual
-          ? `已同步 ${r.synced} 个 ASIN（跳过 ${r.skippedManual} 个手填保护，如需覆盖请点「覆盖手填重同步」）`
-          : `已同步 ${r.synced} 个 ASIN`;
+        const manualNote = r.skippedManual ? `（跳过 ${r.skippedManual} 个手填保护）` : '';
+        el('targets-status').textContent = `已按「${verName}」同步 ${r.synced} 个 ASIN${manualNote}${missingNote}`;
       }
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && epochSnap === contextEpoch && getStoreId() === storeIdSnap && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('margin-error').hidden = false;
         el('margin-error').textContent = formatKbError(e);
         el('targets-status').textContent = '';
@@ -3232,10 +3339,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (!disposed) {
         el('sync-vzmore').disabled = false;
         el('sync-vzmore-force').disabled = false;
+        if (selEl) selEl.disabled = !(Array.isArray(marginData?.costVersions) && marginData.costVersions.length > 0);
       }
     }
   }
 
+  el('cost-ver-select')?.addEventListener('change', () => {
+    renderCostVersionPreview();
+    if (el('targets-status')) el('targets-status').textContent = '';
+  });
   el('sync-vzmore').addEventListener('click', () => runVzmoreSync(false));
   el('sync-vzmore-force').addEventListener('click', () => runVzmoreSync(true));
 

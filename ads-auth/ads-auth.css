@@ -274,7 +274,7 @@
 #ads-workbench .kb-target-input-wrap{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600}
 #ads-workbench .kb-num-input{width:84px;text-align:right}
 #ads-workbench .kb-margin-table-wrap{overflow-x:auto}
-#ads-workbench .kb-margin-table{table-layout:fixed;min-width:1050px;width:100%}
+#ads-workbench .kb-margin-table{table-layout:fixed;min-width:1100px;width:100%}
 #ads-workbench .kb-mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}
 #ads-workbench .kb-verdict{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
 #ads-workbench .kb-verdict-scale_up{background:#e6f6ec;color:#146c36;border:1px solid #9fd8b5}
@@ -2769,4 +2769,68 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.6;
+}
+
+/* Multi-version vzmore cost selector in KB margins card (--amz-* tokens) */
+#ads-workbench .kb-cost-ver-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+#ads-workbench .kb-cost-ver-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .kb-cost-ver-select {
+  min-width: 220px;
+  max-width: 100%;
+  font-size: 12.5px;
+  padding: 5px 8px;
+  border-color: var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .kb-cost-ver-preview {
+  margin: 0 0 10px;
+  padding: 7px 11px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: var(--amz-panel-2, #f7f8f6);
+  border: 1px solid var(--amz-line, #e0e3de);
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .kb-cost-ver-preview-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  border-color: var(--amz-money, #9a5d12);
+  color: var(--amz-money, #9a5d12);
+  font-weight: 600;
+}
+#ads-workbench .kb-src-main {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #17201e);
+  line-height: 1.35;
+}
+#ads-workbench .kb-src-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  margin-top: 2px;
+  font-family: var(--amz-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 640px) {
+  #ads-workbench .kb-cost-ver-wrap {
+    width: 100%;
+  }
+  #ads-workbench .kb-cost-ver-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+  }
 }
