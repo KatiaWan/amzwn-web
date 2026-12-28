@@ -45,14 +45,17 @@ const QUICK_PROMPTS_BY_TAB = {
 };
 
 function formatHelpError(err) {
+  const name = err?.name ?? '';
   const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
   const d = err?.details ?? null;
+  if (name === 'TimeoutError' || name === 'AbortError' || code === 23 || code === 'TimeoutError' || code === 'HELP_AI_TIMEOUT') {
+    return 'AI 助教响应超时（模型较慢或网络波动），请稍后重试；如后台已完成回答，右上角额度会自动同步。';
+  }
   if (code === 'HELP_ASSISTANT_DISABLED') return 'AI 助教暂未开启（右侧「📖 名词速查」可继续离线免费使用）。';
   if (code === 'HELP_COOLDOWN_ACTIVE') return `提问太快啦，请等 ${err?.retryAfterSeconds || d?.retryAfterSeconds || 5} 秒后再发。`;
   if (code === 'HELP_USER_DAILY_LIMIT_REACHED') return `你今天的 AI 助教次数已用完（${d?.used ?? ''}/${d?.limit ?? 30} 次），明天自动重置；可先用「📖 名词速查」。`;
   if (code === 'HELP_STORE_DAILY_LIMIT_REACHED') return `本店今日 AI 助教总次数已达上限（${d?.limit ?? 200} 次），明天自动重置；可先用「📖 名词速查」。`;
   if (code === 'HELP_QUESTION_TOO_LONG') return `问题不能超过 ${d?.maxLength ?? 300} 字，请精简后再发。`;
-  if (code === 'HELP_AI_TIMEOUT') return 'AI 助教思考超时，请稍后重试（本次不扣额度）。';
   if (code === 'MANAGER_PERMISSION_REQUIRED') return '仅管理员可查看团队提问记录。';
   return `助教暂时没连上（${code}），请稍后重试（本次不扣额度）。`;
 }
@@ -516,7 +519,7 @@ export function mountHelpAssistant({ call, getContext }) {
       if (ctx.proposalId) payload.proposalId = ctx.proposalId;
       if (ctx.termNorm) payload.termNorm = ctx.termNorm;
 
-      const res = await call('/ads-auth/help/ask', { method: 'POST', body: payload });
+      const res = await call('/ads-auth/help/ask', { method: 'POST', body: payload, timeoutMs: 30000 });
       if (disposed) return;
       loadingMsg.loading = false;
       loadingMsg.content = res.answer || '（未返回内容）';
@@ -536,6 +539,9 @@ export function mountHelpAssistant({ call, getContext }) {
       el('counter').textContent = `${question.length} / 300`;
       el('err').hidden = false;
       el('err').textContent = formatHelpError(e);
+      if (e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.code === 23 || e?.code === 'HELP_AI_TIMEOUT') {
+        loadStatus();
+      }
     } finally {
       asking = false;
       if (!disposed) el('send').disabled = false;
