@@ -3,8 +3,8 @@ import { mountAdsManage } from './ads-manage.mjs?v=20261225-req011-created';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261219-p24-s6';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261225-req010-monitor';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261223-p23-recalc-all';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261222-p23-blocklist';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261225-req006-p1e';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261228-p23-blpill';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261228-p23-blpill';
 import { mountOpsCards } from './ops-cards.mjs?v=20261223-p23-recalc-all';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261223-p23-recalc-all';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
@@ -217,7 +217,14 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         getCountryCode: () => countryCode,
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
-        onOpenNegativeManager: sub => { setTab('negative-manager', { reloadView: false }); ensureNmView().openTab(sub || 'suggested'); },
+        onOpenNegativeManager: sub => {
+          setTab('negative-manager', { reloadView: false });
+          if (sub && typeof sub === 'object') {
+            ensureNmView().openTab(sub.tab || 'suggested', sub);
+          } else {
+            ensureNmView().openTab(sub || 'suggested');
+          }
+        },
         onOpenOpsCards: () => setTab('ops-cards'),
         onOpenKeywordPromote: sub => { setTab('keyword-promote', { reloadView: false }); ensureKpView().openTab(sub || 'pending'); },
       });

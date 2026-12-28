@@ -662,6 +662,9 @@
 #ads-workbench .pw-badge-attn { background: var(--amz-attn-soft, #fbe7ee); color: var(--amz-attn, #d63d6c); }
 #ads-workbench .pw-badge-money { background: var(--amz-money-soft, #fbf1e1); color: var(--amz-money, #9a5d12); border-color: var(--amz-money, #9a5d12); }
 #ads-workbench .pw-badge-blocklist { background: #fdecec; color: #b42318; border-color: #f4c7c7; }
+#ads-workbench .pw-badge-btn { cursor: pointer; font-family: inherit; transition: background .15s, border-color .15s, transform .1s; }
+#ads-workbench .pw-badge-btn:hover { background: #fbd5d5; border-color: #e89d9d; }
+#ads-workbench .pw-badge-btn:focus-visible { outline: 2px solid #b42318; outline-offset: 2px; }
 #ads-workbench .pw-badge-warn { background: var(--amz-money-soft, #fbf1e1); color: var(--amz-money, #9a5d12); }
 #ads-workbench .pw-badge-run { background: var(--amz-run-soft, #ebe8f9); color: var(--amz-run, #5a48bb); }
 

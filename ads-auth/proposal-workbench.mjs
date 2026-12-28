@@ -354,6 +354,16 @@ export function mountProposalWorkbench(root, {
           const uBadge = makeBadge(`紧急 ${sec.urgentCount} 条`, 'pw-badge-attn');
           h3.append(' ', uBadge);
         }
+        if (sec.proposalType === 'negative_keyword' && (sec.blocklistCount || 0) > 0) {
+          const blBtn = document.createElement('button');
+          blBtn.type = 'button';
+          blBtn.className = 'pw-badge pw-badge-blocklist pw-badge-btn';
+          blBtn.dataset.pwGotoBlocklist = '1';
+          blBtn.title = '点击直接进入「否词管理」并自动筛选全部必否词根命中项';
+          blBtn.textContent = `🔴 必否词根 ${sec.blocklistCount} 条 →`;
+          blBtn.addEventListener('click', () => onOpenNegativeManager({ tab: 'suggested', relevance: 'blocklist' }));
+          h3.append(' ', blBtn);
+        }
       }
       const desc = document.createElement('p');
       desc.className = 'ads-subtle pw-section-desc';

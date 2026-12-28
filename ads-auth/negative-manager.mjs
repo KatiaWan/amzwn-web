@@ -1628,13 +1628,25 @@ export function mountNegativeManager(root, {
       showFlash('');
       renderModelBar();
     },
-    openTab(nextTab) {
+    openTab(nextTab, opts = {}) {
       if (['suggested', 'applied', 'ignored'].includes(nextTab)) {
         clearSelectionAndEdits();
         tab = nextTab;
-        if (tab !== 'applied' && selectedModel === '__unattributed__') {
+        if (opts && typeof opts === 'object' && Object.hasOwn(opts, 'relevance')) {
+          relevance = String(opts.relevance || '');
           selectedModel = '';
           selectedModelLabel = '';
+          selectedAsin = '';
+          candidateType = '';
+          urgency = '';
+          q = '';
+          renderModelBar();
+        } else {
+          relevance = '';
+          if (tab !== 'applied' && selectedModel === '__unattributed__') {
+            selectedModel = '';
+            selectedModelLabel = '';
+          }
         }
         page = 1;
         sortBy = tab === 'applied' ? 'adoptedAt' : 'cost';
