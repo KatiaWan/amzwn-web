@@ -1,5 +1,5 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261228-req011-cur';
-import { mountAdsManage } from './ads-manage.mjs?v=20261228-req011-cur';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-freshness-sp';
+import { mountAdsManage } from './ads-manage.mjs?v=20261229-freshness-sp';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261228-req011-cur';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
@@ -96,6 +96,7 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
   let storeId = '', countryCode = 'US', stores = [], requestId = null, authorizationUrl = '', expiresAt = 0, profiles = [], selectedProfiles = new Set(), busy = false, disposed = false, revision = 0, activeRefreshRev = 0, timer, activeTab = initialTab;
   let boundCodes = new Set();
   const KNOWN_SITE_ONLY_TABS = new Set(['knowledge-base', 'proposal-workbench', 'negative-manager', 'ops-cards', 'keyword-promote', 'kb-thresholds']);
+const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch failed|network request failed|networkerror when attempting to fetch resource\.?|the internet connection appears to be offline\.?|net::err_[a-z0-9_]+)$/i;
   const lifecycle = new AbortController();
   let contextEpoch = 0;
   let contextAbort = new AbortController();
@@ -208,6 +209,18 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
         signal: AbortSignal.any(signals),
         headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
+      }).catch(err => {
+        if (err && (err.name === 'AbortError' || err.code === 'CONTEXT_CHANGED' || err.aborted)) throw err;
+        if (
+          err
+          && (
+            err.name === 'TimeoutError'
+            || (err instanceof TypeError && STANDARD_FETCH_NETWORK_MSG_RE.test(String(err.message || '').trim()))
+          )
+        ) {
+          throw Object.assign(err, { isNetworkError: true });
+        }
+        throw err;
       });
     };
     ensureSameContext(true);
@@ -225,10 +238,27 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       }
     }
     if (r.status === 401) { onUnauthenticated?.(); throw Object.assign(new Error('UNAUTHENTICATED'), { code: 'UNAUTHENTICATED' }); }
-    if (!r.ok) { let payload = null; try { payload = await r.json(); } catch {} ensureSameContext(false); const err = payload?.error || 'REQUEST_FAILED'; throw Object.assign(new Error(err), { code: err, details: payload?.details ?? null }); }
+    if (!r.ok) { let payload = null; try { payload = await r.json(); } catch {} ensureSameContext(false); const err = payload?.error || 'REQUEST_FAILED'; throw Object.assign(new Error(err), { code: err, status: r.status, details: payload?.details ?? null }); }
     return r;
   };
-  const call = async (path, opts = {}) => (await callRaw(path, opts)).json();
+  const call = async (path, opts = {}) => {
+    const r = await callRaw(path, opts);
+    try {
+      return await r.json();
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.code === 'CONTEXT_CHANGED' || err.aborted)) throw err;
+      if (
+        err
+        && (
+          err.name === 'TimeoutError'
+          || (err instanceof TypeError && STANDARD_FETCH_NETWORK_MSG_RE.test(String(err.message || '').trim()))
+        )
+      ) {
+        throw Object.assign(err, { isNetworkError: true });
+      }
+      throw Object.assign(new Error('INVALID_JSON'), { code: 'INVALID_JSON', status: r.status, cause: err });
+    }
+  };
   const detailCall = async (path, opts = {}) => {
     const startDetailEpoch = detailEpoch;
     const dSignal = detailAbort.signal;
@@ -593,7 +623,14 @@ export function mountAdsWorkbench(root, { apiOrigin, getSession, refreshSession 
       cdView?.resetForStore?.({ preserveAutoRefresh: true });
     }
     detailOpen = false;
+    const prevTab = activeTab;
     activeTab = (tab === 'search-terms' || tab === 'ads-manage' || tab === 'knowledge-base' || tab === 'proposal-workbench' || tab === 'negative-manager' || tab === 'ops-cards' || tab === 'keyword-promote' || tab === 'kb-thresholds') ? tab : 'overview';
+    if (prevTab === 'search-terms' && activeTab !== 'search-terms') {
+      stView?.cancelPending?.();
+    }
+    if (prevTab === 'ads-manage' && activeTab !== 'ads-manage') {
+      amView?.cancelPending?.();
+    }
     const unsupportedSiteTab = KNOWN_SITE_ONLY_TABS.has(activeTab) && !KNOWN_SITES_BY_CODE.has(countryCode);
     el('view-overview').hidden = unsupportedSiteTab || activeTab !== 'overview';
     el('view-ads-manage').hidden = unsupportedSiteTab || activeTab !== 'ads-manage';

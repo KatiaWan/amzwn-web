@@ -100,11 +100,11 @@ const fmtSignedMoney = (a, b) => {
   return `${d > 0 ? '+' : ''}${d.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, getCountryCode = null, onError, onOpenCampaign = null }) {
+export function mountSearchTermDashboard(container, { call, callRaw, getStoreId, getCountryCode = null, onError, onOpenCampaign = null, onLoadStart = null, onLoadFinish = null, deferRender = false }) {
   const activeCountry = () => normalizeRawCountry(typeof getCountryCode === 'function' ? getCountryCode() : 'US');
   const activeCurrencyCtx = (responseCurrency = null, responseCountry = null) => resolveCurrencyContext({
-    responseCurrency: responseCurrency ?? state.lastMeta?.currency ?? state.lastMeta?.binding?.currencyCode ?? null,
-    responseCountry: responseCountry ?? state.lastMeta?.binding?.countryCode ?? null,
+    responseCurrency: responseCurrency ?? state.lastMeta?.currency ?? state.lastMeta?.binding?.currencyCode ?? state.lastMeta?.binding?.currency_code ?? null,
+    responseCountry: responseCountry ?? state.lastMeta?.binding?.countryCode ?? state.lastMeta?.binding?.country_code ?? null,
     expectedCountry: activeCountry(),
   });
   const activeCurrency = () => activeCurrencyCtx().code || '';
@@ -134,6 +134,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     drawerRev: 0,
     externalCreated: { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' },
     lastSyncedStatsKey: '',
+    lastContextKey: '',
   };
 
   function createdScopeKey() {
@@ -142,27 +143,46 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   }
 
   function breakdownCacheKey(termNorm) {
-    const pid = state.lastMeta?.binding?.profileId != null ? String(state.lastMeta.binding.profileId) : '';
+    const rawPid = state.lastMeta?.binding?.profileId ?? state.lastMeta?.binding?.profile_id;
+    const pid = rawPid != null ? String(rawPid) : '';
     const cur = state.lastMeta?.currency || activeCurrency() || '';
     return `${getStoreId()}|${activeCountry()}|${pid}|${cur}|${state.startDate}|${state.endDate}|${createdScopeKey()}|${termNorm}`;
   }
 
   function validateBreakdownAttribution(data, cc) {
-    const expectedProfile = state.lastMeta?.binding?.profileId != null ? String(state.lastMeta.binding.profileId).trim() : null;
+    const rawExpPid = state.lastMeta?.binding?.profileId ?? state.lastMeta?.binding?.profile_id;
+    const expectedProfile = rawExpPid != null ? String(rawExpPid).trim() : null;
     const expectedListCur = state.lastMeta?.currency ? normalizeCurrencyCode(state.lastMeta.currency) : null;
-    const rawCountries = [data?.countryCode, data?.marketplace?.countryCode, data?.binding?.countryCode]
+    const rawCountries = [
+      data?.countryCode,
+      data?.country_code,
+      data?.marketplace?.countryCode,
+      data?.marketplace?.country_code,
+      data?.binding?.countryCode,
+      data?.binding?.country_code,
+    ]
       .filter(v => v != null && String(v).trim() !== '')
       .map(v => { const s = String(v).trim().toUpperCase(); return s === 'GB' ? 'UK' : s; });
-    const rawProfiles = [data?.profileId, data?.marketplace?.profileId, data?.binding?.profileId]
+    const rawProfiles = [
+      data?.profileId,
+      data?.profile_id,
+      data?.marketplace?.profileId,
+      data?.marketplace?.profile_id,
+      data?.binding?.profileId,
+      data?.binding?.profile_id,
+    ]
       .filter(v => v != null && String(v).trim() !== '')
       .map(v => String(v).trim());
     const rawCurrencies = [
       data?.currency,
       data?.currencyCode,
+      data?.currency_code,
       data?.marketplace?.currency,
       data?.marketplace?.currencyCode,
+      data?.marketplace?.currency_code,
       data?.binding?.currency,
       data?.binding?.currencyCode,
+      data?.binding?.currency_code,
     ]
       .filter(v => v != null && String(v).trim() !== '')
       .map(v => String(v).trim().toUpperCase());
@@ -395,6 +415,10 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     el('cards').replaceChildren();
     el('reconcile-wrap').hidden = true;
     el('reconcile').replaceChildren();
+    el('start').min = '';
+    el('start').max = '';
+    el('end').min = '';
+    el('end').max = '';
     const tbody = el('tbody');
     tbody.replaceChildren();
     const tr = document.createElement('tr');
@@ -492,21 +516,40 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     }
   }
 
+  function resetAsinSelect() {
+    state.asin = '';
+    state.offset = 0;
+    const select = el('asin');
+    if (!select) return;
+    select.replaceChildren();
+    const all = document.createElement('option');
+    all.value = '';
+    all.textContent = '全部 ASIN';
+    select.append(all);
+    select.value = '';
+  }
+
   function renderAsinOptions(asins) {
     const select = el('asin');
+    const list = Array.isArray(asins) ? asins.filter(a => a && typeof a.asin === 'string' && a.asin.trim() !== '') : [];
+    const matched = Boolean(state.asin && list.some(a => a.asin === state.asin));
+    if (!matched) state.asin = '';
     const current = state.asin;
     select.replaceChildren();
     const all = document.createElement('option');
     all.value = '';
-    all.textContent = `全部 ASIN（共 ${asins.length} 个）`;
+    all.textContent = `全部 ASIN（共 ${list.length} 个）`;
     select.append(all);
-    for (const a of asins) {
+    for (const a of list) {
       const opt = document.createElement('option');
       opt.value = a.asin;
-      opt.textContent = `${a.asin}（${a.ad_group_count} 组 · ${a.skus.length} SKU）`;
+      const skuCount = Array.isArray(a.skus) ? a.skus.length : 0;
+      const agCount = Number.isFinite(Number(a.ad_group_count)) ? Number(a.ad_group_count) : 0;
+      opt.textContent = `${a.asin}（${agCount} 组 · ${skuCount} SKU）`;
       if (a.asin === current) opt.selected = true;
       select.append(opt);
     }
+    select.value = current;
   }
 
   function syncActiveRowHighlight() {
@@ -689,6 +732,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
   }
 
   function closeDrawer({ restoreFocus = true } = {}) {
+    state.drawerRev += 1;
     state.activeTermNorm = null;
     el('scrim').hidden = true;
     el('drawer').hidden = true;
@@ -757,7 +801,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       renderDrawerHeader(termObj, data);
       renderDrawerBody(data);
     } catch (e) {
-      if (rev !== state.drawerRev) return;
+      if (rev !== state.drawerRev || state.activeTermNorm !== termObj.searchTermNorm || activeCountry() !== cc || getStoreId() !== reqStoreId) return;
       body.replaceChildren();
       const errP = document.createElement('p');
       errP.className = 'st-drawer-msg';
@@ -853,22 +897,155 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     syncActiveRowHighlight();
   }
 
-  async function load() {
+  let pendingRender = null;
+
+  function commitLoadedData(p) {
+    if (!p || p.rev !== state.revision || getStoreId() !== p.storeId || activeCountry() !== p.cc) return false;
+    const { data, curCtx, resBinding, cc, requestedAsin = '', source = 'interactive' } = p;
+    try {
+      if (!Array.isArray(data.terms)) {
+        throw new TypeError('INVALID_SEARCH_TERMS_ROWS');
+      }
+      const termsList = data.terms;
+      for (const t of termsList) {
+        if (!t || typeof t !== 'object' || Array.isArray(t) || !Array.isArray(t.asins) || !Array.isArray(t.matchTypes)) {
+          throw new TypeError('INVALID_SEARCH_TERM_ROW');
+        }
+      }
+      const facetsAsins = Array.isArray(data.facets?.asins) ? data.facets.asins : [];
+      if (requestedAsin && !facetsAsins.some(a => a?.asin === requestedAsin)) {
+        // Selected ASIN no longer exists in this verified account/date scope:
+        // discard the stale filtered response and re-query page 1 with all ASINs.
+        resetAsinSelect();
+        state.offset = 0;
+        state.lastMeta = null;
+        state.breakdownCache.clear();
+        clearRenderedData('原筛选 ASIN 不在当前范围，正在按全部 ASIN 重新加载…');
+        load({ source: 'interactive' });
+        return false;
+      }
+      state.lastMeta = data.meta;
+      const avail = data.meta?.availableDateRange;
+      const applied = data.meta?.appliedDateRange;
+      if (applied) {
+        if (!state.startDate) { state.startDate = applied.startDate; el('start').value = applied.startDate; }
+        if (!state.endDate) { state.endDate = applied.endDate; el('end').value = applied.endDate; }
+      }
+      const cur = curCtx.code || '—';
+      syncCurrencyLabels(curCtx.code);
+      if (avail) {
+        el('start').min = avail.minDate; el('start').max = avail.maxDate;
+        el('end').min = avail.minDate; el('end').max = avail.maxDate;
+        el('scope').textContent = `${data.meta?.store?.name ?? ''} · ${siteShortLabel(cc)} · ${cur} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
+      } else {
+        el('start').min = ''; el('start').max = '';
+        el('end').min = ''; el('end').max = '';
+        el('scope').textContent = `${data.meta?.store?.name ?? ''} · ${siteShortLabel(cc)} · 暂无已入库的搜索词日报。`;
+      }
+      if (el('reconcile-summary')) {
+        el('reconcile-summary').textContent = data.meta?.createdRange?.active
+          ? '同区间全站三表对账（搜索词 vs 推广商品 vs 活动日报 · 全站基准，未按新增广告筛选）'
+          : '同区间三表对账（搜索词 vs 推广商品 vs 活动日报）';
+      }
+      renderTable(termsList);
+      renderAsinOptions(data.facets?.asins || []);
+      if (resBinding) {
+        renderCards(data.summary, curCtx);
+        renderReconcile(data.meta?.reconciliation);
+      } else {
+        el('cards').replaceChildren();
+        el('reconcile-wrap').hidden = true;
+        el('reconcile').replaceChildren();
+      }
+
+      const total = data.totalTerms;
+      const from = total ? state.offset + 1 : 0;
+      const to = Math.min(state.offset + termsList.length, total);
+      el('count').textContent = `共 ${fmtInt(total)} 个独立搜索词`;
+      el('page-info').textContent = total ? `第 ${from}–${to} / 共 ${fmtInt(total)} 词` : '0 词';
+      el('prev').disabled = state.offset <= 0;
+      el('next').disabled = state.offset + state.limit >= total;
+      el('export').disabled = total === 0;
+      return true;
+    } catch (err) {
+      pendingRender = null;
+      state.lastMeta = null;
+      closeDrawer({ restoreFocus: false });
+      clearRenderedData('搜索词加载失败，请重试。');
+      onLoadFinish?.({ status: 'error', storeId: p.storeId, countryCode: cc, revision: p.rev, bound: false, profileId: '', source });
+      onError?.(err);
+      return false;
+    }
+  }
+
+  async function load({ source = 'interactive' } = {}) {
     const storeId = getStoreId();
-    if (!storeId) return;
+    if (!storeId) return null;
     const rev = ++state.revision;
     const cc = activeCountry();
+    const ctxKey = `${storeId}|${cc}`;
+    if (state.lastContextKey && state.lastContextKey !== ctxKey) {
+      resetAsinSelect();
+      state.offset = 0;
+      state.breakdownCache.clear();
+    }
+    state.lastContextKey = ctxKey;
+    const requestedAsin = state.asin;
+    pendingRender = null;
+    onLoadStart?.({ storeId, countryCode: cc, revision: rev, source });
     closeDrawer({ restoreFocus: false });
     clearRenderedData('正在加载搜索词数据…');
     syncCurrencyLabels(resolveCurrencyContext({ expectedCountry: cc }).code);
+    let data;
     try {
-      const data = await call(`/ads-auth/search-terms?${buildParams().toString()}`);
-      if (rev !== state.revision || getStoreId() !== storeId || activeCountry() !== cc) return;
-      const resBinding = data.meta?.binding && typeof data.meta.binding === 'object' ? data.meta.binding : null;
-      const resCountry = resBinding?.countryCode != null ? String(resBinding.countryCode).trim() : '';
-      const resProfileId = resBinding?.profileId != null ? String(resBinding.profileId).trim() : '';
-      const metaCurRaw = data.meta?.currency != null ? String(data.meta.currency).trim() : '';
-      const bindingCurRaw = resBinding?.currencyCode != null ? String(resBinding.currencyCode).trim() : '';
+      data = await call(`/ads-auth/search-terms?${buildParams().toString()}`);
+    } catch (e) {
+      if (rev === state.revision && getStoreId() === storeId && activeCountry() === cc) {
+        pendingRender = null;
+        state.lastMeta = null;
+        clearRenderedData('搜索词加载失败，请重试。');
+        onLoadFinish?.({ status: 'error', storeId, countryCode: cc, revision: rev, bound: false, profileId: '', source });
+        onError?.(e);
+      }
+      return null;
+    }
+    if (rev !== state.revision || getStoreId() !== storeId || activeCountry() !== cc) return null;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      pendingRender = null;
+      state.lastMeta = null;
+      closeDrawer({ restoreFocus: false });
+      clearRenderedData('搜索词加载失败，请重试。');
+      onLoadFinish?.({ status: 'error', storeId, countryCode: cc, revision: rev, bound: false, profileId: '', source });
+      onError?.(new TypeError('INVALID_SEARCH_TERMS_RESPONSE'));
+      return null;
+    }
+      const hasBindingField = Boolean(data?.meta && Object.prototype.hasOwnProperty.call(data.meta, 'binding') && data.meta.binding !== undefined);
+      const rawBinding = hasBindingField ? data.meta.binding : undefined;
+      const isExplicitUnbound = rawBinding === null;
+      const resBinding = rawBinding && typeof rawBinding === 'object' && !Array.isArray(rawBinding) ? rawBinding : null;
+      const readStrictStr = (obj, k, { allowNull = false } = {}) => {
+        if (!obj || !Object.prototype.hasOwnProperty.call(obj, k) || obj[k] === undefined) return { present: false, valid: true, value: '' };
+        if (allowNull && obj[k] === null) return { present: false, valid: true, value: '' };
+        if (typeof obj[k] !== 'string') return { present: true, valid: false, value: '' };
+        return { present: true, valid: true, value: obj[k].trim() };
+      };
+      const cCountry = readStrictStr(resBinding, 'countryCode');
+      const sCountry = readStrictStr(resBinding, 'country_code');
+      const cProfile = readStrictStr(resBinding, 'profileId');
+      const sProfile = readStrictStr(resBinding, 'profile_id');
+      const cCur = readStrictStr(resBinding, 'currencyCode');
+      const sCur = readStrictStr(resBinding, 'currency_code');
+      const metaCurField = readStrictStr(data?.meta, 'currency', { allowNull: isExplicitUnbound });
+      const bindingFieldConflict = Boolean(
+        !cCountry.valid || !sCountry.valid || !cProfile.valid || !sProfile.valid || !cCur.valid || !sCur.valid || !metaCurField.valid
+        || (cCountry.present && sCountry.present && (cCountry.value ? normalizeRawCountry(cCountry.value) : '') !== (sCountry.value ? normalizeRawCountry(sCountry.value) : ''))
+        || (cProfile.present && sProfile.present && cProfile.value !== sProfile.value)
+        || (cCur.present && sCur.present && cCur.value.toUpperCase() !== sCur.value.toUpperCase()),
+      );
+      const resCountry = cCountry.value || sCountry.value;
+      const resProfileId = cProfile.value || sProfile.value;
+      const metaCurRaw = metaCurField.value;
+      const bindingCurRaw = cCur.value || sCur.value;
       const metaCurNorm = normalizeCurrencyCode(metaCurRaw);
       const bindingCurNorm = normalizeCurrencyCode(bindingCurRaw);
       const dualCurConflict = Boolean(
@@ -897,74 +1074,55 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       const bindingEmptyObj = Boolean(resBinding && Object.keys(resBinding).length === 0);
       const incompleteBindingWithData = (hasTerms || hasNonZeroSummary)
         && (!resBinding || !resCountry || !resProfileId || !bindingCurRaw || !metaCurRaw);
+      const incompleteOwnership = !isExplicitUnbound && (!resBinding || !resCountry || !resProfileId);
 
       const rawCurCtx = resolveCurrencyContext({
         responseCurrency: metaCurRaw || bindingCurRaw || null,
         responseCountry: resCountry || null,
         expectedCountry: cc,
       });
-      if (rawCurCtx.conflict || dualCurConflict || bindingEmptyObj || incompleteBindingWithData) {
+      if (rawCurCtx.conflict || dualCurConflict || bindingFieldConflict || bindingEmptyObj || incompleteBindingWithData || (deferRender && incompleteOwnership)) {
         const reason = dualCurConflict
           ? `双币种字段冲突（meta.currency=${metaCurRaw || '空'}，binding.currencyCode=${bindingCurRaw || '空'}）`
-          : rawCurCtx.conflict
-            ? rawCurCtx.reason
-            : '响应缺少完整站点、账户或币种归属信息';
+          : bindingFieldConflict
+            ? '响应归属字段存在冲突'
+            : rawCurCtx.conflict
+              ? rawCurCtx.reason
+              : '响应缺少完整站点、账户或币种归属信息';
+        pendingRender = null;
         state.lastMeta = null;
         closeDrawer({ restoreFocus: false });
+        resetAsinSelect();
         clearRenderedData(`⚠ 搜索词数据归属站点/币种异常（${reason}），已停止显示金额。`);
         el('count').textContent = '数据归属异常';
+        onLoadFinish?.({ status: 'conflict', storeId, countryCode: cc, revision: rev, bound: false, profileId: '', source });
         return null;
       }
-      const curCtx = rawCurCtx;
-      state.lastMeta = data.meta;
-      const avail = data.meta.availableDateRange;
-      const applied = data.meta.appliedDateRange;
-      if (applied) {
-        if (!state.startDate) { state.startDate = applied.startDate; el('start').value = applied.startDate; }
-        if (!state.endDate) { state.endDate = applied.endDate; el('end').value = applied.endDate; }
+      const pending = { rev, storeId, cc, data, curCtx: rawCurCtx, resBinding, requestedAsin, source };
+      if (deferRender) {
+        pendingRender = pending;
+        clearRenderedData('正在核验账户归属…');
+        onLoadFinish?.({
+          status: 'verified',
+          storeId,
+          countryCode: cc,
+          revision: rev,
+          bound: !isExplicitUnbound,
+          profileId: isExplicitUnbound ? '' : resProfileId,
+          source,
+          createdRange: data.meta?.createdRange ?? null,
+        });
+        return data;
       }
-      const cur = curCtx.code || '—';
-      syncCurrencyLabels(curCtx.code);
-      if (avail) {
-        el('start').min = avail.minDate; el('start').max = avail.maxDate;
-        el('end').min = avail.minDate; el('end').max = avail.maxDate;
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${siteShortLabel(cc)} · ${cur} · 7天归因 · 库内可用 ${avail.minDate} 至 ${avail.maxDate}（${avail.days}天 / ${fmtInt(avail.rows)}行）`;
+      if (!commitLoadedData(pending)) return null;
+      if (isExplicitUnbound) {
+        onLoadFinish?.({ status: 'verified', storeId, countryCode: cc, revision: rev, bound: false, profileId: '', source, createdRange: data.meta?.createdRange ?? null });
+      } else if (resBinding && resProfileId && resCountry) {
+        onLoadFinish?.({ status: 'verified', storeId, countryCode: cc, revision: rev, bound: true, profileId: resProfileId, source, createdRange: data.meta?.createdRange ?? null });
       } else {
-        el('scope').textContent = `${data.meta.store?.name ?? ''} · ${siteShortLabel(cc)} · 暂无已入库的搜索词日报。`;
+        onLoadFinish?.({ status: 'conflict', storeId, countryCode: cc, revision: rev, bound: false, profileId: '', source });
       }
-      if (el('reconcile-summary')) {
-        el('reconcile-summary').textContent = data.meta.createdRange?.active
-          ? '同区间全站三表对账（搜索词 vs 推广商品 vs 活动日报 · 全站基准，未按新增广告筛选）'
-          : '同区间三表对账（搜索词 vs 推广商品 vs 活动日报）';
-      }
-      renderAsinOptions(data.facets?.asins || []);
-      if (resBinding) {
-        renderCards(data.summary, curCtx);
-        renderReconcile(data.meta.reconciliation);
-      } else {
-        el('cards').replaceChildren();
-        el('reconcile-wrap').hidden = true;
-        el('reconcile').replaceChildren();
-      }
-      renderTable(data.terms);
-
-      const total = data.totalTerms;
-      const from = total ? state.offset + 1 : 0;
-      const to = Math.min(state.offset + data.terms.length, total);
-      el('count').textContent = `共 ${fmtInt(total)} 个独立搜索词`;
-      el('page-info').textContent = total ? `第 ${from}–${to} / 共 ${fmtInt(total)} 词` : '0 词';
-      el('prev').disabled = state.offset <= 0;
-      el('next').disabled = state.offset + state.limit >= total;
-      el('export').disabled = total === 0;
       return data;
-    } catch (e) {
-      if (rev === state.revision) {
-        state.lastMeta = null;
-        clearRenderedData('搜索词加载失败，请重试。');
-        onError?.(e);
-      }
-      return null;
-    }
   }
 
   function syncFiltersFromDom() {
@@ -1085,17 +1243,42 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     },
     reload() {
       state.breakdownCache.clear();
-      return load();
+      return load({ source: 'reload' });
+    },
+    commitPendingRender(rev) {
+      if (!pendingRender || (rev != null && pendingRender.rev !== rev)) return false;
+      const p = pendingRender;
+      pendingRender = null;
+      return commitLoadedData(p);
+    },
+    rejectPendingRender(rev, message = '⚠ 账户归属异常，已停止显示该批搜索词数据。') {
+      if (rev != null && rev !== state.revision) return false;
+      pendingRender = null;
+      state.lastMeta = null;
+      closeDrawer({ restoreFocus: false });
+      resetAsinSelect();
+      clearRenderedData(message);
+      el('count').textContent = '账户归属异常';
+      return true;
+    },
+    cancelPending() {
+      state.revision += 1;
+      state.drawerRev += 1;
+      pendingRender = null;
+      closeDrawer({ restoreFocus: false });
     },
     resetForStore() {
       state.revision += 1;
       state.drawerRev += 1;
+      pendingRender = null;
       state.lastMeta = null;
       state.startDate = ''; state.endDate = ''; state.offset = 0;
       state.lastSyncedStatsKey = '';
+      state.lastContextKey = '';
       state.externalCreated = { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' };
       state.breakdownCache.clear();
       closeDrawer({ restoreFocus: false });
+      resetAsinSelect();
       el('start').value = ''; el('end').value = '';
       clearRenderedData('正在切换站点/店铺，等待加载新数据…');
       syncCurrencyLabels(resolveCurrencyContext({ expectedCountry: activeCountry() }).code);

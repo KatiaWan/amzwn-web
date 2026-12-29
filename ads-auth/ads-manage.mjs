@@ -1,4 +1,4 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261228-req011-cur';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-freshness-sp';
 import { createCampaignLink } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
 
@@ -32,6 +32,8 @@ const MATCH_LABEL = Object.freeze({
 const ENTITY_CN = Object.freeze({
   portfolios: '组合',
   campaigns: '活动',
+  sb_campaigns: 'SB 品牌活动',
+  sd_campaigns: 'SD 展示活动',
   ad_groups: '广告组',
   keywords: '投放词',
   targets: '商品/词组定向',
@@ -51,6 +53,45 @@ const SUB_TABS = Object.freeze([
   ['search-terms', '搜索词'],
   ['products', '产品'],
 ]);
+const TAB_REPORT_META = Object.freeze({
+  portfolios: { reportType: 'spCampaigns', label: '活动报表' },
+  campaigns: { reportType: 'spCampaigns', label: '活动报表' },
+  'ad-groups': { reportType: 'spTargeting', label: '投放报表' },
+  placements: { reportType: 'spCampaignPlacement', label: '广告位报表' },
+  targets: { reportType: 'spTargeting', label: '投放报表' },
+  negatives: { reportType: null, label: null },
+  'search-terms': { reportType: 'spSearchTerm', label: '搜索词报表' },
+  products: { reportType: 'spAdvertisedProduct', label: '推广商品报表' },
+});
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SYNCING_JOB_STATUSES = new Set(['polling', 'queued', 'pending', 'creating', 'processing', 'running', 'downloading']);
+const FAILED_JOB_STATUSES = new Set(['failed', 'uncertain']);
+const FRESHNESS_AUTH_CODES = new Set([
+  'FORBIDDEN',
+  'UNAUTHENTICATED',
+  'UNAUTHORIZED',
+  'REGION_NOT_ENABLED',
+  'REPORT_ACCESS_DENIED',
+  'REAUTHORIZATION_REQUIRED',
+  'REPORT_BINDING_UNAVAILABLE',
+  'CONSENT_EXPIRED',
+  'ACTIVE_GRANT_REQUIRED',
+  'PROFILE_ALREADY_OWNED',
+  'BINDING_CHANGE_REQUIRES_REVIEW',
+  'NOT_FOUND',
+]);
+const FRESHNESS_NETWORK_CODES = new Set([
+  'NETWORK_ERROR',
+  'TIMEOUT',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'SERVICE_UNAVAILABLE',
+  'REPORT_PROVIDER_UNAVAILABLE',
+]);
+const FETCH_NETWORK_TYPEERROR_RE = /^(failed to fetch|load failed|fetch failed|network request failed|networkerror when attempting to fetch resource\.?|the internet connection appears to be offline\.?|net::err_[a-z0-9_]+)$/i;
 
 const SITE_TZ = Object.freeze({
   US: 'America/Los_Angeles',
@@ -275,7 +316,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       <div class="ads-row am-header-row">
         <div>
           <h2>广告管理</h2>
-          <p class="ads-subtle am-subtitle">商品推广（SP）· 纯只读 · 按站点当地日期 · 7天归因</p>
+          <p class="ads-subtle am-subtitle">仅统计商品推广（SP）报表花费 · 不含 SB 品牌 / SD 展示广告 · 纯只读 · 按站点当地日期 · 7天归因</p>
         </div>
         <div class="am-freshness" data-am-freshness aria-live="polite">正在读取数据新鲜度…</div>
       </div>
@@ -377,6 +418,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         </form>
 
         <p class="am-today-warn" data-am-today-warn hidden>今天按站点当地日期算，数据还不完整，判断请看昨天或近 7 天。</p>
+        <p class="am-today-warn" data-am-lag-warn hidden></p>
         <p class="ads-subtle am-meta-line" data-am-meta></p>
 
         <div class="ads-table-wrap am-table-wrap">
@@ -431,6 +473,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
   let renderedCurrencyCode = '';
   let expandedProducts = new Map();
   let lastData = null;
+  let pendingTable = null;
+  let pendingSt = null;
+  let freshnessState = { status: 'loading', storeId: '', countryCode: '', data: null };
+  let tableOwnership = { status: 'pending', bound: false, profileId: '', storeId: '', countryCode: '', tab: activeSubTab };
+
+  function setTableOwnership(status, { storeId = getStoreId() || '', countryCode = queryState.countryCode, tab = activeSubTab, bound = false, profileId = '' } = {}) {
+    tableOwnership = { status, bound: Boolean(bound), profileId: String(profileId || '').trim(), storeId: storeId || '', countryCode, tab };
+  }
 
   // Committed query state (filters only apply after clicking "查询" or drill-down/sort/page)
   const queryState = {
@@ -483,6 +533,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
 
   function clearTableDisplay(metaText = '') {
     lastData = null;
+    pendingTable = null;
     renderedListSeq = 0;
     renderedProfileId = '';
     renderedCurrencyCode = '';
@@ -492,12 +543,28 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     if (el('prev')) el('prev').disabled = true;
     if (el('next')) el('next').disabled = true;
     if (el('today-warn')) el('today-warn').hidden = true;
+    if (el('lag-warn')) {
+      el('lag-warn').hidden = true;
+      el('lag-warn').textContent = '';
+    }
     if (metaText && el('meta')) el('meta').textContent = metaText;
   }
 
   function invalidateSiteContext({ clearDom = true, metaText = '正在切换站点…' } = {}) {
     reqSeq += 1;
     freshnessSeq += 1;
+    pendingTable = null;
+    pendingSt = null;
+    freshnessState = { status: 'loading', storeId: getStoreId() || '', countryCode: queryState.countryCode, data: null };
+    setTableOwnership('pending');
+    if (el('freshness')) {
+      el('freshness').classList.remove('am-freshness-error');
+      el('freshness').textContent = '正在读取数据新鲜度…';
+    }
+    if (el('lag-warn')) {
+      el('lag-warn').hidden = true;
+      el('lag-warn').textContent = '';
+    }
     invalidateProductExpands();
     clearCreatedFilter();
     queryState.createdScope = 'campaign';
@@ -778,7 +845,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
         const thumb = document.createElement('span');
         thumb.className = 'am-asin-thumb';
         thumb.setAttribute('aria-hidden', 'true');
-        thumb.textContent = r.asin.slice(-4);
+        thumb.textContent = String(r.asin ?? '').slice(-4);
         const info = document.createElement('span');
         info.className = 'am-cell-stack';
         const code = document.createElement('strong');
@@ -841,8 +908,11 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       ) {
         return;
       }
-      const campaigns = Array.isArray(res.campaigns) ? res.campaigns : [];
-      const mp = res.marketplace && typeof res.marketplace === 'object' ? res.marketplace : null;
+      const badCampaignsShape = !res || typeof res !== 'object' || Array.isArray(res)
+        || (res.campaigns != null && !Array.isArray(res.campaigns))
+        || (Array.isArray(res.campaigns) && res.campaigns.some(c => !c || typeof c !== 'object' || Array.isArray(c)));
+      const campaigns = (!badCampaignsShape && Array.isArray(res.campaigns)) ? res.campaigns : [];
+      const mp = res?.marketplace && typeof res.marketplace === 'object' ? res.marketplace : null;
       const mpCountry = mp?.countryCode != null ? String(mp.countryCode).trim() : '';
       const mpCurrency = mp?.currencyCode != null ? String(mp.currencyCode).trim() : '';
       const mpProfileId = mp?.profileId != null ? String(mp.profileId).trim() : '';
@@ -857,15 +927,17 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       const currencyMismatch = Boolean(parentCurrencyCode && bCurCtx.code && bCurCtx.code !== parentCurrencyCode);
       const missingMpWithRows = campaigns.length > 0 && mpIncomplete;
       const emptyObjMp = Boolean(mp && !mpHasAnyKey);
-      const errMsg = bCurCtx.conflict
-        ? `数据归属异常（${bCurCtx.reason}），已停止显示金额`
-        : profileMismatch
-          ? `展开明细广告账户与主表不一致（期望 ${parentProfileId}，返回 ${mpProfileId}），已停止显示金额`
-          : currencyMismatch
-            ? `展开明细币种与主表不一致（主表 ${parentCurrencyCode}，明细 ${bCurCtx.code}），已停止显示金额`
-            : (missingMpWithRows || emptyObjMp)
-              ? '响应缺少完整站点/账户归属信息，已停止显示金额'
-              : null;
+      const errMsg = badCampaignsShape
+        ? '响应活动明细格式异常，已停止显示'
+        : bCurCtx.conflict
+          ? `数据归属异常（${bCurCtx.reason}），已停止显示金额`
+          : profileMismatch
+            ? `展开明细广告账户与主表不一致（期望 ${parentProfileId}，返回 ${mpProfileId}），已停止显示金额`
+            : currencyMismatch
+              ? `展开明细币种与主表不一致（主表 ${parentCurrencyCode}，明细 ${bCurCtx.code}），已停止显示金额`
+              : (missingMpWithRows || emptyObjMp)
+                ? '响应缺少完整站点/账户归属信息，已停止显示金额'
+                : null;
       expandedProducts.set(key, {
         loading: false,
         reqId: myReqId,
@@ -892,32 +964,62 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       }
       expandedProducts.set(key, { loading: false, reqId: myReqId, listSeq, profileId: parentProfileId, error: e.code || e.message || 'LOAD_FAILED', campaigns: [], curCtx: null });
     }
-    if (lastData && activeSubTab === 'products' && renderedListSeq === listSeq) renderTable(lastData, listSeq);
+    if (lastData && activeSubTab === 'products' && renderedListSeq === listSeq) {
+      if (renderTable(lastData, listSeq) === false) renderFreshnessBanner();
+    }
   }
 
-  function renderTable(data, listSeq = reqSeq) {
-    const mp = data.marketplace && typeof data.marketplace === 'object' ? data.marketplace : null;
-    const mpCountry = mp?.countryCode != null ? String(mp.countryCode).trim() : '';
-    const mpCurrency = mp?.currencyCode != null ? String(mp.currencyCode).trim() : '';
-    const mpProfileId = mp?.profileId != null ? String(mp.profileId).trim() : '';
-    const hasRows = Array.isArray(data.rows) && data.rows.length > 0;
-    const hasNonZeroTotals = Number(data.pagination?.total ?? 0) > 0
-      || ['cost', 'sales7d', 'cpc', 'cpa'].some(k => data.totals?.[k] != null && Number(data.totals[k]) !== 0);
+  function readStrictStringField(obj, key) {
+    if (!obj || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) {
+      return { present: false, valid: true, value: '' };
+    }
+    if (typeof obj[key] !== 'string') {
+      return { present: true, valid: false, value: '' };
+    }
+    return { present: true, valid: true, value: obj[key].trim() };
+  }
+
+  function extractDualStringField(obj, camelKey, snakeKey, normalize = v => v) {
+    const c = readStrictStringField(obj, camelKey);
+    const s = readStrictStringField(obj, snakeKey);
+    if (!c.valid || !s.valid) return { ok: false, reason: 'type', value: '' };
+    if (c.present && s.present && normalize(c.value) !== normalize(s.value)) {
+      return { ok: false, reason: 'conflict', value: '' };
+    }
+    return { ok: true, value: c.value || s.value };
+  }
+
+  function validateListResponse(data) {
+    const isExplicitUnbound = data?.marketplace === null;
+    const mp = data?.marketplace && typeof data.marketplace === 'object' && !Array.isArray(data.marketplace) ? data.marketplace : null;
+    const countryField = mp ? extractDualStringField(mp, 'countryCode', 'country_code', v => (v ? normalizeRawCountry(v) : '')) : { ok: true, value: '' };
+    const currencyField = mp ? extractDualStringField(mp, 'currencyCode', 'currency_code', v => v.toUpperCase()) : { ok: true, value: '' };
+    const profileField = mp ? extractDualStringField(mp, 'profileId', 'profile_id') : { ok: true, value: '' };
+    const mpFieldConflict = !countryField.ok || !currencyField.ok || !profileField.ok;
+    const mpCountry = countryField.value;
+    const mpCurrency = currencyField.value;
+    const mpProfileId = profileField.value;
+    const hasRows = Array.isArray(data?.rows) && data.rows.length > 0;
+    const hasNonZeroTotals = Number(data?.pagination?.total ?? 0) > 0
+      || ['cost', 'sales7d', 'cpc', 'cpa'].some(k => data?.totals?.[k] != null && Number(data.totals[k]) !== 0);
     const mpEmptyObj = Boolean(mp && Object.keys(mp).length === 0);
     const mpIncomplete = !mp || !mpCountry || !mpCurrency || !mpProfileId;
     const mpIncompleteWithData = (hasRows || hasNonZeroTotals) && mpIncomplete;
+    const missingOwnership = !isExplicitUnbound && (!mp || !mpCountry || !mpProfileId);
     const rawCurCtx = resolveCurrencyContext({
       responseCurrency: mpCurrency || null,
       responseCountry: mpCountry || null,
       expectedCountry: queryState.countryCode,
     });
-    const curCtx = (mpIncompleteWithData || mpEmptyObj)
-      ? { code: null, prefix: '', symbol: null, conflict: true, reason: '响应缺少完整站点/账户归属信息' }
-      : rawCurCtx;
-    lastData = curCtx.conflict ? null : data;
-    renderedListSeq = curCtx.conflict ? 0 : listSeq;
-    renderedProfileId = curCtx.conflict ? '' : mpProfileId;
-    renderedCurrencyCode = curCtx.conflict ? '' : (curCtx.code || '');
+    const curCtx = mpFieldConflict
+      ? { code: null, prefix: '', symbol: null, conflict: true, reason: '响应站点/账户归属字段类型或双字段冲突' }
+      : (mpIncompleteWithData || mpEmptyObj || missingOwnership)
+        ? { code: null, prefix: '', symbol: null, conflict: true, reason: '响应缺少完整站点/账户归属信息' }
+        : rawCurCtx;
+    return { isExplicitUnbound, mp, mpProfileId, curCtx };
+  }
+
+  function renderTableHeader(curCtx) {
     const cols = columnsForTab(activeSubTab, curCtx);
     const colgroup = el('colgroup');
     const thead = el('thead');
@@ -960,139 +1062,534 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     }
     el('table').style.width = `${totalWidth}px`;
     thead.append(headTr);
+    return { cols, tbody };
+  }
 
+  function renderTableBlocked(cellText, { pageInfo = '数据归属异常', metaText = '' } = {}) {
+    lastData = null;
+    pendingTable = null;
+    renderedListSeq = 0;
+    renderedProfileId = '';
+    renderedCurrencyCode = '';
+    const { cols, tbody } = renderTableHeader({ code: null, prefix: '', symbol: null, conflict: true, reason: '' });
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = cols.length;
+    td.className = 'am-empty';
+    td.textContent = cellText;
+    tr.append(td);
+    tbody.append(tr);
+    el('page-info').textContent = pageInfo;
+    el('prev').disabled = true;
+    el('next').disabled = true;
+    el('today-warn').hidden = true;
+    if (el('lag-warn')) {
+      el('lag-warn').hidden = true;
+      el('lag-warn').textContent = '';
+    }
+    if (metaText && el('meta')) el('meta').textContent = metaText;
+  }
+
+  function renderTable(data, listSeq = reqSeq, prechecked = null) {
+    const { mp, mpProfileId, curCtx } = prechecked ?? validateListResponse(data);
     if (curCtx.conflict) {
-      lastData = null;
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = cols.length;
-      td.className = 'am-empty';
-      td.textContent = `⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示该批金额。`;
-      tr.append(td);
-      tbody.append(tr);
-      el('page-info').textContent = '数据归属异常';
-      el('prev').disabled = true;
-      el('next').disabled = true;
-      el('today-warn').hidden = true;
-      el('meta').textContent = `⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示金额。`;
-      return;
+      renderTableBlocked(`⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示该批金额。`, {
+        pageInfo: '数据归属异常',
+        metaText: `⚠ 数据归属站点/币种异常（${curCtx.reason}），已停止显示金额。`,
+      });
+      return true;
     }
-
-    // Totals row fixed at the very top of tbody (only when bound marketplace exists)
-    if (mp) {
-      const totalsCtx = { ...(data.totals ?? {}), total: data.pagination?.total ?? 0 };
-      const totTr = document.createElement('tr');
-      totTr.className = 'am-totals-row';
-      for (const col of cols) {
-        const td = document.createElement('td');
-        if (col.numeric) td.className = 'ads-number';
-        td.textContent = col.total ? col.total(totalsCtx) : '';
-        totTr.append(td);
+    try {
+      if (!Array.isArray(data?.rows)) {
+        throw new TypeError('INVALID_TABLE_ROWS');
       }
-      tbody.append(totTr);
-    }
+      const rowsList = data.rows;
+      for (const row of rowsList) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+          throw new TypeError('INVALID_TABLE_ROW');
+        }
+      }
+      const prevData = lastData;
+      const prevListSeq = renderedListSeq;
+      const prevProfileId = renderedProfileId;
+      const prevCurrencyCode = renderedCurrencyCode;
+      lastData = data;
+      renderedListSeq = listSeq;
+      renderedProfileId = mpProfileId;
+      renderedCurrencyCode = curCtx.code || '';
+      const cols = columnsForTab(activeSubTab, curCtx);
+      const frag = document.createDocumentFragment();
 
-    if (!data.rows?.length) {
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = cols.length;
-      td.className = 'am-empty';
-      td.textContent = mp ? '当前筛选条件下暂无数据。' : '当前站点尚未绑定广告账户，暂无数据。';
-      tr.append(td);
-      tbody.append(tr);
-    } else {
-      for (const row of data.rows) {
-        const tr = document.createElement('tr');
+      // Totals row fixed at the very top of tbody (only when bound marketplace exists)
+      if (mp) {
+        const totalsCtx = { ...(data.totals ?? {}), total: data.pagination?.total ?? 0 };
+        const totTr = document.createElement('tr');
+        totTr.className = 'am-totals-row';
         for (const col of cols) {
           const td = document.createElement('td');
           if (col.numeric) td.className = 'ads-number';
-          const out = col.render(row);
-          if (out instanceof Node) td.append(out);
-          else td.textContent = out ?? '—';
-          tr.append(td);
+          td.textContent = col.total ? col.total(totalsCtx) : '';
+          totTr.append(td);
         }
-        tbody.append(tr);
+        frag.append(totTr);
+      }
 
-        const expandKey = productExpandKey(row.asin, renderedListSeq, renderedProfileId);
-        if (activeSubTab === 'products' && expandedProducts.has(expandKey)) {
-          const info = expandedProducts.get(expandKey);
-          if (info.listSeq !== renderedListSeq || (renderedProfileId && info.profileId && info.profileId !== renderedProfileId)) {
-            continue;
+      if (!rowsList.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = cols.length;
+        td.className = 'am-empty';
+        td.textContent = mp ? '当前筛选条件下暂无数据。' : '当前站点尚未绑定广告账户，暂无数据。';
+        tr.append(td);
+        frag.append(tr);
+      } else {
+        for (const row of rowsList) {
+          const tr = document.createElement('tr');
+          for (const col of cols) {
+            const td = document.createElement('td');
+            if (col.numeric) td.className = 'ads-number';
+            const out = col.render(row);
+            if (out instanceof Node) td.append(out);
+            else td.textContent = out ?? '—';
+            tr.append(td);
           }
-          const detailTr = document.createElement('tr');
-          detailTr.className = 'st-detail-row';
-          const detailTd = document.createElement('td');
-          detailTd.colSpan = cols.length;
-          if (info.loading) {
-            detailTd.textContent = `正在加载 ${row.asin} 在各活动中的表现…`;
-          } else if (info.error) {
-            detailTd.textContent = `加载活动明细失败（${info.error}）`;
-          } else if (!info.campaigns.length) {
-            detailTd.textContent = '暂无对应活动明细。';
-          } else {
-            const subCurCtx = info.curCtx || curCtx;
-            const subTable = document.createElement('table');
-            subTable.className = 'am-subtable';
-            subTable.innerHTML = '<thead><tr><th>活动名称</th><th>状态</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">订单</th><th class="ads-number">销售额</th><th class="ads-number">ACoS</th><th class="ads-number">CPA</th></tr></thead>';
-            const subBody = document.createElement('tbody');
-            for (const c of info.campaigns) {
-              const ctr = document.createElement('tr');
-              const cells = [
-                makeCampaignNameNode(c.campaignId, c.campaignName),
-                makeStateBadge(c.campaignState),
-                intFmt(c.impressions),
-                intFmt(c.clicks),
-                moneyFmt(c.cost, subCurCtx),
-                intFmt(c.purchases7d),
-                moneyFmt(c.sales7d, subCurCtx),
-                pctFmt(c.acos),
-                moneyFmt(c.cpa, subCurCtx),
-              ];
-              cells.forEach((v, idx) => {
-                const ctd = document.createElement('td');
-                if (idx >= 2) ctd.className = 'ads-number';
-                if (v instanceof Node) ctd.append(v);
-                else ctd.textContent = v;
-                ctr.append(ctd);
-              });
-              subBody.append(ctr);
+          frag.append(tr);
+
+          const expandKey = productExpandKey(row.asin, renderedListSeq, renderedProfileId);
+          if (activeSubTab === 'products' && expandedProducts.has(expandKey)) {
+            const info = expandedProducts.get(expandKey);
+            if (info.listSeq !== renderedListSeq || (renderedProfileId && info.profileId && info.profileId !== renderedProfileId)) {
+              continue;
             }
-            subTable.append(subBody);
-            detailTd.append(subTable);
+            const detailTr = document.createElement('tr');
+            detailTr.className = 'st-detail-row';
+            const detailTd = document.createElement('td');
+            detailTd.colSpan = cols.length;
+            if (info.loading) {
+              detailTd.textContent = `正在加载 ${row.asin} 在各活动中的表现…`;
+            } else if (info.error) {
+              detailTd.textContent = `加载活动明细失败（${info.error}）`;
+            } else if (!info.campaigns.length) {
+              detailTd.textContent = '暂无对应活动明细。';
+            } else {
+              const subCurCtx = info.curCtx || curCtx;
+              const subTable = document.createElement('table');
+              subTable.className = 'am-subtable';
+              subTable.innerHTML = '<thead><tr><th>活动名称</th><th>状态</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">订单</th><th class="ads-number">销售额</th><th class="ads-number">ACoS</th><th class="ads-number">CPA</th></tr></thead>';
+              const subBody = document.createElement('tbody');
+              for (const c of info.campaigns) {
+                const ctr = document.createElement('tr');
+                const cells = [
+                  makeCampaignNameNode(c.campaignId, c.campaignName),
+                  makeStateBadge(c.campaignState),
+                  intFmt(c.impressions),
+                  intFmt(c.clicks),
+                  moneyFmt(c.cost, subCurCtx),
+                  intFmt(c.purchases7d),
+                  moneyFmt(c.sales7d, subCurCtx),
+                  pctFmt(c.acos),
+                  moneyFmt(c.cpa, subCurCtx),
+                ];
+                cells.forEach((v, idx) => {
+                  const ctd = document.createElement('td');
+                  if (idx >= 2) ctd.className = 'ads-number';
+                  if (v instanceof Node) ctd.append(v);
+                  else ctd.textContent = v;
+                  ctr.append(ctd);
+                });
+                subBody.append(ctr);
+              }
+              subTable.append(subBody);
+              detailTd.append(subTable);
+            }
+            detailTr.append(detailTd);
+            frag.append(detailTr);
           }
-          detailTr.append(detailTd);
-          tbody.append(detailTr);
         }
       }
+
+      const { tbody } = renderTableHeader(curCtx);
+      tbody.append(frag);
+
+      // Pagination & metadata
+      const total = Number(data.pagination?.total ?? 0);
+      const totalPages = Math.max(1, Math.ceil(total / queryState.pageSize));
+      el('page-info').textContent = `共 ${intFmt(total)} 条 · 第 ${queryState.page} / ${totalPages} 页`;
+      el('prev').disabled = queryState.page <= 1;
+      el('next').disabled = queryState.page >= totalPages;
+
+      const dr = data.dateRange;
+      el('today-warn').hidden = !dr?.includesToday;
+      if (data.createdRange?.active) {
+        lastResolvedCreatedRange = data.createdRange;
+        renderChips();
+      }
+      const metaParts = [];
+      if (dr) {
+        const tzLabel = data.marketplace?.timezone || (!data.marketplace ? '未绑定当前站点' : '站点当地时间');
+        const curLabel = data.marketplace?.currencyCode || curCtx.code || '—';
+        metaParts.push(`统计区间：${dr.startDate} 至 ${dr.endDate}（${tzLabel} · ${curLabel}）`);
+      }
+      if (activeSubTab === 'portfolios' || activeSubTab === 'campaigns') {
+        metaParts.push('仅含 SP 商品推广花费（不含 SB 品牌 / SD 展示，列表内 SB/SD 活动花费显示为 0）');
+      }
+      if (data.createdRange?.active && data.createdRange?.applied) {
+        const sc = CREATED_SCOPE_LABEL[data.createdRange.scope] ?? '活动';
+        const missText = Number(data.missingCreatedCount ?? 0) > 0
+          ? `，已排除 ${intFmt(data.missingCreatedCount)} 条无创建时间记录`
+          : '';
+        metaParts.push(`新增筛选：${sc} ${data.createdRange.startDate} 至 ${data.createdRange.endDate}（含当地今天${missText}）`);
+      }
+      el('meta').textContent = metaParts.join(' ｜ ');
+      void prevData; void prevListSeq; void prevProfileId; void prevCurrencyCode;
+      return true;
+    } catch (err) {
+      setTableOwnership('error', { storeId: getStoreId() || '', countryCode: queryState.countryCode, tab: activeSubTab });
+      clearTableDisplay('数据加载失败，请重试。');
+      onError?.(err);
+      return false;
+    }
+  }
+
+  function commitPendingView(sid, cc) {
+    if (activeSubTab === 'search-terms') {
+      if (pendingSt && pendingSt.storeId === sid && pendingSt.countryCode === cc) {
+        const st = pendingSt;
+        pendingSt = null;
+        const committed = stEmbedded?.commitPendingRender?.(st.rev);
+        if (committed === false) return false;
+        if (committed && st.createdRange?.active) {
+          lastResolvedCreatedRange = st.createdRange;
+          renderChips();
+        }
+      }
+      return true;
+    }
+    if (
+      pendingTable
+      && pendingTable.seq === reqSeq
+      && pendingTable.tab === activeSubTab
+      && pendingTable.storeId === sid
+      && pendingTable.countryCode === cc
+    ) {
+      const pt = pendingTable;
+      pendingTable = null;
+      const rendered = renderTable(pt.data, pt.seq, pt.check);
+      if (rendered === false) {
+        renderFreshnessBanner();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function validateFreshnessPayload(f, reqCc) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) {
+      return { ok: false, status: 'error_scope', profileId: '' };
+    }
+    let profileId = '';
+    if (f.marketplace !== null) {
+      if (!f.marketplace || typeof f.marketplace !== 'object' || Array.isArray(f.marketplace)) {
+        return { ok: false, status: 'error_scope', profileId: '' };
+      }
+      const countryField = extractDualStringField(f.marketplace, 'countryCode', 'country_code', v => (v ? normalizeRawCountry(v) : ''));
+      if (!countryField.ok || !countryField.value || normalizeRawCountry(countryField.value) !== reqCc) {
+        return { ok: false, status: 'error_scope', profileId: '' };
+      }
+      const profileField = extractDualStringField(f.marketplace, 'profileId', 'profile_id');
+      if (!profileField.ok || !profileField.value) {
+        return { ok: false, status: 'error_account', profileId: '' };
+      }
+      const currencyField = extractDualStringField(f.marketplace, 'currencyCode', 'currency_code', v => v.toUpperCase());
+      if (!currencyField.ok) {
+        return { ok: false, status: 'error_scope', profileId: '' };
+      }
+      if (currencyField.value) {
+        const curCheck = resolveCurrencyContext({
+          responseCurrency: currencyField.value,
+          responseCountry: countryField.value,
+          expectedCountry: reqCc,
+        });
+        if (curCheck.conflict) {
+          return { ok: false, status: 'error_scope', profileId: '' };
+        }
+      }
+      profileId = profileField.value;
+    }
+    if (f.entities != null) {
+      if (typeof f.entities !== 'object' || Array.isArray(f.entities)) {
+        return { ok: false, status: 'error_response', profileId: '' };
+      }
+      if (f.entities.failedTypes != null && !Array.isArray(f.entities.failedTypes)) {
+        return { ok: false, status: 'error_response', profileId: '' };
+      }
+    }
+    if (f.reports != null && !Array.isArray(f.reports)) {
+      return { ok: false, status: 'error_response', profileId: '' };
+    }
+    return { ok: true, profileId };
+  }
+
+  function isValidIsoDate(val) {
+    if (typeof val !== 'string' || !ISO_DATE_RE.test(val)) return false;
+    const [y, m, d] = val.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function extractWindowEnd(win) {
+    if (typeof win !== 'string' || !win.includes('..')) return '';
+    const part = win.split('..').pop().trim();
+    return isValidIsoDate(part) ? part : '';
+  }
+
+  function freshnessFatalMsg(fStatus) {
+    if (fStatus === 'error_scope') return '⚠ 数据新鲜度站点归属异常';
+    if (fStatus === 'error_account') return '⚠ 数据新鲜度账户归属异常';
+    if (fStatus === 'error_auth') return '⚠ 数据新鲜度权限校验失败';
+    if (fStatus === 'error_parse') return '⚠ 数据新鲜度响应解析异常';
+    if (fStatus === 'error_response') return '⚠ 数据新鲜度校验异常';
+    return '';
+  }
+
+  function classifyFreshnessError(e) {
+    const code = String(e?.code || '').trim().toUpperCase();
+    const name = String(e?.name || '');
+    const status = Number(e?.status ?? e?.httpStatus ?? 0);
+    if (code === 'CONTEXT_CHANGED' || name === 'AbortError' || e?.aborted) {
+      return 'aborted';
+    }
+    if (status === 401 || status === 403 || FRESHNESS_AUTH_CODES.has(code)) {
+      return 'error_auth';
+    }
+    if (name === 'SyntaxError' || code === 'INVALID_JSON' || code === 'JSON_PARSE_ERROR') {
+      return 'error_parse';
+    }
+    if (status >= 400 && status < 500) {
+      return 'error_response';
+    }
+    if (e?.isNetworkError === true && status === 0 && !code) {
+      return 'error_network';
+    }
+    if (name === 'TimeoutError' && status === 0) {
+      return 'error_network';
+    }
+    if (FRESHNESS_NETWORK_CODES.has(code) && (status === 0 || (status >= 500 && status < 600))) {
+      return 'error_network';
+    }
+    if (status >= 500 && status < 600) {
+      return 'error_network';
+    }
+    const msg = String(e?.message || '').trim();
+    if (name === 'TypeError' && !code && status === 0 && FETCH_NETWORK_TYPEERROR_RE.test(msg)) {
+      return 'error_network';
+    }
+    return 'error_response';
+  }
+
+  function renderFreshnessBanner() {
+    const host = el('freshness');
+    const lagEl = el('lag-warn');
+    if (!host) return;
+    const hideLag = () => {
+      if (lagEl) { lagEl.hidden = true; lagEl.textContent = ''; }
+    };
+    const sid = getStoreId() || '';
+    const cc = queryState.countryCode;
+    const ownMatches = tableOwnership.storeId === sid
+      && tableOwnership.countryCode === cc
+      && tableOwnership.tab === activeSubTab;
+    const ownStatus = ownMatches ? tableOwnership.status : 'pending';
+    const fMatches = freshnessState.storeId === sid && freshnessState.countryCode === cc;
+    const fStatus = fMatches ? freshnessState.status : 'loading';
+    const fatalMsg = freshnessFatalMsg(fStatus);
+
+    // Hold ALL freshness & view commitment while the active list/search-terms query is still in flight.
+    if (ownStatus === 'pending') {
+      host.classList.remove('am-freshness-error');
+      host.textContent = '正在读取数据新鲜度…';
+      hideLag();
+      return;
+    }
+    if (ownStatus === 'conflict') {
+      pendingTable = null;
+      pendingSt = null;
+      host.classList.add('am-freshness-error');
+      host.textContent = '⚠ 列表归属异常，已暂停显示数据新鲜度';
+      hideLag();
+      return;
+    }
+    if (ownStatus === 'error') {
+      pendingTable = null;
+      pendingSt = null;
+      if (fatalMsg) {
+        host.classList.add('am-freshness-error');
+        host.textContent = fatalMsg;
+      } else {
+        host.classList.remove('am-freshness-error');
+        host.textContent = '列表加载失败，暂不显示数据新鲜度';
+      }
+      hideLag();
+      return;
+    }
+    // ownStatus === 'verified': wait until freshness also finishes before committing view or showing banner.
+    if (fStatus === 'loading') {
+      host.classList.remove('am-freshness-error');
+      host.textContent = '正在读取数据新鲜度…';
+      hideLag();
+      return;
+    }
+    if (fatalMsg) {
+      host.classList.add('am-freshness-error');
+      host.textContent = fatalMsg;
+      hideLag();
+      if (activeSubTab === 'search-terms') {
+        stEmbedded?.rejectPendingRender?.(pendingSt?.rev ?? null, `${fatalMsg}，已停止显示该批搜索词数据。`);
+        pendingSt = null;
+      } else {
+        renderTableBlocked(`${fatalMsg}，已停止显示该批数据。`, {
+          pageInfo: '数据归属异常',
+          metaText: `${fatalMsg}，已暂停显示。`,
+        });
+      }
+      return;
+    }
+    if (fStatus === 'error_network') {
+      if (commitPendingView(sid, cc) === false) return;
+      host.classList.remove('am-freshness-error');
+      host.textContent = '数据新鲜度暂不可用';
+      hideLag();
+      return;
+    }
+    if (fStatus !== 'ready' || !freshnessState.data) {
+      host.classList.remove('am-freshness-error');
+      host.textContent = '正在读取数据新鲜度…';
+      hideLag();
+      return;
     }
 
-    // Pagination & metadata
-    const total = Number(data.pagination?.total ?? 0);
-    const totalPages = Math.max(1, Math.ceil(total / queryState.pageSize));
-    el('page-info').textContent = `共 ${intFmt(total)} 条 · 第 ${queryState.page} / ${totalPages} 页`;
-    el('prev').disabled = queryState.page <= 1;
-    el('next').disabled = queryState.page >= totalPages;
+    const f = freshnessState.data;
+    host.classList.remove('am-freshness-error');
 
-    const dr = data.dateRange;
-    el('today-warn').hidden = !dr?.includesToday;
-    if (data.createdRange?.active) {
-      lastResolvedCreatedRange = data.createdRange;
-      renderChips();
+    const freshBound = f.marketplace !== null;
+    const fProfileId = freshBound ? String(freshnessState.profileId || '').trim() : '';
+    if (tableOwnership.bound !== freshBound || (tableOwnership.bound && (!tableOwnership.profileId || fProfileId !== tableOwnership.profileId))) {
+      host.classList.add('am-freshness-error');
+      host.textContent = '⚠ 数据新鲜度账户归属异常';
+      hideLag();
+      if (activeSubTab === 'search-terms') {
+        stEmbedded?.rejectPendingRender?.(pendingSt?.rev ?? null, '⚠ 搜索词与数据新鲜度账户归属不一致，已停止显示该批数据。');
+        pendingSt = null;
+      } else {
+        renderTableBlocked('⚠ 列表与数据新鲜度账户归属不一致，已停止显示该批数据。', {
+          pageInfo: '账户归属异常',
+          metaText: '⚠ 账户归属校验未通过，已暂停显示。',
+        });
+      }
+      return;
     }
-    const metaParts = [];
-    if (dr) {
-      const tzLabel = data.marketplace?.timezone || (!data.marketplace ? '未绑定当前站点' : '站点当地时间');
-      const curLabel = data.marketplace?.currencyCode || curCtx.code || '—';
-      metaParts.push(`统计区间：${dr.startDate} 至 ${dr.endDate}（${tzLabel} · ${curLabel}）`);
+
+    // Both list/search-terms AND freshness passed bidirectional ownership & structural checks: commit view atomically!
+    if (commitPendingView(sid, cc) === false) return;
+    if (tableOwnership.status !== 'verified' || freshnessState.status !== 'ready') return;
+
+    if (!freshBound) {
+      host.textContent = '当前站点尚未绑定广告账户';
+      hideLag();
+      return;
     }
-    if (data.createdRange?.active && data.createdRange?.applied) {
-      const sc = CREATED_SCOPE_LABEL[data.createdRange.scope] ?? '活动';
-      const missText = Number(data.missingCreatedCount ?? 0) > 0
-        ? `，已排除 ${intFmt(data.missingCreatedCount)} 条无创建时间记录`
-        : '';
-      metaParts.push(`新增筛选：${sc} ${data.createdRange.startDate} 至 ${data.createdRange.endDate}（含当地今天${missText}）`);
+    const entSync = f.entities?.lastFullSyncAt ? syncFmt(f.entities.lastFullSyncAt).text : '尚未全量同步';
+    const entHasFail = Boolean(f.entities?.hasFailures);
+    const failedList = Array.isArray(f.entities?.failedTypes) ? f.entities.failedTypes : [];
+    const failedNames = entHasFail
+      ? failedList.map(t => ENTITY_CN[t] ?? t).join('、')
+      : '';
+    const entPart = entHasFail ? `⚠ 设置同步异常（失败：${failedNames}）` : `设置${entSync}`;
+
+    const tabMeta = TAB_REPORT_META[activeSubTab] ?? { reportType: null, label: null };
+    if (!tabMeta.reportType) {
+      if (entHasFail) host.classList.add('am-freshness-error');
+      host.textContent = `${entPart} ｜ 否定列表仅含设置项`;
+      hideLag();
+      return;
     }
-    el('meta').textContent = metaParts.join(' ｜ ');
+
+    const reports = Array.isArray(f.reports) ? f.reports : [];
+    const rep = reports.find(r => r?.reportType === tabMeta.reportType) ?? null;
+    const hasLatestKey = Boolean(rep && Object.prototype.hasOwnProperty.call(rep, 'latestDataDate') && rep.latestDataDate !== undefined);
+    let repLatest = null;
+    let latestUnknown = !rep || !hasLatestKey;
+    if (!latestUnknown && rep.latestDataDate !== null) {
+      const cand = typeof rep.latestDataDate === 'string' ? rep.latestDataDate.trim() : '';
+      if (isValidIsoDate(cand)) {
+        repLatest = cand;
+      } else {
+        latestUnknown = true;
+      }
+    }
+    if (latestUnknown) {
+      if (entHasFail) host.classList.add('am-freshness-error');
+      host.textContent = `${entPart} ｜ ${tabMeta.label}更新时间未知`;
+      hideLag();
+      return;
+    }
+
+    const jobStatus = String(rep.lastJobStatus || '').trim().toLowerCase();
+    const isSyncing = SYNCING_JOB_STATUSES.has(jobStatus);
+    const isJobFailed = FAILED_JOB_STATUSES.has(jobStatus);
+    const winEnd = extractWindowEnd(rep.lastJobWindow);
+
+    let repPart;
+    if (repLatest) {
+      if (isSyncing) {
+        const syncSuffix = (winEnd && winEnd > repLatest) ? `（${winEnd} 同步中）` : '（同步中）';
+        repPart = `${tabMeta.label}更新至 ${repLatest}${syncSuffix}`;
+      } else if (isJobFailed) {
+        repPart = `${tabMeta.label}更新至 ${repLatest}（最近同步异常）`;
+      } else {
+        repPart = `${tabMeta.label}更新至 ${repLatest}`;
+      }
+    } else if (isSyncing) {
+      repPart = `${tabMeta.label}首次同步中`;
+    } else if (isJobFailed) {
+      repPart = `${tabMeta.label}同步异常`;
+    } else {
+      repPart = `${tabMeta.label}暂无数据`;
+    }
+
+    if (entHasFail || isJobFailed) host.classList.add('am-freshness-error');
+    host.textContent = `${entPart} ｜ ${repPart}`;
+
+    // Show explicit partial-coverage warning if queried endDate exceeds this tab's actual latestDataDate
+    if (!lagEl || activeSubTab === 'search-terms' || !lastData?.marketplace || !lastData?.dateRange) {
+      hideLag();
+      return;
+    }
+    const dr = lastData.dateRange;
+    if (!isValidIsoDate(dr?.startDate) || !isValidIsoDate(dr?.endDate)) {
+      hideLag();
+      return;
+    }
+    if (!repLatest) {
+      lagEl.hidden = false;
+      lagEl.textContent = `当前「${tabMeta.label}」暂无已入库数据${isSyncing ? '（正在同步中）' : isJobFailed ? '（最近同步异常）' : ''}，暂无法汇总所选区间 ${dr.startDate} 至 ${dr.endDate}。`;
+      return;
+    }
+    if (dr.endDate > repLatest) {
+      lagEl.hidden = false;
+      const statusText = isSyncing
+        ? `（${winEnd && winEnd > repLatest ? `${winEnd} ` : ''}正在同步中）`
+        : isJobFailed
+          ? '（最近一次同步异常）'
+          : '';
+      if (repLatest >= dr.startDate) {
+        lagEl.textContent = `当前「${tabMeta.label}」仅已入库至 ${repLatest}${statusText}，下方汇总实际只包含 ${dr.startDate} 至 ${repLatest} 的数据，暂不含 ${repLatest} 之后日期。`;
+      } else {
+        lagEl.textContent = `当前「${tabMeta.label}」仅已入库至 ${repLatest}${statusText}，尚未覆盖所选区间 ${dr.startDate} 至 ${dr.endDate}。`;
+      }
+      return;
+    }
+    hideLag();
   }
 
   function syncCountryWithParent() {
@@ -1112,38 +1609,75 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     syncCountryWithParent();
     const fSeq = ++freshnessSeq;
     const reqCc = queryState.countryCode;
+    // Invalidate prior snapshot immediately so newly queried table rows never pair with stale freshness.
+    freshnessState = { status: 'loading', storeId, countryCode: reqCc, data: null };
+    renderFreshnessBanner();
+    let f;
     try {
-      const f = await call(`/ads-auth/manage/freshness?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(reqCc)}`);
+      f = await call(`/ads-auth/manage/freshness?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(reqCc)}`);
+    } catch (e) {
       if (fSeq !== freshnessSeq || getStoreId() !== storeId || queryState.countryCode !== reqCc) return;
-      const host = el('freshness');
-      host.classList.remove('am-freshness-error');
-      const latestDates = (f.reports ?? []).map(r => r.latestDataDate).filter(Boolean).sort();
-      const repLatest = latestDates.length ? latestDates[latestDates.length - 1] : '暂无';
-      const entSync = f.entities?.lastFullSyncAt ? syncFmt(f.entities.lastFullSyncAt).text : '尚未全量同步';
-      if (f.entities?.hasFailures) {
-        host.classList.add('am-freshness-error');
-        const failedNames = f.entities.failedTypes.map(t => ENTITY_CN[t] ?? t).join('、');
-        host.textContent = `⚠ 设置同步异常（失败：${failedNames}）｜ 报表更新至 ${repLatest}`;
-      } else {
-        host.textContent = `设置${entSync} ｜ 报表更新至 ${repLatest}`;
-      }
-    } catch {
-      if (fSeq !== freshnessSeq) return;
-      el('freshness').textContent = '数据新鲜度暂不可用';
+      const errStatus = classifyFreshnessError(e);
+      if (errStatus === 'aborted') return;
+      freshnessState = { status: errStatus, storeId, countryCode: reqCc, data: null };
+      renderFreshnessBanner();
+      return;
     }
+    if (fSeq !== freshnessSeq || getStoreId() !== storeId || queryState.countryCode !== reqCc) return;
+    const payloadCheck = validateFreshnessPayload(f, reqCc);
+    if (!payloadCheck.ok) {
+      freshnessState = { status: payloadCheck.status, storeId, countryCode: reqCc, data: null, profileId: '' };
+      renderFreshnessBanner();
+      return;
+    }
+    freshnessState = { status: 'ready', storeId, countryCode: reqCc, data: f, profileId: payloadCheck.profileId };
+    renderFreshnessBanner();
   }
 
-  async function loadCurrentTab() {
+  async function loadCurrentTab({ refreshFreshness = true } = {}) {
     const storeId = getStoreId();
     if (!storeId) return;
     syncCountryWithParent();
+    const reqCountry = queryState.countryCode;
+    pendingTable = null;
+    pendingSt = null;
+    setTableOwnership('pending', { storeId, countryCode: reqCountry, tab: activeSubTab });
+    if (refreshFreshness) loadFreshness();
     renderChips();
     if (activeSubTab === 'search-terms') {
+      reqSeq += 1;
+      invalidateProductExpands();
       if (!stEmbedded) {
-        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), { call, callRaw, getStoreId, getCountryCode: () => queryState.countryCode, onError, onOpenCampaign });
+        stEmbedded = mountSearchTermDashboard(el('search-terms-host'), {
+          call,
+          callRaw,
+          getStoreId,
+          getCountryCode: () => queryState.countryCode,
+          onError,
+          onOpenCampaign,
+          deferRender: true,
+          onLoadStart: ({ storeId: stSid, countryCode: stCc, source }) => {
+            if (activeSubTab !== 'search-terms' || getStoreId() !== stSid || queryState.countryCode !== stCc) return;
+            pendingSt = null;
+            setTableOwnership('pending', { storeId: stSid, countryCode: stCc, tab: 'search-terms' });
+            if (source === 'interactive') {
+              loadFreshness();
+            } else {
+              renderFreshnessBanner();
+            }
+          },
+          onLoadFinish: ({ status, storeId: stSid, countryCode: stCc, revision: stRev, bound, profileId, createdRange = null }) => {
+            if (activeSubTab !== 'search-terms' || getStoreId() !== stSid || queryState.countryCode !== stCc) return;
+            pendingSt = status === 'verified'
+              ? { rev: stRev, storeId: stSid, countryCode: stCc, createdRange }
+              : null;
+            setTableOwnership(status, { storeId: stSid, countryCode: stCc, tab: 'search-terms', bound, profileId });
+            renderFreshnessBanner();
+          },
+        });
       }
       const tz = activeTimezone();
-      const statsDateRange = (lastData?.dateRange && lastData?.marketplace?.countryCode === queryState.countryCode)
+      const statsDateRange = (lastData?.dateRange && lastData?.marketplace?.countryCode === reqCountry)
         ? { startDate: lastData.dateRange.startDate, endDate: lastData.dateRange.endDate }
         : computeStatsDateRange(queryState, tz);
       const createdFilter = queryState.createdPreset !== 'all'
@@ -1156,18 +1690,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
           }
         : { active: false, scope: 'campaign', preset: 'all', startDate: '', endDate: '' };
       stEmbedded.applyExternalScope?.({ createdFilter, statsDateRange });
-      const stData = await stEmbedded.reload();
-      if (stData?.meta?.createdRange?.active) {
-        lastResolvedCreatedRange = stData.meta.createdRange;
-        renderChips();
-      }
+      await stEmbedded.reload();
       return;
     }
 
     const seq = ++reqSeq;
+    const reqTab = activeSubTab;
     invalidateProductExpands();
     clearTableDisplay('正在加载数据…');
-    const reqCountry = queryState.countryCode;
     const qs = new URLSearchParams({
       storeId,
       countryCode: reqCountry,
@@ -1201,19 +1731,58 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       if (queryState.negType !== 'all') qs.set('negativeType', queryState.negType);
     }
 
+    let data;
     try {
-      const data = await call(`/ads-auth/manage/${activeSubTab}?${qs}`);
-      if (seq !== reqSeq || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
-      renderTable(data, seq);
+      data = await call(`/ads-auth/manage/${reqTab}?${qs}`);
     } catch (e) {
-      if (seq !== reqSeq || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
+      if (seq !== reqSeq || activeSubTab !== reqTab || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
+      setTableOwnership('error', { storeId, countryCode: reqCountry, tab: reqTab });
       clearTableDisplay('数据加载失败，请重试。');
+      renderFreshnessBanner();
       onError?.(e);
+      return;
     }
+    if (seq !== reqSeq || activeSubTab !== reqTab || getStoreId() !== storeId || queryState.countryCode !== reqCountry) return;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      setTableOwnership('error', { storeId, countryCode: reqCountry, tab: reqTab });
+      clearTableDisplay('数据加载失败，请重试。');
+      renderFreshnessBanner();
+      onError?.(new TypeError('INVALID_LIST_RESPONSE'));
+      return;
+    }
+    const check = validateListResponse(data);
+    if (check.curCtx.conflict) {
+      setTableOwnership('conflict', { storeId, countryCode: reqCountry, tab: reqTab });
+      renderTableBlocked(`⚠ 数据归属站点/币种异常（${check.curCtx.reason}），已停止显示该批金额。`, {
+        pageInfo: '数据归属异常',
+        metaText: `⚠ 数据归属站点/币种异常（${check.curCtx.reason}），已停止显示金额。`,
+      });
+      renderFreshnessBanner();
+      return;
+    }
+    pendingTable = { data, seq, storeId, countryCode: reqCountry, tab: reqTab, check };
+    setTableOwnership('verified', {
+      storeId,
+      countryCode: reqCountry,
+      tab: reqTab,
+      bound: !check.isExplicitUnbound,
+      profileId: check.isExplicitUnbound ? '' : check.mpProfileId,
+    });
+    if (el('meta')) el('meta').textContent = '正在核验账户归属…';
+    renderFreshnessBanner();
   }
 
   function setSubTab(tab, { keepDrill = false } = {}) {
+    reqSeq += 1;
+    pendingTable = null;
+    pendingSt = null;
+    invalidateProductExpands();
+    const prevTab = activeSubTab;
     activeSubTab = SUB_TABS.some(([k]) => k === tab) ? tab : 'campaigns';
+    if (prevTab === 'search-terms' && activeSubTab !== 'search-terms') {
+      stEmbedded?.cancelPending?.();
+    }
+    setTableOwnership('pending', { tab: activeSubTab });
     if (!keepDrill) {
       queryState.sortBy = defaultSortForTab(activeSubTab);
       queryState.sortDir = 'desc';
@@ -1229,7 +1798,11 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     el('search-terms-host').hidden = !isSt;
     updateExtraFilterVisibility();
     syncFormFromState();
-    loadCurrentTab();
+    if (getStoreId()) {
+      loadCurrentTab();
+    } else {
+      renderFreshnessBanner();
+    }
   }
 
   subtabsEl.addEventListener('click', e => {
@@ -1257,7 +1830,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     invalidateSiteContext({ clearDom: true, metaText: '正在切换站点…' });
     stEmbedded?.resetForStore?.();
     if (typeof onCountryChange === 'function') onCountryChange(cc);
-    else { loadFreshness(); loadCurrentTab(); }
+    else loadCurrentTab();
   });
 
   el('filters').addEventListener('submit', e => {
@@ -1267,6 +1840,10 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     if (queryState.countryCode !== prevCc) {
       invalidateSiteContext({ clearDom: true, metaText: '正在切换站点…' });
       stEmbedded?.resetForStore?.();
+      if (typeof onCountryChange === 'function') {
+        onCountryChange(queryState.countryCode);
+        return;
+      }
     } else {
       invalidateProductExpands();
       clearTableDisplay('正在按新条件查询…');
@@ -1312,8 +1889,7 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
     reload() {
       syncCountryWithParent();
       syncFormFromState();
-      loadFreshness();
-      return loadCurrentTab();
+      return loadCurrentTab({ refreshFreshness: true });
     },
     resetForStore({ countryCode: nextCc = null } = {}) {
       if (nextCc != null) {
@@ -1324,6 +1900,14 @@ export function mountAdsManage(container, { call, callRaw, getStoreId, getCountr
       invalidateSiteContext({ clearDom: true, metaText: '正在切换店铺/站点…' });
       syncFormFromState();
       stEmbedded?.resetForStore?.();
+    },
+    cancelPending() {
+      reqSeq += 1;
+      freshnessSeq += 1;
+      pendingTable = null;
+      pendingSt = null;
+      invalidateProductExpands();
+      stEmbedded?.cancelPending?.();
     },
     setSubTab,
   };
