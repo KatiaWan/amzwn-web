@@ -238,7 +238,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
           <button class="ads-button ads-primary" type="button" data-st-export disabled>导出 CSV</button>
         </div>
       </div>
-      <p class="st-note">口径说明：SP 搜索词报表仅包含至少被点击 1 次的搜索词（0 点击曝光不入表），总花费略低于活动日报属亚马逊官方口径；比率分母为 0 显示 —；广告组含多个 ASIN 时仅标组级对照，不按单个 ASIN 强行拆分。</p>
+      <p class="st-note">口径说明：销售额与订单均按所选日期范围汇总（采用亚马逊 SP 7 天广告归因口径，不代表固定只看近 7 天）；SP 搜索词报表仅包含至少被点击 1 次的搜索词（0 点击曝光不入表），总花费略低于活动日报属亚马逊官方口径；比率分母为 0 显示 —；广告组含多个 ASIN 时仅标组级对照，不按单个 ASIN 强行拆分。</p>
       <div class="st-cards" data-st-cards></div>
       <details class="st-reconcile" data-st-reconcile-wrap hidden>
         <summary data-st-reconcile-summary>同区间三表对账（搜索词 vs 推广商品 vs 活动日报）</summary>
@@ -251,8 +251,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
                 <th class="ads-number">曝光</th>
                 <th class="ads-number">点击</th>
                 <th class="ads-number" data-st-rec-cost>花费</th>
-                <th class="ads-number" data-st-rec-sales>7天销售额</th>
-                <th class="ads-number">7天订单</th>
+                <th class="ads-number" data-st-rec-sales>销售额</th>
+                <th class="ads-number">订单</th>
               </tr>
             </thead>
             <tbody data-st-reconcile></tbody>
@@ -313,8 +313,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
           <select data-st-sort>
             <option value="cost:desc">花费 从高到低</option>
             <option value="clicks:desc">点击 从高到低</option>
-            <option value="sales7d:desc">7天销售额 从高到低</option>
-            <option value="purchases7d:desc">7天订单 从高到低</option>
+            <option value="sales7d:desc">销售额 从高到低</option>
+            <option value="purchases7d:desc">订单 从高到低</option>
             <option value="impressions:desc">曝光 从高到低</option>
             <option value="acos:asc">ACOS 从低到高</option>
             <option value="acos:desc">ACOS 从高到低</option>
@@ -327,7 +327,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       <div class="ads-row st-filter-actions">
         <label class="st-inline-check">
           <input type="checkbox" data-st-zero-orders>
-          <span>只看有花费/点击但 7 天 0 单的词</span>
+          <span>只看所选日期内归因订单为 0 的词</span>
         </label>
         <div class="ads-row">
           <button class="ads-button ads-primary" type="button" data-st-apply>应用筛选</button>
@@ -345,8 +345,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
               <th class="ads-number">曝光</th>
               <th class="ads-number">点击</th>
               <th class="ads-number" data-st-th-cost>花费</th>
-              <th class="ads-number" data-st-th-sales>7天销售</th>
-              <th class="ads-number">7天订单</th>
+              <th class="ads-number" data-st-th-sales>销售额</th>
+              <th class="ads-number">订单</th>
               <th class="ads-number">CTR</th>
               <th class="ads-number">CPC</th>
               <th class="ads-number">ACOS</th>
@@ -405,9 +405,9 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     const code = curCode || '';
     if (el('min-cost-label')) el('min-cost-label').textContent = code ? `花费 ≥ ${code}` : '花费 ≥';
     if (el('th-cost')) el('th-cost').textContent = code ? `花费 ${code}` : '花费';
-    if (el('th-sales')) el('th-sales').textContent = code ? `7天销售 ${code}` : '7天销售';
+    if (el('th-sales')) el('th-sales').textContent = code ? `销售额 ${code}` : '销售额';
     if (el('rec-cost')) el('rec-cost').textContent = code ? `花费 ${code}` : '花费';
-    if (el('rec-sales')) el('rec-sales').textContent = code ? `7天销售额 ${code}` : '7天销售额';
+    if (el('rec-sales')) el('rec-sales').textContent = code ? `销售额 ${code}` : '销售额';
   }
 
   function clearRenderedData(message = '正在切换站点/店铺，暂未加载新数据…') {
@@ -467,8 +467,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       ['匹配搜索词', fmtInt(summary.termCount), `明细行 ${fmtInt(summary.rowCount)}`],
       ['曝光 / 点击', `${fmtInt(summary.impressions)} / ${fmtInt(summary.clicks)}`, `CTR ${fmtPct(summary.ctr)}`],
       [`总花费 ${curLabel}`, fmtMoneyWithCtx(summary.cost, curCtx), `CPC ${fmtMoneyWithCtx(summary.cpc, curCtx)}`],
-      [`7天销售额 ${curLabel}`, fmtMoneyWithCtx(summary.sales7d, curCtx), `ROAS ${fmtRatio(summary.roas)}`],
-      ['7天订单 / 销量', `${fmtInt(summary.purchases7d)} / ${fmtInt(summary.unitsSold7d)}`, `转化率 ${fmtPct(summary.cvr)}`],
+      [`销售额 ${curLabel}`, fmtMoneyWithCtx(summary.sales7d, curCtx), `ROAS ${fmtRatio(summary.roas)}`],
+      ['订单 / 销量', `${fmtInt(summary.purchases7d)} / ${fmtInt(summary.unitsSold7d)}`, `转化率 ${fmtPct(summary.cvr)}`],
       ['ACOS', fmtPct(summary.acos), '按合计分子分母重算'],
     ];
     for (const [label, value, sub] of items) {
@@ -590,7 +590,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
     }
 
     const subParts = [];
-    if (breakdown?.dateRange) subParts.push(`${breakdown.dateRange.startDate} 至 ${breakdown.dateRange.endDate}`);
+    if (breakdown?.dateRange) subParts.push(`${breakdown.dateRange.startDate} 至 ${breakdown.dateRange.endDate}（7天归因）`);
+    else subParts.push('7天归因');
     const cr = breakdown?.createdRange?.active ? breakdown.createdRange : (state.lastMeta?.createdRange?.active ? state.lastMeta.createdRange : null);
     if (cr?.active) {
       const sc = cr.scope === 'ad_group' ? '新增广告组' : '新增活动';
@@ -609,8 +610,8 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       ['曝光', fmtInt(termObj.impressions), ''],
       ['点击 / CTR', `${fmtInt(termObj.clicks)} (${fmtPct(termObj.ctr)})`, ''],
       [`花费 ${cur}`, fmtMoneyWithCtx(termObj.cost, drawerCurCtx), ''],
-      [`7天销售 ${cur}`, fmtMoneyWithCtx(termObj.sales7d, drawerCurCtx), ''],
-      ['7天订单', fmtInt(termObj.purchases7d), zeroOrder ? 'is-attn' : ''],
+      [`销售额 ${cur}`, fmtMoneyWithCtx(termObj.sales7d, drawerCurCtx), ''],
+      ['订单', fmtInt(termObj.purchases7d), zeroOrder ? 'is-attn' : ''],
       ['ACOS', fmtPct(termObj.acos), zeroOrder ? 'is-attn' : (termObj.acos != null && Number(termObj.acos) <= 0.25 ? 'is-ok' : '')],
     ];
     for (const [label, val, tone] of metrics) {
@@ -650,7 +651,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
 
       const pTable = document.createElement('table');
       pTable.className = 'st-sub-table st-drawer-table';
-      pTable.innerHTML = `<thead><tr><th>广告活动</th><th>广告组</th><th>投放 / 匹配</th><th>组级推广 ASIN</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">7天销售</th><th class="ads-number">订单</th><th class="ads-number">ACOS</th></tr></thead>`;
+      pTable.innerHTML = `<thead><tr><th>广告活动</th><th>广告组</th><th>投放 / 匹配</th><th>组级推广 ASIN</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费</th><th class="ads-number">销售额</th><th class="ads-number">订单</th><th class="ads-number">ACOS</th></tr></thead>`;
       const pBody = document.createElement('tbody');
       if (!filtered.length) {
         const tr = document.createElement('tr');
@@ -705,7 +706,7 @@ export function mountSearchTermDashboard(container, { call, callRaw, getStoreId,
       const dTable = document.createElement('table');
       dTable.className = 'st-sub-table st-drawer-table st-drawer-daily';
       const dCur = activeCurrencyCtx(extractBreakdownCurrency(breakdown), null).code || '—';
-      dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 ${dCur}</th><th class="ads-number">7天销售 ${dCur}</th><th class="ads-number">7天订单</th><th class="ads-number">CPC</th></tr></thead>`;
+      dTable.innerHTML = `<thead><tr><th>日期</th><th class="ads-number">曝光</th><th class="ads-number">点击</th><th class="ads-number">花费 ${dCur}</th><th class="ads-number">销售额 ${dCur}</th><th class="ads-number">订单</th><th class="ads-number">CPC</th></tr></thead>`;
       const dBody = document.createElement('tbody');
       if (!breakdown.daily.length) {
         const tr = document.createElement('tr');

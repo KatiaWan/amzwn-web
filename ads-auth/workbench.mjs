@@ -1,10 +1,10 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-freshness-sp';
-import { mountAdsManage } from './ads-manage.mjs?v=20261229-freshness-sp';
-import { mountCampaignDetail } from './campaign-detail.mjs?v=20261228-req011-cur';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-req013-016';
+import { mountAdsManage } from './ads-manage.mjs?v=20261229-req013-016';
+import { mountCampaignDetail } from './campaign-detail.mjs?v=20261229-req013-016';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261228-p23-blpill';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261228-help-ab';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261229-req013-016';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261229-req013-016';
 import { mountOpsCards } from './ops-cards.mjs?v=20261228-help-ab';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261228-help-ab';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261228-help-ab2';
@@ -241,12 +241,43 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
     if (!r.ok) { let payload = null; try { payload = await r.json(); } catch {} ensureSameContext(false); const err = payload?.error || 'REQUEST_FAILED'; throw Object.assign(new Error(err), { code: err, status: r.status, details: payload?.details ?? null }); }
     return r;
   };
+  const attachHttpBodyErrorMeta = (err, status) => {
+    const meta = { isNetworkError: true, status, afterHttpResponse: true };
+    if (err && typeof err === 'object') {
+      try {
+        return Object.assign(err, meta);
+      } catch {}
+    }
+    return Object.assign(new Error(err?.message || 'BODY_READ_FAILED'), {
+      ...meta,
+      name: err?.name || 'Error',
+      cause: err,
+    });
+  };
   const call = async (path, opts = {}) => {
+    const startEpoch = contextEpoch;
+    const startStoreId = storeId;
+    const startCountry = countryCode;
+    const ctxSignal = opts.contextScoped === false ? null : contextAbort.signal;
     const r = await callRaw(path, opts);
     try {
       return await r.json();
     } catch (err) {
-      if (err && (err.name === 'AbortError' || err.code === 'CONTEXT_CHANGED' || err.aborted)) throw err;
+      if (err && (err.code === 'CONTEXT_CHANGED' || err.aborted)) throw err;
+      const contextInvalidated = disposed
+        || lifecycle.signal.aborted
+        || Boolean(opts.extraSignal?.aborted)
+        || (typeof opts.extraCheck === 'function' && !opts.extraCheck())
+        || (opts.contextScoped !== false && (
+          startEpoch !== contextEpoch
+          || storeId !== startStoreId
+          || countryCode !== startCountry
+          || Boolean(ctxSignal?.aborted)
+        ));
+      if (err?.name === 'AbortError') {
+        if (contextInvalidated) throw err;
+        throw attachHttpBodyErrorMeta(err, r.status);
+      }
       if (
         err
         && (
@@ -254,9 +285,9 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
           || (err instanceof TypeError && STANDARD_FETCH_NETWORK_MSG_RE.test(String(err.message || '').trim()))
         )
       ) {
-        throw Object.assign(err, { isNetworkError: true });
+        throw attachHttpBodyErrorMeta(err, r.status);
       }
-      throw Object.assign(new Error('INVALID_JSON'), { code: 'INVALID_JSON', status: r.status, cause: err });
+      throw Object.assign(new Error('INVALID_JSON'), { code: 'INVALID_JSON', status: r.status, afterHttpResponse: true, cause: err });
     }
   };
   const detailCall = async (path, opts = {}) => {
@@ -312,7 +343,9 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
   function teardownKnownSiteViews() {
     kbView?.destroy?.(); kbView = null;
     thView?.destroy?.(); thView = null;
-    pwView = null; nmView = null; ocView = null; kpView = null;
+    pwView?.resetForStore?.(); pwView = null;
+    nmView?.resetForStore?.(); nmView = null;
+    ocView = null; kpView = null;
     for (const k of KNOWN_SITE_ONLY_TABS) {
       el(`view-${k}`)?.replaceChildren();
     }
@@ -562,6 +595,7 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
         },
         onOpenOpsCards: () => setTab('ops-cards'),
         onOpenKeywordPromote: sub => { setTab('keyword-promote', { reloadView: false }); if (KNOWN_SITES_BY_CODE.has(countryCode) && storeId) ensureKpView().openTab(sub || 'pending'); },
+        onProposalAction: ev => nmView?.notifyExternalAction?.(ev),
       });
     }
     return pwView;

@@ -1,4 +1,4 @@
-import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-freshness-sp';
+import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-req013-016';
 import { createCampaignLink } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
 

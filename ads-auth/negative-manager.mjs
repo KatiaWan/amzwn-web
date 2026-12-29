@@ -129,6 +129,830 @@ function renderFallbackReason(row, sym) {
   return `转化率 ${fmtPct(ev.cvrPct)}：${fmtNum(ev.clicks)} 次点击 ${fmtNum(ev.orders)} 单`;
 }
 
+const PAGE_SIZE_OPTIONS = Object.freeze([25, 50, 100, 200]);
+const MAX_BATCH_ACTION_IDS = 100;
+const MAX_PAGE_CLAMP_ATTEMPTS = 3;
+const MAX_ACTION_PAYLOAD_BYTES = 245000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STRICT_ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const PROPOSAL_ACTION_COORD_KEY = Symbol.for('amzwn.adsProposalActionCoordinator');
+const PROPOSAL_ACTION_BUS_KEY = Symbol.for('amzwn.adsProposalActionBus');
+
+function parseIsoMs(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  const m = STRICT_ISO_DATETIME_RE.exec(s);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const h = Number(m[4]);
+  const mi = Number(m[5]);
+  const sec = Number(m[6]);
+  const tz = m[8];
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return null;
+  if (tz !== 'Z') {
+    const tzH = Number(tz.slice(1, 3));
+    const tzM = Number(tz.slice(4, 6));
+    if (tzH > 23 || tzM > 59) return null;
+  }
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function extractLedgerRowVersion(row) {
+  if (!row || typeof row !== 'object') {
+    return { updatedMs: null, decidedMs: null, round: null, attempts: null, attemptsInvalid: false, lastFailedMs: null, rollbackMs: null, retriedMs: null, revokedMs: null, expiresMs: null };
+  }
+  const updatedMs = parseIsoMs(row.updatedAt);
+  const decidedMs = parseIsoMs(row.decidedAt);
+  const expiresMs = parseIsoMs(row.expiresAt);
+  const round = (typeof row.round === 'number' && Number.isSafeInteger(row.round) && row.round > 0) ? row.round : null;
+  const log = row.executionLog && typeof row.executionLog === 'object' && !Array.isArray(row.executionLog) ? row.executionLog : null;
+  const hasAttemptsProp = Boolean(log && log.attempts !== undefined && log.attempts !== null);
+  const attempts = (hasAttemptsProp && typeof log.attempts === 'number' && Number.isSafeInteger(log.attempts) && log.attempts >= 0) ? log.attempts : null;
+  const attemptsInvalid = hasAttemptsProp && attempts === null;
+  const lastFailedMs = log ? parseIsoMs(log.lastFailedAt) : null;
+  const rollbackMs = log ? parseIsoMs(log.rollbackAt) : null;
+  const retriedMs = log ? parseIsoMs(log.retriedAt) : null;
+  const revokedMs = log ? parseIsoMs(log.revokedAt) : null;
+  return { updatedMs, decidedMs, round, attempts, attemptsInvalid, lastFailedMs, rollbackMs, retriedMs, revokedMs, expiresMs };
+}
+
+function compactTargetForOverride(t) {
+  const campaignId = String(t?.campaignId ?? '').trim();
+  const adGroupId = t?.adGroupId != null && String(t.adGroupId).trim() !== '' ? String(t.adGroupId).trim() : '';
+  return {
+    campaignId,
+    campaignName: String(t?.campaignName || campaignId).slice(0, 200),
+    ...(adGroupId ? { adGroupId, adGroupName: String(t?.adGroupName || adGroupId).slice(0, 200) } : {}),
+    ...(t?.clicks != null ? { clicks: Number(t.clicks) || 0 } : {}),
+    ...(t?.cost != null ? { cost: Number(t.cost) || 0 } : {}),
+    ...(t?.orders != null ? { orders: Number(t.orders) || 0 } : {}),
+  };
+}
+
+function estimateJsonUtf8Bytes(obj) {
+  const s = JSON.stringify(obj);
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
+  return s.length * 3;
+}
+
+function getProposalActionCoordinator() {
+  if (!globalThis[PROPOSAL_ACTION_COORD_KEY]) {
+    globalThis[PROPOSAL_ACTION_COORD_KEY] = {
+      seq: 0,
+      inFlight: new Map(),
+      latestApplied: new Map(),
+      tabGuards: new Map(), // `${storeId}|${countryCode}|${id}` -> Set<'suggested'|'applied'|'ignored'|'retry'>
+      tabGuardMeta: new Map(), // `${storeId}|${countryCode}|${id}|${bucket}` -> version metadata for cross-window reconciliation
+      retryGuardMeta: new Map(),
+      appliedGuardMeta: new Map(),
+      knownLedgerVersions: new Map(),
+      ctxVersion: new Map(),
+      activeViews: new Set(),
+    };
+  }
+  const c = globalThis[PROPOSAL_ACTION_COORD_KEY];
+  if (!c.tabGuards) c.tabGuards = new Map();
+  if (!c.tabGuardMeta) c.tabGuardMeta = new Map();
+  if (!c.retryGuardMeta) c.retryGuardMeta = new Map();
+  if (!c.appliedGuardMeta) c.appliedGuardMeta = new Map();
+  if (!c.knownLedgerVersions) c.knownLedgerVersions = new Map();
+  if (!c.ctxVersion) c.ctxVersion = new Map();
+  if (!c.activeViews) c.activeViews = new Set();
+  return c;
+}
+
+function makeCoordKey(storeId, countryCode, id) {
+  return `${storeId}|${countryCode}|${id}`;
+}
+
+function bumpCoordCtxVersion(coord, storeId, countryCode) {
+  if (!storeId) return 0;
+  const v = ++coord.seq;
+  if (!coord.ctxVersion) coord.ctxVersion = new Map();
+  coord.ctxVersion.set(`${storeId}|${countryCode || ''}`, v);
+  return v;
+}
+
+function clearCoordContext(coord, storeId, countryCode) {
+  if (!storeId) return;
+  const prefix = `${storeId}|${countryCode || ''}|`;
+  for (const k of [...coord.tabGuards.keys()]) {
+    if (k.startsWith(prefix)) coord.tabGuards.delete(k);
+  }
+  if (coord.tabGuardMeta) {
+    for (const k of [...coord.tabGuardMeta.keys()]) {
+      if (k.startsWith(prefix)) coord.tabGuardMeta.delete(k);
+    }
+  }
+  for (const k of [...coord.latestApplied.keys()]) {
+    if (k.startsWith(prefix)) coord.latestApplied.delete(k);
+  }
+  if (coord.retryGuardMeta) {
+    for (const k of [...coord.retryGuardMeta.keys()]) {
+      if (k.startsWith(prefix)) coord.retryGuardMeta.delete(k);
+    }
+  }
+  if (coord.appliedGuardMeta) {
+    for (const k of [...coord.appliedGuardMeta.keys()]) {
+      if (k.startsWith(prefix)) coord.appliedGuardMeta.delete(k);
+    }
+  }
+  if (coord.knownLedgerVersions) {
+    for (const k of [...coord.knownLedgerVersions.keys()]) {
+      if (k.startsWith(prefix)) coord.knownLedgerVersions.delete(k);
+    }
+  }
+  if (coord.ctxVersion) {
+    coord.ctxVersion.delete(`${storeId}|${countryCode || ''}`);
+  }
+}
+
+function registerCoordView(coord, root, getCtx) {
+  const deadCtxKeys = new Set();
+  for (const entry of [...coord.activeViews]) {
+    if (typeof entry.root?.isConnected === 'boolean' && !entry.root.isConnected) {
+      coord.activeViews.delete(entry);
+      if (entry.lastCtx) deadCtxKeys.add(entry.lastCtx);
+    }
+  }
+  for (const ctx of deadCtxKeys) {
+    const stillAlive = [...coord.activeViews].some(e => e.lastCtx === ctx);
+    if (!stillAlive) {
+      const [s, c] = ctx.split('|');
+      clearCoordContext(coord, s, c);
+    }
+  }
+  const rec = { root, getCtx, lastCtx: getCtx() };
+  coord.activeViews.add(rec);
+  return rec;
+}
+
+function addCoordGuard(coord, key, bucket) {
+  if (!key || !bucket) return;
+  let set = coord.tabGuards.get(key);
+  if (!set) {
+    set = new Set();
+    coord.tabGuards.set(key, set);
+  }
+  set.add(bucket);
+}
+
+function releaseCoordGuard(coord, key, bucket) {
+  if (!key || !bucket) return;
+  if (coord.tabGuardMeta) coord.tabGuardMeta.delete(`${key}|${bucket}`);
+  if (bucket === 'retry' && coord.retryGuardMeta) coord.retryGuardMeta.delete(key);
+  if (bucket === 'applied' && coord.appliedGuardMeta) coord.appliedGuardMeta.delete(key);
+  const set = coord.tabGuards.get(key);
+  if (!set) return;
+  set.delete(bucket);
+  if (set.size === 0) coord.tabGuards.delete(key);
+}
+
+function hasCoordGuard(coord, key, bucket) {
+  if (!key || !bucket) return false;
+  return Boolean(coord.tabGuards.get(key)?.has(bucket));
+}
+
+function applyConfirmedCoordTransition(coord, storeId, countryCode, ids, action, sourceTab) {
+  for (const id of ids) {
+    const key = makeCoordKey(storeId, countryCode, id);
+    addCoordGuard(coord, key, sourceTab);
+    if (action === 'adopt') {
+      releaseCoordGuard(coord, key, 'applied');
+      releaseCoordGuard(coord, key, 'retry');
+    } else if (action === 'ignore') {
+      releaseCoordGuard(coord, key, 'ignored');
+    } else if (action === 'revoke' || action === 'restore') {
+      releaseCoordGuard(coord, key, 'suggested');
+    }
+  }
+}
+
+function getProposalActionBus() {
+  if (!globalThis[PROPOSAL_ACTION_BUS_KEY]) {
+    globalThis[PROPOSAL_ACTION_BUS_KEY] = new Set();
+  }
+  return globalThis[PROPOSAL_ACTION_BUS_KEY];
+}
+
+function validateAndNormalizeNegativesPayload(raw, { reqPage = null, reqPageSize = null, reqTab = null, reqStoreId = '', reqCountryCode = '' } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('列表响应格式异常，请稍后刷新重试。');
+  }
+  if (reqStoreId && (typeof raw.storeId !== 'string' || raw.storeId !== reqStoreId)) {
+    throw new Error('列表响应店铺与当前上下文不一致，请稍后刷新重试。');
+  }
+  if (
+    reqCountryCode
+    && (
+      typeof raw.countryCode !== 'string'
+      || raw.countryCode !== String(reqCountryCode).trim().toUpperCase()
+    )
+  ) {
+    throw new Error('列表响应站点与当前上下文不一致，请稍后刷新重试。');
+  }
+  if (!Array.isArray(raw.items)) {
+    throw new Error('列表数据缺少 items 数组，请稍后刷新重试。');
+  }
+  if (typeof raw.total !== 'number' || !Number.isSafeInteger(raw.total) || raw.total < 0) {
+    throw new Error('列表总数格式异常，请稍后刷新重试。');
+  }
+  if (reqPage != null && (typeof raw.page !== 'number' || !Number.isSafeInteger(raw.page) || raw.page !== reqPage)) {
+    throw new Error('列表页码与请求不一致，请稍后刷新重试。');
+  }
+  if (reqPageSize != null && (typeof raw.pageSize !== 'number' || !Number.isSafeInteger(raw.pageSize) || raw.pageSize !== reqPageSize)) {
+    throw new Error('列表页长与请求不一致，请稍后刷新重试。');
+  }
+  if (reqTab != null && raw.tab !== reqTab) {
+    throw new Error('列表页签与请求不一致，请稍后刷新重试。');
+  }
+  if (reqPage != null && reqPageSize != null) {
+    const expectedCount = Math.min(reqPageSize, Math.max(0, raw.total - (reqPage - 1) * reqPageSize));
+    if (raw.items.length !== expectedCount) {
+      throw new Error('列表分页条数异常，请稍后刷新重试。');
+    }
+  }
+  const seenRowIds = new Set();
+  const seenProposalIds = new Set();
+  const requireUuidRowId = reqTab === 'suggested' || reqTab === 'ignored';
+  for (const it of raw.items) {
+    if (
+      !it
+      || typeof it !== 'object'
+      || Array.isArray(it)
+      || typeof it.id !== 'string'
+      || !it.id
+      || it.id !== it.id.trim()
+      || (requireUuidRowId && !UUID_RE.test(it.id))
+    ) {
+      throw new Error('列表数据条目格式异常，请稍后刷新重试。');
+    }
+    if (seenRowIds.has(it.id)) {
+      throw new Error('列表分页包含重复记录编号，请稍后刷新重试。');
+    }
+    seenRowIds.add(it.id);
+    if (reqTab === 'applied' && it.proposalId != null) {
+      if (typeof it.proposalId !== 'string' || !UUID_RE.test(it.proposalId) || seenProposalIds.has(it.proposalId)) {
+        throw new Error('已否列表提案编号格式异常，请稍后刷新重试。');
+      }
+      seenProposalIds.add(it.proposalId);
+    }
+  }
+  const norm = { ...raw };
+  if (raw.modelGroups != null) {
+    if (typeof raw.modelGroups !== 'object' || Array.isArray(raw.modelGroups)) {
+      throw new Error('型号分组数据结构异常，请稍后刷新重试。');
+    }
+    if (raw.modelGroups.models != null) {
+      if (!Array.isArray(raw.modelGroups.models)) {
+        throw new Error('型号列表数据结构异常，请稍后刷新重试。');
+      }
+      for (const m of raw.modelGroups.models) {
+        if (!m || typeof m !== 'object' || Array.isArray(m) || !Array.isArray(m.asins)) {
+          throw new Error('型号分组缺少有效的 ASIN 列表，请稍后刷新重试。');
+        }
+      }
+    }
+  }
+  return norm;
+}
+
+const LEDGER_VALID_STATUSES = new Set(['adopted_manual', 'approved', 'executed', 'applied', 'failed', 'rolling_back', 'rolled_back']);
+const ROLLBACK_ELIGIBLE_STATUSES = new Set(['executed', 'applied', 'failed']);
+const POST_ROLLBACK_RETRY_STATUSES = new Set(['adopted_manual', 'approved', 'executed', 'applied']);
+const RE_ADOPTED_LEDGER_STATUSES = new Set(['adopted_manual', 'approved', 'executed', 'applied', 'failed', 'rolling_back']);
+const IGNORED_VALID_STATUSES = new Set(['ignored', 'expired']);
+const ALLOWED_PROPOSAL_TYPES = new Set([
+  'negative_keyword',
+  'bid_adjust',
+  'placement_adjust',
+  'budget_adjust',
+  'manual',
+  'keyword_promote',
+  'observation_alert',
+]);
+
+function validatePreRollbackLedgerPage(rawLed, { reqStoreId, reqCountryCode, reqPage, reqPageSize, reqStatus = '' }) {
+  if (!rawLed || typeof rawLed !== 'object' || Array.isArray(rawLed) || !Array.isArray(rawLed.items)) return false;
+  if (rawLed.storeId !== reqStoreId) return false;
+  if (rawLed.countryCode !== String(reqCountryCode).trim().toUpperCase()) return false;
+  if (typeof rawLed.total !== 'number' || !Number.isSafeInteger(rawLed.total) || rawLed.total < 0) return false;
+  if (typeof rawLed.page !== 'number' || !Number.isSafeInteger(rawLed.page) || rawLed.page !== reqPage) return false;
+  if (typeof rawLed.pageSize !== 'number' || !Number.isSafeInteger(rawLed.pageSize) || rawLed.pageSize !== reqPageSize) return false;
+  const expectedCount = Math.min(reqPageSize, Math.max(0, rawLed.total - (reqPage - 1) * reqPageSize));
+  if (rawLed.items.length !== expectedCount) return false;
+  const seenIds = new Set();
+  for (const lr of rawLed.items) {
+    if (!lr || typeof lr !== 'object' || Array.isArray(lr) || typeof lr.id !== 'string' || !UUID_RE.test(lr.id)) return false;
+    if (seenIds.has(lr.id)) return false;
+    if (typeof lr.status !== 'string') return false;
+    if (reqStatus ? (lr.status !== reqStatus) : !LEDGER_VALID_STATUSES.has(lr.status)) return false;
+    if (lr.proposalType !== undefined && (typeof lr.proposalType !== 'string' || !ALLOWED_PROPOSAL_TYPES.has(lr.proposalType))) return false;
+    seenIds.add(lr.id);
+  }
+  return true;
+}
+
+// Authoritative rollback / retry / cross-window guard verification helpers (aligned 1:1 with proposal-workbench.mjs, P1-R22-02/03/04).
+function nmHasConsistentLedgerMeta(guardInfo, liveRow) {
+  if (!guardInfo || !liveRow || liveRow.proposalType !== 'negative_keyword') return false;
+  if (typeof liveRow.status !== 'string' || !LEDGER_VALID_STATUSES.has(liveRow.status)) return false;
+  const prevVer = guardInfo.originVersion || guardInfo.guardedVersion || extractLedgerRowVersion(null);
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.attemptsInvalid) return false;
+  if (liveVer.updatedMs == null || liveVer.decidedMs == null || liveVer.round == null) return false;
+  if (prevVer.updatedMs != null && liveVer.updatedMs < prevVer.updatedMs) return false;
+  if (prevVer.decidedMs != null && liveVer.decidedMs < prevVer.decidedMs) return false;
+  if (prevVer.round != null && liveVer.round < prevVer.round) return false;
+  if (prevVer.attempts != null && liveVer.attempts != null && liveVer.attempts < prevVer.attempts) return false;
+  return true;
+}
+
+function nmIsValidRollingBackObservation(meta, liveRow) {
+  if (!meta || meta.action !== 'rollback' || !liveRow || liveRow.status !== 'rolling_back') return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const origStatus = meta.originStatus || meta.guardedStatus || '';
+  const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+  const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.rollbackMs == null || liveVer.decidedMs == null || liveVer.decidedMs !== liveVer.rollbackMs) return false;
+  if (liveVer.retriedMs != null && liveVer.rollbackMs <= liveVer.retriedMs) return false;
+  if (origVer.updatedMs != null && liveVer.updatedMs <= origVer.updatedMs) return false;
+  if (origVer.decidedMs != null && liveVer.decidedMs <= origVer.decidedMs) return false;
+  if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+  if (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') {
+    if (liveVer.lastFailedMs == null || (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs)) return false;
+    if (liveVer.lastFailedMs > liveVer.rollbackMs) return false;
+    if (origVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + 1)) return false;
+  }
+  if (rbVer) {
+    if (rbVer.updatedMs != null && liveVer.updatedMs < rbVer.updatedMs) return false;
+    if (rbVer.rollbackMs != null && liveVer.rollbackMs < rbVer.rollbackMs) return false;
+    if (rbVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < rbVer.attempts)) return false;
+  }
+  if (dfVer) {
+    if (dfVer.updatedMs != null && liveVer.updatedMs <= dfVer.updatedMs) return false;
+    if (dfVer.rollbackMs != null && liveVer.rollbackMs <= dfVer.rollbackMs) return false;
+    if (dfVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < dfVer.attempts)) return false;
+  }
+  return true;
+}
+
+function nmIsValidDirectRollbackFailure(meta, liveRow, { requireStrictlyNewerDf = false } = {}) {
+  if (!meta || meta.action !== 'rollback' || !liveRow || liveRow.status !== 'failed') return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const origStatus = meta.originStatus || meta.guardedStatus || '';
+  const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+  const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  const hasOrigBase = origVer.updatedMs != null && origVer.decidedMs != null;
+  const hasRbBase = Boolean(rbVer && rbVer.updatedMs != null);
+  const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
+  const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
+  const isDirectRollbackFail = (
+    liveVer.rollbackMs != null
+    && liveVer.lastFailedMs != null
+    && liveVer.decidedMs === liveVer.rollbackMs
+    && (liveVer.retriedMs == null || liveVer.rollbackMs > liveVer.retriedMs)
+    && liveVer.lastFailedMs >= liveVer.rollbackMs
+    && liveVer.updatedMs >= liveVer.lastFailedMs
+  );
+  if (!isDirectRollbackFail) return false;
+  if (hasOrigBase) {
+    if (liveVer.updatedMs <= origVer.updatedMs) return false;
+    if (liveVer.decidedMs <= origVer.decidedMs) return false;
+    if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+    if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+    if (origVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minFailDelta)) return false;
+  }
+  if (hasRbBase) {
+    if (liveVer.updatedMs <= rbVer.updatedMs) return false;
+    if (rbVer.rollbackMs != null && liveVer.rollbackMs < rbVer.rollbackMs) return false;
+    if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
+    const rbAttempts = rbVer.attempts != null ? rbVer.attempts : origVer.attempts;
+    if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts <= rbAttempts)) return false;
+  }
+  if (hasDfBase) {
+    if (liveVer.updatedMs < dfVer.updatedMs) return false;
+    if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
+    if (liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
+    const dfAttempts = dfVer.attempts != null ? dfVer.attempts : origVer.attempts;
+    if (dfAttempts != null && (liveVer.attempts == null || liveVer.attempts < dfAttempts)) return false;
+    if (requireStrictlyNewerDf) {
+      const strictlyNewer = liveVer.updatedMs > dfVer.updatedMs
+        || liveVer.lastFailedMs > dfVer.lastFailedMs
+        || liveVer.rollbackMs > dfVer.rollbackMs
+        || (dfAttempts != null && liveVer.attempts > dfAttempts);
+      if (!strictlyNewer) return false;
+    }
+  }
+  if (hasOrigBase || hasRbBase || hasDfBase) return true;
+  if (!meta.confirmed) return false;
+  if (meta.confirmedFromStatus !== 'applied' && meta.confirmedFromStatus !== 'executed') return false;
+  if (origVer.adoptedMs != null && liveVer.rollbackMs < origVer.adoptedMs) return false;
+  return true;
+}
+
+function nmHasNewPostActionFailure(meta, liveRow) {
+  if (!meta || !liveRow || liveRow.status !== 'failed') return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const origStatus = meta.originStatus || meta.guardedStatus || '';
+  const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+  const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (meta.action === 'retry') {
+    const updatedAdvanced = (origVer.updatedMs != null && liveVer.updatedMs > origVer.updatedMs)
+      || (origVer.round != null && liveVer.round > origVer.round);
+    if (!updatedAdvanced) return false;
+    return (origVer.decidedMs != null && liveVer.decidedMs > origVer.decidedMs)
+      || (liveVer.retriedMs != null && (origVer.retriedMs == null || liveVer.retriedMs > origVer.retriedMs))
+      || (liveVer.attempts != null && origVer.attempts != null && liveVer.attempts > origVer.attempts)
+      || (liveVer.lastFailedMs != null && (origVer.lastFailedMs == null || liveVer.lastFailedMs > origVer.lastFailedMs))
+      || (origVer.round != null && liveVer.round > origVer.round);
+  }
+  if (meta.action === 'rollback') {
+    if (nmIsValidDirectRollbackFailure(meta, liveRow)) return true;
+    const hasOrigBase = origVer.updatedMs != null && origVer.decidedMs != null;
+    const hasRbBase = Boolean(meta.observedRollingBack && rbVer && rbVer.rollbackMs != null && rbVer.updatedMs != null);
+    const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
+    const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
+    // Path 2 (P1-R23-01 / P1-R25-01 / P1-R27-01): Observed THIS rollback's rolling_back and/or direct failure,
+    // then another window retried and executor failed AGAIN.
+    // When BOTH anchors exist, enforce BOTH lower bounds so neither anchor can ever bypass the other!
+    if (hasRbBase || hasDfBase) {
+      if (liveVer.rollbackMs == null || liveVer.retriedMs == null || liveVer.lastFailedMs == null) return false;
+      if (liveVer.retriedMs < liveVer.rollbackMs) return false;
+      if (liveVer.decidedMs < liveVer.retriedMs) return false;
+      if (liveVer.lastFailedMs < liveVer.retriedMs) return false;
+      if (liveVer.updatedMs < liveVer.lastFailedMs || liveVer.updatedMs < liveVer.decidedMs) return false;
+      if (hasRbBase) {
+        if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
+        if (liveVer.updatedMs <= rbVer.updatedMs) return false;
+        if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
+        if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
+        if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
+        const rbAttempts = rbVer.attempts != null ? rbVer.attempts : origVer.attempts;
+        if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts < rbAttempts + 2)) return false;
+      }
+      if (hasDfBase) {
+        if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
+        if (liveVer.retriedMs < dfVer.lastFailedMs) return false;
+        if (liveVer.lastFailedMs <= dfVer.lastFailedMs) return false;
+        if (liveVer.updatedMs <= dfVer.updatedMs) return false;
+        if (dfVer.decidedMs != null && liveVer.decidedMs <= dfVer.decidedMs) return false;
+        if (dfVer.retriedMs != null && liveVer.retriedMs <= dfVer.retriedMs) return false;
+        const dfAttempts = dfVer.attempts != null ? dfVer.attempts : origVer.attempts;
+        if (dfAttempts != null && (liveVer.attempts == null || liveVer.attempts < dfAttempts + 1)) return false;
+      }
+      if (hasOrigBase) {
+        if (liveVer.updatedMs <= origVer.updatedMs) return false;
+        if (liveVer.decidedMs <= origVer.decidedMs) return false;
+        if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+        if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
+        if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+        if (origVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minFailDelta + 1)) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function nmHasPostRollbackRetryCycle(meta, liveRow) {
+  if (!meta || meta.action !== 'rollback' || !liveRow || !POST_ROLLBACK_RETRY_STATUSES.has(liveRow.status)) return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const origStatus = meta.originStatus || meta.guardedStatus || '';
+  const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+  const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+  const hasOrigBase = origVer.updatedMs != null && origVer.decidedMs != null;
+  const hasRbBase = Boolean(rbVer && rbVer.updatedMs != null && rbVer.rollbackMs != null);
+  const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
+  if (!hasOrigBase && !hasRbBase && !hasDfBase) return false;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.rollbackMs == null || liveVer.lastFailedMs == null || liveVer.retriedMs == null) return false;
+  if (liveVer.lastFailedMs < liveVer.rollbackMs) return false;
+  if (liveVer.retriedMs < liveVer.lastFailedMs) return false;
+  if (liveVer.decidedMs < liveVer.retriedMs) return false;
+  if (liveVer.updatedMs < liveVer.decidedMs || liveVer.updatedMs < liveVer.retriedMs) return false;
+  const execStepAddsAttempt = liveRow.status === 'executed' || liveRow.status === 'applied';
+  if (hasOrigBase) {
+    if (liveVer.updatedMs <= origVer.updatedMs) return false;
+    if (liveVer.decidedMs <= origVer.decidedMs) return false;
+    if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+    if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+    if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
+    if (origVer.attempts != null) {
+      const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
+      const minTotalDelta = minFailDelta + (execStepAddsAttempt ? 1 : 0);
+      if (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minTotalDelta) return false;
+    }
+  }
+  if (hasRbBase) {
+    if (liveVer.updatedMs <= rbVer.updatedMs) return false;
+    if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
+    if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
+    if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
+    if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
+    if (rbVer.attempts != null) {
+      const minRbDelta = 1 + (execStepAddsAttempt ? 1 : 0);
+      if (liveVer.attempts == null || liveVer.attempts < rbVer.attempts + minRbDelta) return false;
+    }
+  }
+  if (hasDfBase) {
+    if (liveVer.updatedMs <= dfVer.updatedMs) return false;
+    if (dfVer.decidedMs != null && liveVer.decidedMs <= dfVer.decidedMs) return false;
+    if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
+    if (liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
+    if (liveVer.retriedMs < dfVer.lastFailedMs) return false;
+    if (dfVer.retriedMs != null && liveVer.retriedMs <= dfVer.retriedMs) return false;
+    const dfAttempts = dfVer.attempts != null ? dfVer.attempts : origVer.attempts;
+    if (dfAttempts != null) {
+      const minDfDelta = execStepAddsAttempt ? 1 : 0;
+      if (liveVer.attempts == null || liveVer.attempts < dfAttempts + minDfDelta) return false;
+    }
+  }
+  return true;
+}
+
+function nmCanReleaseCrossWindowTabGuard(meta, liveRow, currentTab, getStartCoordSeq) {
+  if (!meta || !liveRow || meta.confirmed !== true) return false;
+  if (getStartCoordSeq < (meta.guardSeq ?? meta.seq ?? 0)) return false;
+  if (liveRow.proposalType !== 'negative_keyword') return false;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.attemptsInvalid || liveVer.updatedMs == null || meta.updatedMs == null) return false;
+  if (liveVer.updatedMs <= meta.updatedMs) return false;
+  if (meta.round != null && (liveVer.round == null || liveVer.round < meta.round)) return false;
+  if (currentTab === 'suggested') {
+    if (liveRow.status !== 'pending') return false;
+    if (liveRow.decidedAt != null && liveRow.decidedAt !== '') return false;
+    if (meta.action === 'adopt') {
+      // Cross-window revoke ALWAYS writes executionLog.revokedAt (workbench-api.mjs:2119)
+      if (liveVer.revokedMs == null || (meta.revokedMs != null && liveVer.revokedMs <= meta.revokedMs)) return false;
+      return true;
+    }
+    if (meta.action === 'ignore') {
+      // Cross-window restore sets status='pending', decided_at=NULL, expires_at=GREATEST(...), updated_at=now
+      if (meta.expiresMs != null && liveVer.expiresMs != null && liveVer.expiresMs < meta.expiresMs) return false;
+      return true;
+    }
+    return false;
+  }
+  if (currentTab === 'ignored') {
+    if (!IGNORED_VALID_STATUSES.has(liveRow.status)) return false;
+    if (liveRow.status === 'expired') {
+      // Natural expiration after restore leaves decided_at = NULL and only advances status + updated_at (P2-R24-01).
+      if (liveRow.decidedAt != null && liveRow.decidedAt !== '') {
+        if (liveVer.decidedMs == null || (meta.decidedMs != null && liveVer.decidedMs <= meta.decidedMs)) return false;
+        if (liveVer.updatedMs < liveVer.decidedMs) return false;
+      }
+      if (meta.expiresMs != null && liveVer.expiresMs != null && liveVer.expiresMs < meta.expiresMs) return false;
+      return true;
+    }
+    if (liveVer.decidedMs == null || (meta.decidedMs != null && liveVer.decidedMs <= meta.decidedMs)) return false;
+    if (liveVer.updatedMs < liveVer.decidedMs) return false;
+    return true;
+  }
+  return false;
+}
+
+function nmHasConfirmedReAdoptAfterRevoke(meta, liveRow) {
+  if (!meta || meta.action !== 'revoke' || meta.confirmed !== true || !liveRow) return false;
+  if (!RE_ADOPTED_LEDGER_STATUSES.has(liveRow.status)) return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const minPrevMs = Math.max(
+    origVer.updatedMs ?? -1,
+    origVer.decidedMs ?? -1,
+    origVer.adoptedMs ?? -1,
+  );
+  if (minPrevMs < 0) return false;
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.decidedMs <= minPrevMs || liveVer.updatedMs <= minPrevMs) return false;
+  if (liveVer.updatedMs < liveVer.decidedMs) return false;
+  if (liveRow.status === 'failed') {
+    if (liveVer.lastFailedMs == null || liveVer.lastFailedMs < liveVer.decidedMs || liveVer.updatedMs < liveVer.lastFailedMs) return false;
+    if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+    if (liveVer.attempts == null || liveVer.attempts < (origVer.attempts ?? 0) + 1) return false;
+  } else if (liveRow.status === 'rolling_back') {
+    if (liveVer.rollbackMs == null || liveVer.rollbackMs <= minPrevMs || liveVer.decidedMs !== liveVer.rollbackMs) return false;
+  }
+  return true;
+}
+
+const ALLOWED_RECEIPT_FROM_STATUS = Object.freeze({
+  adopt: new Set(['pending']),
+  ignore: new Set(['pending']),
+  revoke: new Set(['approved', 'adopted_manual']),
+  restore: new Set(['ignored', 'expired']),
+  retry: new Set(['failed']),
+  rollback: new Set(['executed', 'applied', 'failed']),
+});
+
+const ALLOWED_RECEIPT_TO_STATUS = Object.freeze({
+  adopt: new Set(['approved', 'adopted_manual']),
+  ignore: new Set(['ignored']),
+  revoke: new Set(['pending']),
+  restore: new Set(['pending']),
+  retry: new Set(['approved']),
+  rollback: new Set(['rolling_back']),
+});
+
+function hasReceiptFailureSignal(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.ok === false || obj.success === false) return true;
+  if (obj.error != null && obj.error !== '' && obj.error !== false) return true;
+  if (obj.errors !== undefined && obj.errors !== null && obj.errors !== false) {
+    if (!Array.isArray(obj.errors) || obj.errors.length > 0) return true;
+  }
+  if (obj.failed !== undefined && obj.failed !== null && obj.failed !== false) {
+    if (!Array.isArray(obj.failed) || obj.failed.length > 0) return true;
+  }
+  if (obj.failedCount !== undefined) {
+    if (typeof obj.failedCount !== 'number' || !Number.isInteger(obj.failedCount) || obj.failedCount !== 0) return true;
+  }
+  if (typeof obj.status === 'string' && /^(error|failed|rejected)$/i.test(obj.status.trim())) return true;
+  return false;
+}
+
+function parseRecalcReceipt(res, storeId = '', countryCode = '') {
+  if (!res || typeof res !== 'object' || Array.isArray(res) || hasReceiptFailureSignal(res)) {
+    return { kind: 'bad' };
+  }
+  if (storeId && res.storeId !== undefined && (typeof res.storeId !== 'string' || res.storeId !== storeId)) {
+    return { kind: 'bad' };
+  }
+  if (
+    countryCode
+    && res.countryCode !== undefined
+    && (
+      typeof res.countryCode !== 'string'
+      || res.countryCode !== String(countryCode).trim().toUpperCase()
+    )
+  ) {
+    return { kind: 'bad' };
+  }
+  if (res.skipped === true) {
+    return { kind: 'skipped' };
+  }
+  if (res.skipped !== undefined && res.skipped !== false) {
+    return { kind: 'bad' };
+  }
+  if (res.status !== undefined && res.status !== 'ok' && res.status !== 'partial_stale') {
+    return { kind: 'bad' };
+  }
+  const rawIns = res.insertedCount ?? res.inserted;
+  const rawUpd = res.updatedCount ?? res.updated;
+  const rawCln = res.cleanedCount ?? res.cleaned;
+  if (
+    typeof rawIns !== 'number' || !Number.isSafeInteger(rawIns) || rawIns < 0
+    || typeof rawUpd !== 'number' || !Number.isSafeInteger(rawUpd) || rawUpd < 0
+    || typeof rawCln !== 'number' || !Number.isSafeInteger(rawCln) || rawCln < 0
+  ) {
+    return { kind: 'bad' };
+  }
+  return {
+    kind: 'ok',
+    partialStale: res.status === 'partial_stale',
+    staleKbAsins: Array.isArray(res.staleKbAsins) ? res.staleKbAsins : [],
+    ins: rawIns,
+    upd: rawUpd,
+    cln: rawCln,
+  };
+}
+
+function parseActionReceipt(res, activeIds, action = '', { storeId = '', countryCode = '' } = {}) {
+  const activeSet = new Set(activeIds);
+  const emptyFail = { complete: false, validUpdatedIds: [], guardedIds: new Set(activeIds), updatedCount: 0, skippedCount: 0, fromStatusById: new Map() };
+  if (!res || typeof res !== 'object' || Array.isArray(res)) {
+    return emptyFail;
+  }
+  const storeInvalid = storeId
+    ? (typeof res.storeId !== 'string' || res.storeId !== storeId)
+    : (res.storeId !== undefined && (typeof res.storeId !== 'string' || !res.storeId || res.storeId !== res.storeId.trim()));
+  const ccInvalid = countryCode
+    ? (
+      typeof res.countryCode !== 'string'
+      || res.countryCode !== String(countryCode).trim().toUpperCase()
+    )
+    : (res.countryCode !== undefined && (typeof res.countryCode !== 'string' || !res.countryCode || res.countryCode !== res.countryCode.trim()));
+  const actionInvalid = action
+    ? (typeof res.action !== 'string' || res.action !== res.action.trim() || res.action !== action)
+    : (res.action !== undefined && (typeof res.action !== 'string' || !res.action || res.action !== res.action.trim()));
+  const execFlagInvalid = typeof res.executorEnabled !== 'boolean';
+  if (
+    hasReceiptFailureSignal(res)
+    || res.skipped === true
+    || (res.skipped !== undefined && !Array.isArray(res.skipped))
+    || storeInvalid
+    || ccInvalid
+    || actionInvalid
+    || execFlagInvalid
+  ) {
+    return emptyFail;
+  }
+  const allowedFrom = action ? ALLOWED_RECEIPT_FROM_STATUS[action] : null;
+  const allowedTo = action ? ALLOWED_RECEIPT_TO_STATUS[action] : null;
+  const hasValidUpdatedCount = typeof res.updatedCount === 'number'
+    && Number.isInteger(res.updatedCount) && res.updatedCount >= 0;
+  const hasValidSkippedCount = res.skippedCount === undefined
+    || (typeof res.skippedCount === 'number' && Number.isInteger(res.skippedCount) && res.skippedCount >= 0);
+  const rawUpdatedIsArray = Array.isArray(res.updated);
+  const validUpdatedSet = new Set();
+  const fromStatusById = new Map();
+  let hasInvalidDetail = false;
+  if (rawUpdatedIsArray) {
+    for (const u of res.updated) {
+      const id = u && typeof u === 'object' && !Array.isArray(u) && typeof u.id === 'string' ? u.id : '';
+      if (!id || id !== id.trim() || !activeSet.has(id) || validUpdatedSet.has(id)) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (hasReceiptFailureSignal(u) || u.skipped === true) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (u.proposalType !== undefined) {
+        if (typeof u.proposalType !== 'string' || u.proposalType !== 'negative_keyword') {
+          hasInvalidDetail = true;
+          continue;
+        }
+      }
+      const fromSt = typeof u.fromStatus === 'string' ? u.fromStatus : '';
+      const toSt = typeof u.toStatus === 'string' ? u.toStatus : '';
+      if (!fromSt || fromSt !== fromSt.trim() || !toSt || toSt !== toSt.trim()) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (fromSt === toSt) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (allowedFrom && !allowedFrom.has(fromSt)) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (allowedTo && !allowedTo.has(toSt)) {
+        hasInvalidDetail = true;
+        continue;
+      }
+      if (action === 'adopt') {
+        const expectedAdoptTo = res.executorEnabled ? 'approved' : 'adopted_manual';
+        if (toSt !== expectedAdoptTo) {
+          hasInvalidDetail = true;
+          continue;
+        }
+      }
+      validUpdatedSet.add(id);
+      fromStatusById.set(id, fromSt);
+    }
+  } else {
+    hasInvalidDetail = true;
+  }
+  const skippedCount = hasValidSkippedCount ? Number(res.skippedCount ?? 0) : 0;
+  if (Array.isArray(res.skipped)) {
+    const validSkippedIds = new Set();
+    if (res.skipped.length !== skippedCount) {
+      hasInvalidDetail = true;
+    } else {
+      for (const sk of res.skipped) {
+        const sid = sk && typeof sk === 'object' && !Array.isArray(sk) && typeof sk.id === 'string' ? sk.id : '';
+        if (!sid || sid !== sid.trim() || !activeSet.has(sid) || validSkippedIds.has(sid) || validUpdatedSet.has(sid)) {
+          hasInvalidDetail = true;
+        } else {
+          validSkippedIds.add(sid);
+        }
+      }
+      if (validSkippedIds.size !== skippedCount || (validUpdatedSet.size + validSkippedIds.size !== activeSet.size)) {
+        hasInvalidDetail = true;
+      }
+    }
+  }
+  const updatedCount = hasValidUpdatedCount ? res.updatedCount : 0;
+  const countConsistent = hasValidUpdatedCount
+    && hasValidSkippedCount
+    && validUpdatedSet.size === updatedCount
+    && (updatedCount + skippedCount === activeIds.length);
+  const complete = !hasInvalidDetail && countConsistent;
+  return {
+    complete,
+    validUpdatedIds: [...validUpdatedSet],
+    guardedIds: complete ? validUpdatedSet : new Set(activeIds),
+    updatedCount: complete ? updatedCount : 0,
+    skippedCount: complete ? skippedCount : 0,
+    fromStatusById: complete ? fromStatusById : new Map(),
+  };
+}
+
 export function mountNegativeManager(root, {
   call,
   getStoreId,
@@ -150,7 +974,99 @@ export function mountNegativeManager(root, {
   let sortBy = 'cost';
   let sortDir = 'desc';
   let page = 1;
-  const pageSize = 50;
+  let pageSize = 50;
+  let pendingState = null;
+  let pendingNavInFlight = false;
+  let pendingClearOnSuccess = false;
+  let pendingDiscardConfirmed = false;
+  let staleDomLocked = false;
+  let recalcSyncLocked = false;
+  let deferredOpenTab = null;
+  let searchTimer = null;
+  let searchDraft = null; // Uncommitted search input draft (survives filter DOM re-render)
+  let searchDraftPendingAfterBusy = false;
+  let flashIsSyncWarning = false;
+  let pendingUnverifiedFlash = '';
+
+  function currentContextKey() {
+    return `${getStoreId() || ''}|${getCountryCode() || ''}`;
+  }
+
+  function isViewActiveForContext(expectedKey = '') {
+    if (typeof root?.isConnected === 'boolean' && !root.isConnected) return false;
+    if (!getStoreId()) return false;
+    if (expectedKey && currentContextKey() !== expectedKey) return false;
+    return true;
+  }
+
+  function getCommittedState() {
+    return {
+      tab,
+      q,
+      selectedModel,
+      selectedModelLabel,
+      selectedAsin,
+      candidateType,
+      urgency,
+      relevance,
+      source,
+      matchTypeFilter,
+      sortBy,
+      sortDir,
+      page,
+      pageSize,
+    };
+  }
+
+  function getActiveState() {
+    return pendingState || getCommittedState();
+  }
+
+  function clearSearchDraft({ resetInput = false } = {}) {
+    if (searchTimer != null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchDraft = null;
+    searchDraftPendingAfterBusy = false;
+    if (resetInput) {
+      const qEl = el('filter-q');
+      if (qEl) qEl.value = getActiveState().q;
+    }
+  }
+
+  function flushDeferredSearchDraft(expectedCtxKey) {
+    if (!searchDraftPendingAfterBusy) return;
+    searchDraftPendingAfterBusy = false;
+    if (!isViewActiveForContext(expectedCtxKey) || busy) return;
+    if (searchDraft == null) return;
+    const nextQ = searchDraft;
+    if (nextQ === getActiveState().q) {
+      searchDraft = null;
+      return;
+    }
+    if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+      return;
+    }
+    searchDraft = null;
+    reload({ nextState: { q: nextQ, page: 1 }, clearOnSuccess: true });
+  }
+
+  function peekPendingSearchPatch() {
+    if (searchDraft == null) return null;
+    return searchDraft !== getActiveState().q ? { q: searchDraft } : null;
+  }
+
+  function consumePendingSearchPatch() {
+    if (searchTimer != null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    if (searchDraft == null) return null;
+    const draftQ = searchDraft;
+    searchDraft = null;
+    return draftQ !== getActiveState().q ? { q: draftQ } : null;
+  }
 
   let data = null;
   let busy = false;
@@ -158,9 +1074,77 @@ export function mountNegativeManager(root, {
   let loadSeq = 0;
   const selectedIds = new Set();
   const expandedIds = new Set();
-  const editsById = new Map(); // id -> { selectedTargetKeys: Set<string>, initialTargetKeys: Set<string>, matchType: string, userEdited: boolean }
+  const editsById = new Map(); // id -> { selectedTargetKeys: Set<string>, initialTargetKeys: Set<string>, matchType: string, initialMatchType: string, latestServerMatchType: string, userEdited: boolean }
+  const staleAppliedUntilSeq = new Map(); // proposalId -> required coord seq before NM applied row actions re-enable after PW authoritative unlock
+  const handledExternalEvents = new WeakSet();
+  const sharedCoord = getProposalActionCoordinator();
+  let lastCtxStore = getStoreId() || '';
+  let lastCtxCountry = getCountryCode() || '';
+  const coordViewRec = registerCoordView(sharedCoord, root, () => {
+    const s = getStoreId() || lastCtxStore;
+    const c = getCountryCode() || lastCtxCountry;
+    return s ? `${s}|${c}` : '';
+  });
+  const rememberContext = () => {
+    const s = getStoreId();
+    const c = getCountryCode();
+    if (s) {
+      lastCtxStore = s;
+      lastCtxCountry = c || '';
+      coordViewRec.lastCtx = `${lastCtxStore}|${lastCtxCountry}`;
+    }
+  };
 
-  const targetKey = (t, idx) => `${t.campaignId || ''}::${t.adGroupId || ''}::${idx}`;
+  const addTabGuard = (id, t, storeOverride = null, ccOverride = null) => {
+    const s = storeOverride || getStoreId() || lastCtxStore;
+    const c = ccOverride || getCountryCode() || lastCtxCountry;
+    if (!s || !id || !t) return;
+    addCoordGuard(sharedCoord, makeCoordKey(s, c, id), t);
+  };
+  const applyConfirmedTransitionGuards = (ids, action, sourceTab, storeOverride = null, ccOverride = null) => {
+    const s = storeOverride || getStoreId() || lastCtxStore;
+    const c = ccOverride || getCountryCode() || lastCtxCountry;
+    if (!s) return;
+    applyConfirmedCoordTransition(sharedCoord, s, c, ids, action, sourceTab);
+    if (action === 'adopt') {
+      for (const id of ids) staleAppliedUntilSeq.delete(id);
+    }
+  };
+  const emitGuardSyncToBus = (storeOverride = null, ccOverride = null, extra = null) => {
+    const s = storeOverride || getStoreId() || lastCtxStore;
+    const c = ccOverride || getCountryCode() || lastCtxCountry;
+    if (!s) return;
+    const ev = { storeId: s, countryCode: c, guardOnly: true, ...(extra && typeof extra === 'object' ? extra : {}) };
+    handledExternalEvents.add(ev);
+    const bus = getProposalActionBus();
+    for (const fn of [...bus]) {
+      try { fn(ev); } catch {}
+    }
+  };
+  const isWriteLocked = () => busy || pendingNavInFlight || staleDomLocked || recalcSyncLocked;
+  const isIdSubmittedInTab = (id, t = tab) => {
+    if (!id) return false;
+    const s = getStoreId() || lastCtxStore;
+    const c = getCountryCode() || lastCtxCountry;
+    if (!s) return false;
+    const key = makeCoordKey(s, c, id);
+    if (t === 'applied') {
+      return hasCoordGuard(sharedCoord, key, 'applied')
+        || hasCoordGuard(sharedCoord, key, 'retry')
+        || staleAppliedUntilSeq.has(id);
+    }
+    return hasCoordGuard(sharedCoord, key, t);
+  };
+  const isRowSubmittedInTab = (row, t = tab) => {
+    const k = t === 'applied' ? row?.proposalId : row?.id;
+    return isIdSubmittedInTab(k, t);
+  };
+
+  const targetKey = (t, idx = 0) => {
+    const cid = String(t?.campaignId ?? '').trim();
+    const agid = String(t?.adGroupId ?? '').trim();
+    return (cid || agid) ? `${cid}::${agid}` : `idx::${idx}`;
+  };
 
   root.innerHTML = `
     <div class="nm-shell" data-nm-root>
@@ -184,7 +1168,10 @@ export function mountNegativeManager(root, {
         <div class="nm-model-bar" data-nm-model-bar hidden></div>
         <div class="nm-filters" data-nm-filters></div>
       </div>
-      <div class="pw-flash" data-nm-flash hidden></div>
+      <div class="pw-flash" data-nm-flash hidden>
+        <div data-nm-unverified-notice hidden></div>
+        <div data-nm-status-notice hidden></div>
+      </div>
       <section class="ads-panel nm-table-panel">
         <div class="ads-table-wrap nm-table-wrap" data-nm-table-wrap data-scroll-preserve></div>
         <div class="pw-pager" data-nm-pager></div>
@@ -203,11 +1190,29 @@ export function mountNegativeManager(root, {
   const el = k => root.querySelector(`[data-nm-${k}]`);
   const nmTitleEl = el('title-row');
   if (nmTitleEl) nmTitleEl.append(' ', createHelpTipButton('neg_rules', () => ({}), { onAskAi: onAskHelp }));
-  const showFlash = msg => {
-    flashMsg = msg || '';
+  const renderFlashBox = () => {
     const box = el('flash');
-    box.hidden = !flashMsg;
-    box.textContent = flashMsg;
+    const uvEl = el('unverified-notice');
+    const stEl = el('status-notice');
+    const showStatus = Boolean(flashMsg && flashMsg !== pendingUnverifiedFlash);
+    if (uvEl) {
+      uvEl.hidden = !pendingUnverifiedFlash;
+      uvEl.textContent = pendingUnverifiedFlash;
+    }
+    if (stEl) {
+      stEl.hidden = !showStatus;
+      stEl.textContent = showStatus ? flashMsg : '';
+    }
+    if (box) box.hidden = !pendingUnverifiedFlash && !showStatus;
+  };
+  const setUnverifiedFlash = msg => {
+    pendingUnverifiedFlash = msg || '';
+    renderFlashBox();
+  };
+  const showFlash = (msg, { syncWarning = false } = {}) => {
+    flashMsg = msg || '';
+    flashIsSyncWarning = Boolean(flashMsg && syncWarning);
+    renderFlashBox();
   };
 
   function syncTabButtons() {
@@ -220,12 +1225,63 @@ export function mountNegativeManager(root, {
 
   function updateBatchBar() {
     const bar = el('batch');
+    const adoptBtn = el('batch-adopt');
+    const ignoreBtn = el('batch-ignore');
+    const clearBtn = el('batch-clear');
     if (tab !== 'suggested' || selectedIds.size === 0) {
       bar.hidden = true;
+      bar.classList.remove('nm-batch-overlimit');
+      if (adoptBtn) { adoptBtn.disabled = false; adoptBtn.title = ''; }
+      if (ignoreBtn) { ignoreBtn.disabled = false; ignoreBtn.title = ''; }
+      if (clearBtn) clearBtn.disabled = false;
       return;
     }
     bar.hidden = false;
-    el('batch-count').textContent = `已选 ${selectedIds.size} 条`;
+    const overLimit = selectedIds.size > MAX_BATCH_ACTION_IDS;
+    bar.classList.toggle('nm-batch-overlimit', overLimit);
+    el('batch-count').textContent = overLimit
+      ? `已选 ${selectedIds.size} 条（单次批量提交上限 ${MAX_BATCH_ACTION_IDS} 条，请取消部分勾选或切回每页 100 条以内）`
+      : `已选 ${selectedIds.size} 条`;
+    const lockActions = isWriteLocked() || overLimit;
+    const limitTip = overLimit ? `单次批量操作上限 ${MAX_BATCH_ACTION_IDS} 条，当前已选 ${selectedIds.size} 条` : '';
+    if (adoptBtn) { adoptBtn.disabled = lockActions; adoptBtn.title = limitTip; }
+    if (ignoreBtn) { ignoreBtn.disabled = lockActions; ignoreBtn.title = limitTip; }
+    if (clearBtn) clearBtn.disabled = isWriteLocked();
+  }
+
+  function syncBusyUi() {
+    const locked = isWriteLocked();
+    const active = getActiveState();
+    const total = data?.total ?? 0;
+    const activePages = Math.max(1, Math.ceil(total / active.pageSize));
+    const sizeSel = el('pagesize');
+    if (sizeSel) {
+      sizeSel.disabled = busy;
+      sizeSel.value = String(active.pageSize);
+    }
+    const prevBtn = el('prev');
+    const nextBtn = el('next');
+    if (prevBtn) prevBtn.disabled = busy || active.page <= 1;
+    if (nextBtn) nextBtn.disabled = busy || active.page >= activePages;
+    const refreshBtn = el('refresh');
+    if (refreshBtn) refreshBtn.disabled = busy;
+    const recalcBtn = el('recalc');
+    if (recalcBtn) recalcBtn.disabled = busy || pendingNavInFlight;
+    for (const node of root.querySelectorAll('[data-nm-check], thead input[type="checkbox"], [data-nm-match-select]')) {
+      const rowId = node.dataset?.nmCheck || node.dataset?.nmMatchSelect;
+      node.disabled = locked || isIdSubmittedInTab(rowId);
+    }
+    for (const node of root.querySelectorAll('[data-nm-target-check]')) {
+      const rowId = (node.dataset?.nmTargetCheck || '').split(':')[0];
+      node.disabled = node.dataset.nmTargetBlocked === '1' || locked || isIdSubmittedInTab(rowId);
+    }
+    for (const node of root.querySelectorAll('[data-nm-adopt], [data-nm-ignore], [data-nm-restore], [data-nm-applied-rollback], [data-nm-applied-revoke], [data-nm-expand], [data-nm-target-toggle]')) {
+      const rowId = node.dataset?.nmAdopt || node.dataset?.nmIgnore || node.dataset?.nmRestore
+        || node.dataset?.nmAppliedRollback || node.dataset?.nmAppliedRevoke
+        || node.dataset?.nmExpand || node.dataset?.nmTargetToggle;
+      node.disabled = locked || isIdSubmittedInTab(rowId);
+    }
+    updateBatchBar();
   }
 
   function defaultTargetKeysForRow(row) {
@@ -247,28 +1303,36 @@ export function mountNegativeManager(root, {
     let st = editsById.get(row.id);
     if (!st) {
       const defKeys = defaultTargetKeysForRow(row);
+      const allKeys = new Set((row.targets || []).map((t, idx) => targetKey(t, idx)));
       st = {
         selectedTargetKeys: new Set(defKeys),
         initialTargetKeys: new Set(defKeys),
+        knownServerTargetKeys: allKeys,
+        excludedTargetKeys: new Set(),
         matchType: row.matchType,
+        initialMatchType: row.matchType,
+        latestServerMatchType: row.matchType,
         userEdited: false,
+        targetsChangedSinceEdit: false,
+        targetsAddedCount: 0,
+        targetsRemovedCount: 0,
       };
       editsById.set(row.id, st);
     }
     return st;
   }
 
-  function buildOverrideForRow(row) {
+  function buildOverrideForRow(row, { pinSeenScope = false } = {}) {
     const hasAutoExclusion = Boolean(row.scopeSummary?.hasSiteProductAdsSnapshot && (row.scopeSummary?.hasShared || row.scopeSummary?.hasBlocking));
-    const st = editsById.get(row.id) || (hasAutoExclusion ? ensureEditState(row) : null);
+    const st = editsById.get(row.id) || ((hasAutoExclusion || pinSeenScope) ? ensureEditState(row) : null);
     if (!st) return null;
     const origTargets = row.targets || [];
     const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
     const changedTargets = chosenTargets.length !== origTargets.length;
     const changedMatch = st.matchType !== row.matchType;
-    if (!changedTargets && !changedMatch) return null;
+    if (!pinSeenScope && !changedTargets && !changedMatch) return null;
     return {
-      targets: chosenTargets,
+      targets: chosenTargets.map(compactTargetForOverride),
       matchType: st.matchType,
     };
   }
@@ -279,24 +1343,50 @@ export function mountNegativeManager(root, {
     return true;
   }
 
-  function hasRowEdit(row) {
-    const st = editsById.get(row.id);
+  function hasEditEntryChanged(st, currentRowMatchType = undefined) {
     if (!st || !st.userEdited) return false;
-    return st.matchType !== row.matchType || !sameKeySet(st.selectedTargetKeys, st.initialTargetKeys);
+    if (st.targetsChangedSinceEdit) return true;
+    if (st.excludedTargetKeys && st.excludedTargetKeys.size > 0) return true;
+    const matchDiffersFromInit = st.initialMatchType !== undefined && st.matchType !== st.initialMatchType;
+    const matchDiffersFromServer = st.latestServerMatchType !== undefined && st.matchType !== st.latestServerMatchType;
+    const matchDiffersFromLive = currentRowMatchType !== undefined && st.matchType !== currentRowMatchType;
+    return matchDiffersFromInit || matchDiffersFromServer || matchDiffersFromLive || !sameKeySet(st.selectedTargetKeys, st.initialTargetKeys);
+  }
+
+  function hasRowEdit(row) {
+    return hasEditEntryChanged(editsById.get(row.id), row.matchType);
   }
 
   function hasAnyUnsavedEdits() {
-    for (const row of (data?.items || [])) {
-      if (hasRowEdit(row)) return true;
+    const liveMatchById = new Map((data?.items || []).map(r => [r.id, r.matchType]));
+    for (const [id, st] of editsById.entries()) {
+      if (isIdSubmittedInTab(id)) continue;
+      const liveMt = liveMatchById.has(id) ? liveMatchById.get(id) : undefined;
+      if (hasEditEntryChanged(st, liveMt)) return true;
     }
     return false;
   }
 
+  function confirmDiscardDirtyState() {
+    if (typeof window === 'undefined') return true;
+    const hasEdits = hasAnyUnsavedEdits();
+    const hasSelected = selectedIds.size > 0;
+    if (!hasEdits && !hasSelected) return true;
+    const msg = hasEdits && hasSelected
+      ? `当前已勾选 ${selectedIds.size} 条且有未提交的生效范围或匹配方式修改，切换后将清空并重新加载，确定继续吗？`
+      : (hasEdits
+        ? '当前有未提交的生效范围或匹配方式修改，切换后将清空并重新加载，确定继续吗？'
+        : `当前已勾选 ${selectedIds.size} 条否词建议，切换后将清空勾选并重新加载，确定继续吗？`);
+    const ok = window.confirm(msg);
+    if (!ok) {
+      clearSearchDraft({ resetInput: true });
+    }
+    return ok;
+  }
+
   function clearSelectionAndEdits({ confirmIfDirty = false } = {}) {
-    if (confirmIfDirty && hasAnyUnsavedEdits() && typeof window !== 'undefined') {
-      if (!window.confirm('当前有未提交的生效范围或匹配方式修改，切换后将清空并重新加载，确定继续吗？')) {
-        return false;
-      }
+    if (confirmIfDirty && !confirmDiscardDirtyState()) {
+      return false;
     }
     selectedIds.clear();
     expandedIds.clear();
@@ -354,13 +1444,16 @@ export function mountNegativeManager(root, {
         btn.appendChild(urg);
       }
       btn.addEventListener('click', () => {
-        if (selectedModel === key && !selectedAsin) return;
-        if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-        selectedModel = key;
-        selectedModelLabel = key ? label : '';
-        selectedAsin = '';
-        page = 1;
-        reload();
+        if (busy) return;
+        const cur = getActiveState();
+        if (key === '__unattributed__' && cur.tab !== 'applied') return;
+        if (cur.selectedModel === key && !cur.selectedAsin) return;
+        if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+        const searchPatch = consumePendingSearchPatch();
+        reload({
+          nextState: { ...(searchPatch || {}), selectedModel: key, selectedModelLabel: key ? label : '', selectedAsin: '', page: 1 },
+          clearOnSuccess: true,
+        });
       });
       return btn;
     };
@@ -379,6 +1472,7 @@ export function mountNegativeManager(root, {
         activeModelObj = m;
         selectedModelLabel = m.modelLabel;
       }
+      const asinsList = Array.isArray(m.asins) ? m.asins : [];
       const srcHint = m.modelSource === 'vzmore_snapshot'
         ? '来源：VZMORE 型号库'
         : (m.modelSource === 'knowledge_base' ? '来源：AI 知识库名称' : '来源：子 ASIN 兜底');
@@ -389,7 +1483,7 @@ export function mountNegativeManager(root, {
         urgentCount: m.urgentCount,
         imageUrl: m.imageUrl,
         active: isAct,
-        title: `${m.modelLabel} · 含 ${m.asins.length} 个 ASIN（${srcHint}）`,
+        title: `${m.modelLabel} · 含 ${asinsList.length} 个 ASIN（${srcHint}）`,
       }));
     }
 
@@ -414,6 +1508,7 @@ export function mountNegativeManager(root, {
       subLbl.textContent = `${activeModelObj.modelLabel} 变体 (${activeModelObj.asins.length})`;
       row2.appendChild(subLbl);
 
+      const ownerModelKey = activeModelObj.modelKey;
       const makeAsinPill = (asinKey, label, count, title = '') => {
         const b = document.createElement('button');
         b.type = 'button';
@@ -430,11 +1525,16 @@ export function mountNegativeManager(root, {
         s2.textContent = String(count);
         b.append(s1, s2);
         b.addEventListener('click', () => {
-          if (selectedAsin === asinKey) return;
-          if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-          selectedAsin = asinKey;
-          page = 1;
-          reload();
+          if (busy) return;
+          const cur = getActiveState();
+          if (cur.selectedModel !== ownerModelKey) return;
+          if (cur.selectedAsin === asinKey) return;
+          if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+          const searchPatch = consumePendingSearchPatch();
+          reload({
+            nextState: { ...(searchPatch || {}), selectedModel: ownerModelKey, selectedAsin: asinKey, page: 1 },
+            clearOnSuccess: true,
+          });
         });
         return b;
       };
@@ -457,9 +1557,17 @@ export function mountNegativeManager(root, {
       const mText = selectedModel === '__unattributed__'
         ? '归属待核实'
         : (selectedModelLabel || selectedModel || '全部产品');
-      scopeDesc.innerHTML = selectedAsin
-        ? `当前筛选：<strong>${mText.replace(/</g, '&lt;')}</strong> › 子 ASIN <code class="pw-mono">${selectedAsin}</code>`
-        : `当前筛选：<strong>${mText.replace(/</g, '&lt;')}</strong>`;
+      scopeDesc.append(document.createTextNode('当前筛选：'));
+      const mStrong = document.createElement('strong');
+      mStrong.textContent = mText;
+      scopeDesc.append(mStrong);
+      if (selectedAsin) {
+        scopeDesc.append(document.createTextNode(' › 子 ASIN '));
+        const aCode = document.createElement('code');
+        aCode.className = 'pw-mono';
+        aCode.textContent = selectedAsin;
+        scopeDesc.append(aCode);
+      }
       left.appendChild(scopeDesc);
 
       const clearBtn = document.createElement('button');
@@ -468,12 +1576,15 @@ export function mountNegativeManager(root, {
       clearBtn.dataset.nmClearScope = '1';
       clearBtn.textContent = '× 清除产品筛选';
       clearBtn.addEventListener('click', () => {
-        if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-        selectedModel = '';
-        selectedModelLabel = '';
-        selectedAsin = '';
-        page = 1;
-        reload();
+        if (busy) return;
+        const cur = getActiveState();
+        if (!cur.selectedModel && !cur.selectedAsin) return;
+        if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+        const searchPatch = consumePendingSearchPatch();
+        reload({
+          nextState: { ...(searchPatch || {}), selectedModel: '', selectedModelLabel: '', selectedAsin: '', page: 1 },
+          clearOnSuccess: true,
+        });
       });
       left.appendChild(clearBtn);
 
@@ -497,83 +1608,148 @@ export function mountNegativeManager(root, {
     searchInput.className = 'nm-input';
     searchInput.dataset.nmFilterQ = '1';
     searchInput.placeholder = tab === 'applied' ? '搜型号 / 产品标题 / ASIN / 否词 / 活动名…' : '搜型号 / 产品标题 / ASIN / 父 ASIN / 搜索词…';
-    searchInput.value = q;
-    let searchTimer = null;
+    searchInput.value = searchDraft != null ? searchDraft : getActiveState().q;
     searchInput.addEventListener('input', () => {
-      q = searchInput.value;
+      if (busy) {
+        searchInput.value = getActiveState().q;
+        return;
+      }
+      searchDraft = searchInput.value;
+      searchDraftPendingAfterBusy = false;
+      const ctxKey = currentContextKey();
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
-        clearSelectionAndEdits();
-        page = 1;
-        reload();
+        searchTimer = null;
+        if (!isViewActiveForContext(ctxKey)) {
+          searchDraft = null;
+          searchDraftPendingAfterBusy = false;
+          return;
+        }
+        if (busy) {
+          searchDraftPendingAfterBusy = true;
+          return;
+        }
+        const liveQEl = el('filter-q');
+        const nextQ = searchDraft != null ? searchDraft : (liveQEl ? liveQEl.value : getActiveState().q);
+        if (nextQ === getActiveState().q) {
+          searchDraft = null;
+          return;
+        }
+        if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+          return;
+        }
+        searchDraft = null;
+        reload({ nextState: { q: nextQ, page: 1 }, clearOnSuccess: true });
       }, 260);
     });
     host.appendChild(searchInput);
 
-    const makeSelect = (attr, value, options, onChange) => {
+    const ownerIsApplied = tab === 'applied';
+    const makeSelect = (attr, getVal, options, patchForValue) => {
       const sel = document.createElement('select');
       sel.className = 'nm-select';
       sel.setAttribute(attr, '1');
+      const curInit = getVal();
       for (const [val, label] of options) {
         const o = document.createElement('option');
         o.value = val;
         o.textContent = label;
-        if (val === value) o.selected = true;
+        if (val === curInit) o.selected = true;
         sel.appendChild(o);
       }
       sel.addEventListener('change', () => {
-        if (!clearSelectionAndEdits({ confirmIfDirty: true })) {
-          sel.value = value;
+        const curIsApplied = getActiveState().tab === 'applied';
+        if (busy || curIsApplied !== ownerIsApplied) {
+          sel.value = getVal();
           return;
         }
-        page = 1;
-        onChange(sel.value);
-        reload();
+        if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+          sel.value = getVal();
+          return;
+        }
+        const searchPatch = consumePendingSearchPatch();
+        reload({ nextState: { ...(searchPatch || {}), ...patchForValue(sel.value), page: 1 }, clearOnSuccess: true });
       });
       return sel;
     };
 
     if (tab === 'applied') {
-      host.appendChild(makeSelect('data-nm-filter-source', source, [
+      host.appendChild(makeSelect('data-nm-filter-source', () => getActiveState().source, [
         ['', '全部来源'],
         ['ai_proposal', 'AI 提案'],
         ['manual_console', '后台手动'],
-      ], v => { source = v; }));
-      host.appendChild(makeSelect('data-nm-filter-match', matchTypeFilter, [
+      ], v => ({ source: v })));
+      host.appendChild(makeSelect('data-nm-filter-match', () => getActiveState().matchTypeFilter, [
         ['', '全部匹配方式'],
         ['NEGATIVE_EXACT', '否定精准'],
         ['NEGATIVE_PHRASE', '否定词组'],
-      ], v => { matchTypeFilter = v; }));
+      ], v => ({ matchTypeFilter: v })));
     } else {
-      host.appendChild(makeSelect('data-nm-filter-type', candidateType, [
+      host.appendChild(makeSelect('data-nm-filter-type', () => getActiveState().candidateType, [
         ['', '全部类型'],
         ['exact_term', '具体词'],
         ['phrase', '词组'],
         ['dedup', '同词去重'],
-      ], v => { candidateType = v; }));
-      host.appendChild(makeSelect('data-nm-filter-urgency', urgency, [
+      ], v => ({ candidateType: v })));
+      host.appendChild(makeSelect('data-nm-filter-urgency', () => getActiveState().urgency, [
         ['', '全部紧急度'],
         ['urgent', '🔴 紧急'],
         ['warn', '⚠️ 警示'],
         ['observe', '👁 观察'],
-      ], v => { urgency = v; }));
-      host.appendChild(makeSelect('data-nm-filter-relevance', relevance, [
+      ], v => ({ urgency: v })));
+      host.appendChild(makeSelect('data-nm-filter-relevance', () => getActiveState().relevance, [
         ['', '全部相关性'],
         ['blocklist', '🔴 必否词根命中'],
         ['unrelated', '无关'],
         ['borderline', '边缘'],
         ['related', '🔗 关联流量'],
         ['allowlist', '放行名单'],
-      ], v => { relevance = v; }));
+      ], v => ({ relevance: v })));
     }
   }
 
+  function syncFilterDom({ forceQ = false } = {}) {
+    const qEl = el('filter-q');
+    if (qEl) {
+      if (searchDraft != null) {
+        if (qEl.value !== searchDraft) qEl.value = searchDraft;
+      } else if (forceQ || qEl.value !== q) {
+        qEl.value = q;
+      }
+    }
+    const srcEl = el('filter-source');
+    if (srcEl) srcEl.value = source;
+    const mtEl = el('filter-match');
+    if (mtEl) mtEl.value = matchTypeFilter;
+    const ctEl = el('filter-type');
+    if (ctEl) ctEl.value = candidateType;
+    const urgEl = el('filter-urgency');
+    if (urgEl) urgEl.value = urgency;
+    const relEl = el('filter-relevance');
+    if (relEl) relEl.value = relevance;
+  }
+
   async function submitAction(action, ids, overrides = null, confirmText = null, { confirmSharedTargets = null } = {}) {
-    if (busy || !ids.length) return;
+    if (isWriteLocked() || !ids.length) return;
+    const actionSourceTab = tab;
+    const activeIds = ids.filter(id => !isIdSubmittedInTab(id, actionSourceTab));
+    if (!activeIds.length) {
+      showFlash('所选记录已提交成功，请点击「刷新」同步最新列表。');
+      return;
+    }
+    if (activeIds.length !== ids.length) {
+      showFlash('所选记录包含已提交项，请先刷新列表后再试。');
+      return;
+    }
+    if (activeIds.length > MAX_BATCH_ACTION_IDS) {
+      showFlash(`单次批量操作最多支持 ${MAX_BATCH_ACTION_IDS} 条（当前已选 ${activeIds.length} 条），请取消部分勾选后分批提交。`);
+      return;
+    }
     if (confirmText && typeof window !== 'undefined' && !window.confirm(confirmText)) return;
     const storeId = getStoreId();
     const countryCode = getCountryCode();
     if (!storeId) return;
+    rememberContext();
 
     // Validate overrides before POST (e.g., at least 1 target checked)
     if (action === 'adopt' && overrides) {
@@ -589,18 +1765,338 @@ export function mountNegativeManager(root, {
       }
     }
 
+    const payload = { storeId, countryCode, action, ids: activeIds };
+    if (overrides && Object.keys(overrides).length > 0) payload.overrides = overrides;
+    if (action === 'adopt') {
+      if (selectedModel && selectedModel !== '__unattributed__') {
+        payload.expectedModel = selectedModelLabel || selectedModel;
+      }
+      if (selectedAsin) payload.expectedAsin = selectedAsin;
+      if (confirmSharedTargets && Object.keys(confirmSharedTargets).length > 0) {
+        payload.confirmSharedTargets = confirmSharedTargets;
+      }
+    }
+    if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+      showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
+      return;
+    }
+
+    const appliedMetaSnapshot = new Map();
+    const sourceRowVersionById = new Map();
+    if (Array.isArray(data?.items)) {
+      for (const it of data.items) {
+        if (actionSourceTab === 'applied' && it?.proposalId) {
+          appliedMetaSnapshot.set(it.proposalId, it);
+        } else if ((actionSourceTab === 'suggested' || actionSourceTab === 'ignored') && it?.id && activeIds.includes(it.id)) {
+          sourceRowVersionById.set(it.id, {
+            status: typeof it.status === 'string' ? it.status : (actionSourceTab === 'suggested' ? 'pending' : 'ignored'),
+            ...extractLedgerRowVersion(it),
+          });
+        }
+      }
+    }
+    const seenSuggestedById = new Map();
+    const chosenKeysById = new Map();
+    const seenExecutorEnabled = typeof data?.executor?.enabled === 'boolean' ? data.executor.enabled : null;
+    if (action === 'adopt' && Array.isArray(data?.items)) {
+      for (const it of data.items) {
+        if (it?.id && activeIds.includes(it.id)) {
+          seenSuggestedById.set(it.id, it);
+          const ovTargets = payload.overrides?.[it.id]?.targets;
+          if (Array.isArray(ovTargets)) {
+            chosenKeysById.set(it.id, new Set(ovTargets.map((t, idx) => targetKey(t, idx))));
+          } else {
+            chosenKeysById.set(it.id, defaultTargetKeysForRow(it));
+          }
+        }
+      }
+    }
+    const committedForVerify = getCommittedState();
+    const preRollbackBaselineById = new Map();
+
+    const coord = getProposalActionCoordinator();
+    const coordKeys = activeIds.map(id => makeCoordKey(storeId, countryCode, id));
+    if (coordKeys.some(k => coord.inFlight.has(k))) {
+      showFlash('所选记录正在其他页面处理中，请稍候完成后再试。');
+      return;
+    }
+    const opToken = Symbol('nm-action');
+    const opSeq = ++coord.seq;
+    for (const k of coordKeys) coord.inFlight.set(k, opToken);
+
+    const recordTabGuardMeta = (id, { complete, guardSeq }) => {
+      if (actionSourceTab !== 'suggested' && actionSourceTab !== 'ignored') return;
+      const ck = makeCoordKey(storeId, countryCode, id);
+      const v = sourceRowVersionById.get(id) || null;
+      coord.tabGuardMeta.set(`${ck}|${actionSourceTab}`, {
+        seq: opSeq,
+        guardSeq,
+        action,
+        sourceTab: actionSourceTab,
+        confirmed: Boolean(complete),
+        guardedStatus: v?.status || (actionSourceTab === 'suggested' ? 'pending' : 'ignored'),
+        updatedMs: v?.updatedMs ?? null,
+        decidedMs: v?.decidedMs ?? null,
+        round: v?.round ?? null,
+        expiresMs: v?.expiresMs ?? null,
+        revokedMs: v?.revokedMs ?? null,
+      });
+    };
+
+    const recordAppliedGuardMeta = (id, { complete, guardSeq, confirmedFromStatus = '' }) => {
+      if (actionSourceTab !== 'applied') return;
+      const ck = makeCoordKey(storeId, countryCode, id);
+      const snapRow = appliedMetaSnapshot.get(id) || null;
+      const actualFromStatus = (complete ? confirmedFromStatus : '') || snapRow?.proposalStatus || snapRow?.execStatus || '';
+      const preBase = preRollbackBaselineById.get(id) || null;
+      // ONLY trust a freshly validated live pre-rollback ledger baseline fetched right before this POST.
+      // NEVER fall back to stale coord.knownLedgerVersions cache (P1-R20-02).
+      // Retain the live baseline even when the row legitimately transitioned between pre-fetch and POST
+      // (e.g. executed -> failed readback failure before POST, P1-R20-01); guardedStatus records the baseline's
+      // observed status while confirmedFromStatus records the POST receipt's actual fromStatus.
+      const matchedBase = (preBase && ROLLBACK_ELIGIBLE_STATUSES.has(preBase.status)) ? preBase : null;
+      const baseVersion = matchedBase?.version
+        ? { ...matchedBase.version }
+        : {
+          updatedMs: null,
+          decidedMs: null,
+          round: null,
+          attempts: null,
+          lastFailedMs: null,
+          rollbackMs: null,
+          retriedMs: null,
+          adoptedMs: parseIsoMs(snapRow?.adoptedAt),
+        };
+      const baseStatus = matchedBase?.status || actualFromStatus;
+      coord.appliedGuardMeta.set(ck, {
+        seq: opSeq,
+        guardSeq,
+        action,
+        confirmed: Boolean(complete),
+        confirmedFromStatus: complete ? confirmedFromStatus : '',
+        origin: 'nm',
+        proposalType: 'negative_keyword',
+        originStatus: baseStatus,
+        originVersion: baseVersion,
+        observedRollingBack: false,
+        rollingBackVersion: null,
+        observedRollbackFailure: false,
+        rollbackFailureVersion: null,
+        guardedStatus: baseStatus,
+        guardedVersion: { ...baseVersion },
+      });
+    };
+
+    const verifyAdoptLiveBeforeSubmit = async () => {
+      if (action !== 'adopt' || actionSourceTab !== 'suggested' || seenSuggestedById.size !== activeIds.length) {
+        return true;
+      }
+      let liveData;
+      try {
+        const vSp = buildNegativesQueryParams(storeId, countryCode, committedForVerify);
+        const rawLive = await call(`/ads-auth/proposals/negatives?${vSp.toString()}`);
+        if (!isViewActiveForContext(startCtxKey)) return false;
+        liveData = validateAndNormalizeNegativesPayload(rawLive, {
+          reqPage: committedForVerify.page,
+          reqPageSize: committedForVerify.pageSize,
+          reqTab: 'suggested',
+          reqStoreId: storeId,
+          reqCountryCode: countryCode,
+        });
+      } catch (verifyErr) {
+        if (isViewActiveForContext(startCtxKey)) {
+          showFlash('提交前核对最新建议数据失败，已暂停本次采纳防覆盖最新指标，请点击「刷新」后重试。', { syncWarning: true });
+          onError(verifyErr);
+        }
+        return false;
+      }
+      const effectiveLiveItems = liveData.items.filter(it => !isRowSubmittedInTab(it, 'suggested'));
+      const liveExecutorEnabled = typeof liveData?.executor?.enabled === 'boolean' ? liveData.executor.enabled : null;
+      if (liveExecutorEnabled === null || seenExecutorEnabled === null || liveExecutorEnabled !== seenExecutorEnabled) {
+        reconcileEditsWithFreshItems(effectiveLiveItems);
+        const presentLiveIds = new Set(effectiveLiveItems.map(it => it.id));
+        for (const sid of [...selectedIds]) if (!presentLiveIds.has(sid)) selectedIds.delete(sid);
+        data = { ...liveData, items: effectiveLiveItems };
+        renderCountsAndExecPill(data);
+        renderModelBar();
+        renderTable({ preserveScroll: true });
+        if (seenExecutorEnabled === false && liveExecutorEnabled === true) {
+          showFlash('执行器状态已由「关闭（手动记账）」变更为「开启（自动下发亚马逊）」！已暂停本次采纳并刷新状态，请确认是否自动下发后再重新点击采纳。');
+        } else if (seenExecutorEnabled === true && liveExecutorEnabled === false) {
+          showFlash('执行器状态已由「开启」变更为「关闭（手动记账）」！已暂停本次采纳并刷新状态，请核对后再重新点击采纳。');
+        } else {
+          showFlash('提交前未能确认当前站点执行器开关状态，已暂停本次采纳，请点击「刷新」核实。');
+        }
+        return false;
+      }
+      const liveById = new Map(liveData.items.map(it => [it.id, it]));
+      const driftedIds = [];
+      for (const id of activeIds) {
+        const seenRow = seenSuggestedById.get(id);
+        const liveRow = liveById.get(id);
+        const chosenKeys = chosenKeysById.get(id) || new Set();
+        if (!liveRow || hasProposalAdoptDrift(seenRow, liveRow, chosenKeys)) {
+          driftedIds.push(id);
+        }
+      }
+      if (driftedIds.length > 0) {
+        // Refresh screen with latest server data while preserving P1-R17-01 edits & prompting user to re-verify!
+        reconcileEditsWithFreshItems(effectiveLiveItems);
+        const presentLiveIds = new Set(effectiveLiveItems.map(it => it.id));
+        for (const sid of [...selectedIds]) if (!presentLiveIds.has(sid)) selectedIds.delete(sid);
+        if (driftedIds.length === 1 && presentLiveIds.has(driftedIds[0])) {
+          expandedIds.add(driftedIds[0]);
+          const driftSt = editsById.get(driftedIds[0]);
+          if (driftSt) driftSt.targetsChangedSinceEdit = false;
+        }
+        data = { ...liveData, items: effectiveLiveItems };
+        renderCountsAndExecPill(data);
+        renderModelBar();
+        renderTable({ preserveScroll: true });
+        showFlash('提交前核对发现所选建议已在后台更新（生效范围或点击/订单/花费指标有变化），已自动刷新为最新数据，请核对后再次点击采纳。');
+        return false;
+      }
+      // Zero drift: capture live row timestamps for cross-window guard reconciliation & rebuild overrides from verified live targets!
+      for (const id of activeIds) {
+        const liveRow = liveById.get(id);
+        if (liveRow) {
+          sourceRowVersionById.set(id, {
+            status: typeof liveRow.status === 'string' ? liveRow.status : 'pending',
+            ...extractLedgerRowVersion(liveRow),
+          });
+        }
+      }
+      if (payload.overrides) {
+        for (const id of activeIds) {
+          const liveRow = liveById.get(id);
+          const chosenKeys = chosenKeysById.get(id) || new Set();
+          if (liveRow && payload.overrides[id]) {
+            payload.overrides[id] = {
+              ...payload.overrides[id],
+              targets: (liveRow.targets || [])
+                .filter((t, idx) => chosenKeys.has(targetKey(t, idx)))
+                .map(compactTargetForOverride),
+            };
+          }
+        }
+        if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+          showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const startCtxKey = currentContextKey();
+    let postSucceeded = false;
+    let postSynced = false;
+    let postReceiptComplete = false;
+    let postActionLabel = '处理';
+    let postUpdatedCount = 0;
+    let postSkippedCount = 0;
+    loadSeq += 1; // Invalidate any pre-submit GET so it cannot restore submitted rows or clear guards
+    pendingState = null;
+    pendingNavInFlight = false;
+    pendingClearOnSuccess = false;
+    pendingDiscardConfirmed = false;
     busy = true;
+    syncBusyUi();
     showFlash('');
     try {
-      const payload = { storeId, countryCode, action, ids };
-      if (overrides && Object.keys(overrides).length > 0) payload.overrides = overrides;
-      if (action === 'adopt') {
-        if (selectedModel && selectedModel !== '__unattributed__') {
-          payload.expectedModel = selectedModelLabel || selectedModel;
+      // Pre-submit freshness, executor-mode & metrics verification for adopt (P1-R17-04 / P1-R18-01 / P1-R18-02)
+      if (!(await verifyAdoptLiveBeforeSubmit())) return;
+      // Pre-rollback authoritative ledger baseline lookup (P1-R18-03 / P1-R19-01 / P1-R20-01 / P1-R20-02):
+      // Paginate live GET /ledger (200/page, up to 20 pages) and strictly validate EVERY page payload BEFORE
+      // recording any baseline (zero partial writes on malformed pages, zero stale cache fallback).
+      // Covers failed, executed, and applied rows so any pre-POST state transition (e.g. executed -> failed)
+      // has an authoritative live baseline; blocks cleanly before POST (0 POSTs) if unavailable.
+      if (action === 'rollback' && actionSourceTab === 'applied' && activeIds.length > 0) {
+        const LEDGER_BASELINE_PAGE_SIZE = 200;
+        const MAX_BASELINE_PAGES = 20;
+        const fetchLiveRollbackBaselinesForStatus = async (statusName, neededSet) => {
+          let ledPage = 1;
+          let maxLedPages = 1;
+          while (ledPage <= maxLedPages && ledPage <= MAX_BASELINE_PAGES && neededSet.size > 0) {
+            const ledQs = new URLSearchParams({
+              storeId,
+              countryCode,
+              status: statusName,
+              page: String(ledPage),
+              pageSize: String(LEDGER_BASELINE_PAGE_SIZE),
+            });
+            const rawLed = await call(`/ads-auth/proposals/ledger?${ledQs.toString()}`);
+            if (!isViewActiveForContext(startCtxKey)) return 'aborted';
+            // Validate ENTIRE page payload BEFORE recording any baseline entry (P1-R20-02)!
+            if (!validatePreRollbackLedgerPage(rawLed, {
+              reqStoreId: storeId,
+              reqCountryCode: countryCode,
+              reqPage: ledPage,
+              reqPageSize: LEDGER_BASELINE_PAGE_SIZE,
+              reqStatus: statusName,
+            })) {
+              preRollbackBaselineById.clear();
+              return 'invalid';
+            }
+            for (const lr of rawLed.items) {
+              if (!neededSet.has(lr.id)) continue;
+              if (lr.proposalType !== 'negative_keyword') continue;
+              const ver = extractLedgerRowVersion(lr);
+              if (!ver.attemptsInvalid && ver.updatedMs != null && ver.decidedMs != null && ver.round != null && ROLLBACK_ELIGIBLE_STATUSES.has(lr.status)) {
+                preRollbackBaselineById.set(lr.id, { status: lr.status, version: ver });
+                neededSet.delete(lr.id);
+              }
+            }
+            maxLedPages = Math.max(1, Math.ceil(rawLed.total / LEDGER_BASELINE_PAGE_SIZE));
+            if (rawLed.items.length === 0) break;
+            ledPage += 1;
+          }
+          return 'ok';
+        };
+        const failedRollbackIds = [];
+        const executedRollbackIds = [];
+        const appliedRollbackIds = [];
+        for (const id of activeIds) {
+          const snap = appliedMetaSnapshot.get(id) || null;
+          const snapSt = snap?.proposalStatus || snap?.execStatus || '';
+          if (snapSt === 'failed') failedRollbackIds.push(id);
+          else if (snapSt === 'executed') executedRollbackIds.push(id);
+          else appliedRollbackIds.push(id);
         }
-        if (selectedAsin) payload.expectedAsin = selectedAsin;
-        if (confirmSharedTargets && Object.keys(confirmSharedTargets).length > 0) {
-          payload.confirmSharedTargets = confirmSharedTargets;
+        let lookupAborted = false;
+        let lookupHealthy = true;
+        const runStatusPlan = async (idsForGroup, statusOrder) => {
+          const needed = new Set(idsForGroup);
+          for (const stName of statusOrder) {
+            if (needed.size === 0 || !lookupHealthy || lookupAborted) break;
+            const out = await fetchLiveRollbackBaselinesForStatus(stName, needed);
+            if (out === 'aborted') { lookupAborted = true; return; }
+            if (out !== 'ok') { lookupHealthy = false; return; }
+          }
+        };
+        try {
+          if (failedRollbackIds.length > 0) {
+            await runStatusPlan(failedRollbackIds, ['failed']);
+          }
+          if (executedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+            await runStatusPlan(executedRollbackIds, ['executed', 'failed', 'applied']);
+          }
+          if (appliedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+            await runStatusPlan(appliedRollbackIds, ['applied', 'failed', 'executed']);
+          }
+        } catch {
+          preRollbackBaselineById.clear();
+          lookupHealthy = false;
+        }
+        if (lookupAborted || !isViewActiveForContext(startCtxKey)) return;
+        const missingFailedBaseline = failedRollbackIds.some(fid => preRollbackBaselineById.get(fid)?.status !== 'failed');
+        const missingAnyBaseline = !lookupHealthy
+          || missingFailedBaseline
+          || activeIds.some(id => !ROLLBACK_ELIGIBLE_STATUSES.has(preRollbackBaselineById.get(id)?.status || ''));
+        if (missingAnyBaseline) {
+          if (isViewActiveForContext(startCtxKey)) {
+            showFlash('提交前未能获取到该记录的权威台账版本基线，已暂停本次回滚以防状态失步；请点击「刷新」或前往「AI 提案工作台 → 已处理·台账」核对后重试。', { syncWarning: true });
+          }
+          return;
         }
       }
       let res;
@@ -612,11 +2108,18 @@ export function mountNegativeManager(root, {
           const affected = formatOtherAsinList(e.details.sharedAsins);
           const msg = `⚠️ 混投二次确认\n\n搜索词「${e.details.value || ''}」最终生效范围将同时影响其他产品：\n${affected}\n\n确认一并影响以上产品并提交否词？`;
           if (typeof window !== 'undefined' && window.confirm(msg)) {
+            if (!isViewActiveForContext(startCtxKey)) return;
+            // Re-verify live executor mode, targets & metrics right before the 2nd POST (P1-R18-02)!
+            if (!(await verifyAdoptLiveBeforeSubmit())) return;
             const nextConfirm = {
               ...(payload.confirmSharedTargets || {}),
               [e.details.proposalId]: e.details.sharedAsins.map(x => x.asin),
             };
             payload.confirmSharedTargets = nextConfirm;
+            if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+              showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
+              return;
+            }
             res = await call('/ads-auth/proposals/action', { method: 'POST', body: payload });
           } else {
             showFlash('已取消提交：未确认混投影响范围。');
@@ -626,30 +2129,302 @@ export function mountNegativeManager(root, {
           throw e;
         }
       }
-      for (const u of res.updated || []) {
-        selectedIds.delete(u.id);
-        expandedIds.delete(u.id);
-        editsById.delete(u.id);
+      if (!isViewActiveForContext(startCtxKey)) return;
+      loadSeq += 1; // Guarantee any stale pre-POST response is discarded
+      postSucceeded = true;
+      const guardSeq = ++coord.seq;
+      const receipt = parseActionReceipt(res, activeIds, action, { storeId, countryCode });
+      postReceiptComplete = receipt.complete;
+      postUpdatedCount = receipt.updatedCount;
+      postSkippedCount = receipt.skippedCount;
+      const guardedIds = new Set();
+      for (const id of receipt.guardedIds) {
+        const ck = makeCoordKey(storeId, countryCode, id);
+        const prevSeq = coord.latestApplied.get(ck) || 0;
+        if (opSeq >= prevSeq) {
+          coord.latestApplied.set(ck, opSeq);
+          guardedIds.add(id);
+        }
       }
-      const label = {
-        adopt: res.executorEnabled ? '批准并排队执行' : '采纳（已记入否词库·手动）',
+      if (receipt.complete) {
+        applyConfirmedTransitionGuards(guardedIds, action, actionSourceTab, storeId, countryCode);
+      } else {
+        // Incomplete/contradictory receipt: ONLY add source-tab guard, NEVER release any existing guard!
+        for (const id of guardedIds) addTabGuard(id, actionSourceTab, storeId, countryCode);
+      }
+      for (const id of guardedIds) {
+        recordTabGuardMeta(id, { complete: receipt.complete, guardSeq });
+        recordAppliedGuardMeta(id, {
+          complete: receipt.complete,
+          guardSeq,
+          confirmedFromStatus: receipt.fromStatusById?.get(id) || '',
+        });
+      }
+      if (guardedIds.size > 0) {
+        const ctxVer = bumpCoordCtxVersion(coord, storeId, countryCode);
+        if (receipt.complete && (action === 'adopt' || action === 'ignore')) {
+          emitGuardSyncToBus(storeId, countryCode, {
+            invalidateStalePwGet: true,
+            releasedPwLedgerIds: action === 'adopt' ? [...guardedIds] : [],
+            releasedPwIgnoredIds: action === 'ignore' ? [...guardedIds] : [],
+            ctxVersion: ctxVer,
+          });
+        } else {
+          emitGuardSyncToBus(storeId, countryCode);
+        }
+      }
+      for (const id of guardedIds) {
+        selectedIds.delete(id);
+        expandedIds.delete(id);
+        editsById.delete(id);
+      }
+      if (guardedIds.size > 0 && Array.isArray(data?.items)) {
+        const nextItems = data.items.filter(it => !(actionSourceTab === 'applied' ? guardedIds.has(it.proposalId) : guardedIds.has(it.id)));
+        const removedCnt = data.items.length - nextItems.length;
+        const nextTotal = Math.max(0, Number(data.total ?? nextItems.length) - removedCnt);
+        const nextMaxPages = Math.max(1, Math.ceil(nextTotal / pageSize));
+        page = nextTotal === 0 ? 1 : Math.min(page, nextMaxPages);
+        data = {
+          ...data,
+          total: nextTotal,
+          items: nextItems,
+        };
+        try {
+          renderTable({ preserveScroll: true });
+        } catch {
+          staleDomLocked = true;
+        }
+      }
+      postActionLabel = {
+        adopt: res?.executorEnabled ? '批准并排队执行' : '采纳（已记入否词库·手动）',
         ignore: '忽略',
         restore: '恢复回建议否',
         revoke: '撤销回建议否',
         rollback: '发起回滚',
       }[action] || '处理';
-      showFlash(`已${label} ${res.updatedCount} 条${res.skippedCount ? `（跳过 ${res.skippedCount} 条）` : ''}。`);
+      const baseFlash = receipt.complete
+        ? `已${postActionLabel} ${postUpdatedCount} 条${postSkippedCount ? `（跳过 ${postSkippedCount} 条）` : ''}。`
+        : '操作已收到响应但回执不完整，结果尚未确认；已暂隐并保护所选记录防重复提交，请点击「刷新」核实最新状态。';
+      if (!receipt.complete) {
+        setUnverifiedFlash(baseFlash);
+        showFlash('');
+      } else {
+        showFlash(baseFlash);
+      }
       updateBatchBar();
-      await reload();
+      if (!deferredOpenTab) {
+        const outcome = await _reloadWithOutcome({ _ignorePending: true });
+        if (outcome === 'committed') {
+          postSynced = true;
+        } else if (outcome === 'failed' && isViewActiveForContext(startCtxKey)) {
+          const failFlash = !receipt.complete
+            ? '列表刷新失败，请点击「刷新」核实最新状态。'
+            : (postUpdatedCount > 0
+              ? `已${postActionLabel} ${postUpdatedCount} 条（操作已生效），但列表刷新失败，请点击「刷新」同步最新数据。`
+              : `本次操作未变更记录${postSkippedCount ? `（跳过 ${postSkippedCount} 条）` : ''}，且列表刷新失败，请点击「刷新」同步最新数据。`);
+          showFlash(failFlash, { syncWarning: true });
+        }
+      }
+      // Post-rollback authoritative anchor lookup for NM-only rollback (P1-R24-01 / P1-R25-01):
+      // Anchors validated rolling_back (or direct rollback failure if executor already failed before lookup)
+      // right after confirmed rollback so subsequent cross-window retry->failed recovers on first NM/PW refresh.
+      if (action === 'rollback' && receipt.complete && receipt.validUpdatedIds.length > 0 && isViewActiveForContext(startCtxKey)) {
+        const needAnchorIds = new Set();
+        for (const id of receipt.validUpdatedIds) {
+          const ck = makeCoordKey(storeId, countryCode, id);
+          const curMeta = hasCoordGuard(coord, ck, 'applied') ? coord.appliedGuardMeta.get(ck) : null;
+          if (curMeta && curMeta.seq === opSeq && curMeta.action === 'rollback' && !curMeta.observedRollingBack && !curMeta.observedRollbackFailure) {
+            needAnchorIds.add(id);
+          }
+        }
+        const ANCHOR_PAGE_SIZE = 200;
+        const MAX_ANCHOR_PAGES = 20;
+        if (needAnchorIds.size > 0) {
+          try {
+            let ledPage = 1;
+            let maxLedPages = 1;
+            while (ledPage <= maxLedPages && ledPage <= MAX_ANCHOR_PAGES && needAnchorIds.size > 0) {
+              const ledQs = new URLSearchParams({
+                storeId,
+                countryCode,
+                status: 'rolling_back',
+                page: String(ledPage),
+                pageSize: String(ANCHOR_PAGE_SIZE),
+              });
+              const rawLed = await call(`/ads-auth/proposals/ledger?${ledQs.toString()}`);
+              if (!isViewActiveForContext(startCtxKey)) break;
+              if (!validatePreRollbackLedgerPage(rawLed, {
+                reqStoreId: storeId,
+                reqCountryCode: countryCode,
+                reqPage: ledPage,
+                reqPageSize: ANCHOR_PAGE_SIZE,
+                reqStatus: 'rolling_back',
+              })) {
+                break;
+              }
+              for (const lr of rawLed.items) {
+                if (!needAnchorIds.has(lr.id)) continue;
+                const ck = makeCoordKey(storeId, countryCode, lr.id);
+                const curMeta = hasCoordGuard(coord, ck, 'applied') ? coord.appliedGuardMeta.get(ck) : null;
+                if (curMeta && curMeta.seq === opSeq && curMeta.action === 'rollback' && nmIsValidRollingBackObservation(curMeta, lr)) {
+                  const ver = extractLedgerRowVersion(lr);
+                  coord.appliedGuardMeta.set(ck, {
+                    ...curMeta,
+                    confirmed: true,
+                    observedRollingBack: true,
+                    rollingBackVersion: { ...ver },
+                  });
+                  needAnchorIds.delete(lr.id);
+                }
+              }
+              maxLedPages = Math.max(1, Math.ceil(rawLed.total / ANCHOR_PAGE_SIZE));
+              if (rawLed.items.length === 0) break;
+              ledPage += 1;
+            }
+          } catch {
+            // Best-effort rolling_back anchor lookup; fall through to failed check if context still active.
+          }
+        }
+        if (needAnchorIds.size > 0 && isViewActiveForContext(startCtxKey)) {
+          try {
+            let ledPage = 1;
+            let maxLedPages = 1;
+            while (ledPage <= maxLedPages && ledPage <= MAX_ANCHOR_PAGES && needAnchorIds.size > 0) {
+              const ledQs = new URLSearchParams({
+                storeId,
+                countryCode,
+                status: 'failed',
+                page: String(ledPage),
+                pageSize: String(ANCHOR_PAGE_SIZE),
+              });
+              const rawLed = await call(`/ads-auth/proposals/ledger?${ledQs.toString()}`);
+              if (!isViewActiveForContext(startCtxKey)) break;
+              if (!validatePreRollbackLedgerPage(rawLed, {
+                reqStoreId: storeId,
+                reqCountryCode: countryCode,
+                reqPage: ledPage,
+                reqPageSize: ANCHOR_PAGE_SIZE,
+                reqStatus: 'failed',
+              })) {
+                break;
+              }
+              for (const lr of rawLed.items) {
+                if (!needAnchorIds.has(lr.id)) continue;
+                const ck = makeCoordKey(storeId, countryCode, lr.id);
+                const curMeta = hasCoordGuard(coord, ck, 'applied') ? coord.appliedGuardMeta.get(ck) : null;
+                if (curMeta && curMeta.seq === opSeq && curMeta.action === 'rollback' && nmIsValidDirectRollbackFailure(curMeta, lr, { requireStrictlyNewerDf: true })) {
+                  const ver = extractLedgerRowVersion(lr);
+                  coord.appliedGuardMeta.set(ck, {
+                    ...curMeta,
+                    confirmed: true,
+                    observedRollbackFailure: true,
+                    rollbackFailureVersion: { ...ver },
+                  });
+                  needAnchorIds.delete(lr.id);
+                }
+              }
+              maxLedPages = Math.max(1, Math.ceil(rawLed.total / ANCHOR_PAGE_SIZE));
+              if (rawLed.items.length === 0) break;
+              ledPage += 1;
+            }
+          } catch {
+            // Best-effort anchor lookup; original baseline guard remains intact.
+          }
+        }
+      }
     } catch (e) {
-      onError(e);
+      const isUncertain2xx = Number(e?.status) >= 200 && Number(e?.status) < 300
+        && (e?.code === 'INVALID_JSON' || e?.afterHttpResponse === true || e?.isNetworkError === true);
+      if (isUncertain2xx && isViewActiveForContext(startCtxKey)) {
+        loadSeq += 1;
+        const guardSeq = ++coord.seq;
+        const uncertainSet = new Set();
+        for (const id of activeIds) {
+          const ck = makeCoordKey(storeId, countryCode, id);
+          const prevSeq = coord.latestApplied.get(ck) || 0;
+          if (opSeq >= prevSeq) {
+            coord.latestApplied.set(ck, opSeq);
+            uncertainSet.add(id);
+            addTabGuard(id, actionSourceTab, storeId, countryCode);
+            recordTabGuardMeta(id, { complete: false, guardSeq });
+            recordAppliedGuardMeta(id, { complete: false, guardSeq });
+            selectedIds.delete(id);
+            expandedIds.delete(id);
+            editsById.delete(id);
+          }
+        }
+        if (uncertainSet.size > 0) {
+          bumpCoordCtxVersion(coord, storeId, countryCode);
+          emitGuardSyncToBus(storeId, countryCode);
+        }
+        if (uncertainSet.size > 0 && Array.isArray(data?.items)) {
+          const nextItems = data.items.filter(it => !(actionSourceTab === 'applied' ? uncertainSet.has(it.proposalId) : uncertainSet.has(it.id)));
+          const removedCnt = data.items.length - nextItems.length;
+          const nextTotal = Math.max(0, Number(data.total ?? nextItems.length) - removedCnt);
+          const nextMaxPages = Math.max(1, Math.ceil(nextTotal / pageSize));
+          page = nextTotal === 0 ? 1 : Math.min(page, nextMaxPages);
+          data = { ...data, total: nextTotal, items: nextItems };
+          try {
+            renderTable({ preserveScroll: true });
+          } catch {
+            staleDomLocked = true;
+          }
+        }
+        setUnverifiedFlash('服务器返回成功状态但回执读取失败，结果尚未确认；已暂隐并保护所选记录防重复提交，请点击「刷新」核实最新状态。');
+        showFlash('');
+        updateBatchBar();
+        onError(e);
+      } else if (isViewActiveForContext(startCtxKey)) {
+        onError(e);
+      }
     } finally {
+      for (const k of coordKeys) {
+        if (coord.inFlight.get(k) === opToken) coord.inFlight.delete(k);
+      }
       busy = false;
+      syncBusyUi();
+      if (deferredOpenTab && isViewActiveForContext(startCtxKey)) {
+        const pendingJump = deferredOpenTab;
+        deferredOpenTab = null;
+        const jumpOutcome = await openTabImpl(pendingJump.nextTab, pendingJump.opts, { detailed: true });
+        if (postSucceeded && !postSynced && isViewActiveForContext(startCtxKey)) {
+          if (jumpOutcome === 'canceled') {
+            const outcome = await _reloadWithOutcome({ _ignorePending: true });
+            if (outcome === 'failed' && isViewActiveForContext(startCtxKey)) {
+              const failFlash = !postReceiptComplete
+                ? '列表刷新失败，请点击「刷新」核实最新状态。'
+                : (postUpdatedCount > 0
+                  ? `已${postActionLabel} ${postUpdatedCount} 条（操作已生效），但列表刷新失败，请点击「刷新」同步最新数据。`
+                  : `本次操作未变更记录${postSkippedCount ? `（跳过 ${postSkippedCount} 条）` : ''}，且列表刷新失败，请点击「刷新」同步最新数据。`);
+              showFlash(failFlash, { syncWarning: true });
+            }
+          } else if (jumpOutcome === 'failed') {
+            const failFlash = !postReceiptComplete
+              ? '列表刷新失败，请点击「刷新」核实最新状态。'
+              : (postUpdatedCount > 0
+                ? `已${postActionLabel} ${postUpdatedCount} 条（操作已生效），但列表刷新失败，请点击「刷新」同步最新数据。`
+                : `本次操作未变更记录${postSkippedCount ? `（跳过 ${postSkippedCount} 条）` : ''}，且列表刷新失败，请点击「刷新」同步最新数据。`);
+            showFlash(failFlash, { syncWarning: true });
+          }
+        }
+      } else if (!isViewActiveForContext(startCtxKey)) {
+        deferredOpenTab = null;
+      } else {
+        flushDeferredSearchDraft(startCtxKey);
+      }
     }
   }
 
   function prepareAndSubmitAdopt(rows) {
-    if (!rows.length || busy) return;
+    if (!rows.length || isWriteLocked()) return;
+    if (rows.some(r => isIdSubmittedInTab(r.id))) {
+      showFlash('所选记录已提交成功，请先刷新列表同步最新数据。');
+      return;
+    }
+    if (rows.length > MAX_BATCH_ACTION_IDS) {
+      showFlash(`单次批量采纳最多支持 ${MAX_BATCH_ACTION_IDS} 条（当前已选 ${rows.length} 条），请取消部分勾选后分批提交。`);
+      return;
+    }
     const ids = [];
     const overrides = {};
     const confirmSharedTargets = {};
@@ -658,6 +2433,13 @@ export function mountNegativeManager(root, {
 
     for (const row of rows) {
       const st = ensureEditState(row);
+      if (st.targetsChangedSinceEdit) {
+        st.targetsChangedSinceEdit = false;
+        expandedIds.add(row.id);
+        renderTable({ preserveScroll: true });
+        showFlash(`「${row.value}」的候选广告范围在刷新/重算后已变化（新增 ${st.targetsAddedCount || 0} / 移除 ${st.targetsRemovedCount || 0}），已展开明细，请核对生效范围后再次点击采纳。`);
+        return;
+      }
       const origTargets = row.targets || [];
       const chosenTargets = origTargets.filter((t, idx) => st.selectedTargetKeys.has(targetKey(t, idx)));
 
@@ -703,7 +2485,7 @@ export function mountNegativeManager(root, {
       }
 
       ids.push(row.id);
-      const ov = buildOverrideForRow(row);
+      const ov = buildOverrideForRow(row, { pinSeenScope: true });
       if (ov) overrides[row.id] = ov;
     }
 
@@ -725,6 +2507,7 @@ export function mountNegativeManager(root, {
       th.textContent = label;
       return th;
     }
+    const ownerIsApplied = tab === 'applied';
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `nm-sort-btn${isNum ? ' nm-sort-num' : ''}`;
@@ -732,11 +2515,14 @@ export function mountNegativeManager(root, {
     const arrow = sortBy === field ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
     btn.textContent = `${label}${arrow}`;
     btn.addEventListener('click', () => {
-      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-      if (sortBy === field) sortDir = sortDir === 'desc' ? 'asc' : 'desc';
-      else { sortBy = field; sortDir = 'desc'; }
-      page = 1;
-      reload();
+      if (busy) return;
+      const cur = getActiveState();
+      if ((cur.tab === 'applied') !== ownerIsApplied) return;
+      if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+      const searchPatch = consumePendingSearchPatch();
+      const nextSortBy = field;
+      const nextSortDir = cur.sortBy === field ? (cur.sortDir === 'desc' ? 'asc' : 'desc') : 'desc';
+      reload({ nextState: { ...(searchPatch || {}), sortBy: nextSortBy, sortDir: nextSortDir, page: 1 }, clearOnSuccess: true });
     });
     th.appendChild(btn);
     return th;
@@ -808,8 +2594,11 @@ export function mountNegativeManager(root, {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'nm-target-toggle';
+      btn.dataset.nmTargetToggle = row.id;
+      btn.disabled = isWriteLocked() || isIdSubmittedInTab(row.id);
       btn.textContent = `${targets.length} ${levelWord} ▾`;
       btn.addEventListener('click', () => {
+        if (isWriteLocked() || isIdSubmittedInTab(row.id)) return;
         if (expandedIds.has(row.id)) expandedIds.delete(row.id);
         else { ensureEditState(row); expandedIds.add(row.id); }
         renderTable({ preserveScroll: true });
@@ -909,12 +2698,26 @@ export function mountNegativeManager(root, {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = st.selectedTargetKeys.has(k);
-      cb.disabled = isBlocked;
+      cb.dataset.nmTargetBlocked = isBlocked ? '1' : '0';
+      cb.disabled = isBlocked || isWriteLocked() || isIdSubmittedInTab(row.id);
       cb.dataset.nmTargetCheck = `${row.id}:${idx}`;
       cb.addEventListener('change', () => {
+        if (isBlocked || isWriteLocked() || isIdSubmittedInTab(row.id)) {
+          cb.checked = st.selectedTargetKeys.has(k);
+          return;
+        }
         st.userEdited = true;
-        if (cb.checked) st.selectedTargetKeys.add(k);
-        else st.selectedTargetKeys.delete(k);
+        st.targetsChangedSinceEdit = false;
+        st.targetsAddedCount = 0;
+        st.targetsRemovedCount = 0;
+        if (!st.excludedTargetKeys) st.excludedTargetKeys = new Set();
+        if (cb.checked) {
+          st.selectedTargetKeys.add(k);
+          st.excludedTargetKeys.delete(k);
+        } else {
+          st.selectedTargetKeys.delete(k);
+          st.excludedTargetKeys.add(k);
+        }
         syncExpandSelectionUi();
       });
       tdC.appendChild(cb);
@@ -987,6 +2790,7 @@ export function mountNegativeManager(root, {
     const sel = document.createElement('select');
     sel.className = 'nm-select';
     sel.dataset.nmMatchSelect = row.id;
+    sel.disabled = isWriteLocked() || isIdSubmittedInTab(row.id);
     const optExact = document.createElement('option');
     optExact.value = 'NEGATIVE_EXACT';
     const optPhrase = document.createElement('option');
@@ -1016,6 +2820,10 @@ export function mountNegativeManager(root, {
 
     sel.append(optExact, optPhrase);
     sel.addEventListener('change', () => {
+      if (isWriteLocked() || isIdSubmittedInTab(row.id)) {
+        sel.value = st.matchType;
+        return;
+      }
       st.userEdited = true;
       st.matchType = sel.value;
       syncExpandSelectionUi();
@@ -1102,16 +2910,22 @@ export function mountNegativeManager(root, {
     const thead = document.createElement('thead');
     const trH = document.createElement('tr');
 
+    let allCb = null;
     if (isSuggested) {
       const thCheck = document.createElement('th');
       thCheck.style.width = '40px';
       thCheck.className = 'nm-sticky-col-1';
-      const allCb = document.createElement('input');
+      allCb = document.createElement('input');
       allCb.type = 'checkbox';
       allCb.setAttribute('aria-label', '全选当前页');
       allCb.checked = items.length > 0 && items.every(it => selectedIds.has(it.id));
       allCb.addEventListener('change', () => {
+        if (isWriteLocked()) {
+          allCb.checked = items.length > 0 && items.every(it => selectedIds.has(it.id));
+          return;
+        }
         for (const it of items) {
+          if (isIdSubmittedInTab(it.id)) continue;
           if (allCb.checked) selectedIds.add(it.id);
           else selectedIds.delete(it.id);
         }
@@ -1159,8 +2973,13 @@ export function mountNegativeManager(root, {
         cb.dataset.nmCheck = row.id;
         cb.checked = selectedIds.has(row.id);
         cb.addEventListener('change', () => {
+          if (isWriteLocked() || isIdSubmittedInTab(row.id)) {
+            cb.checked = selectedIds.has(row.id);
+            return;
+          }
           if (cb.checked) selectedIds.add(row.id);
           else selectedIds.delete(row.id);
+          if (allCb) allCb.checked = items.length > 0 && items.every(it => selectedIds.has(it.id));
           updateBatchBar();
         });
         tdCb.appendChild(cb);
@@ -1313,8 +3132,10 @@ export function mountNegativeManager(root, {
         btnExpand.type = 'button';
         btnExpand.className = 'ads-button pw-btn-sm';
         btnExpand.dataset.nmExpand = row.id;
+        btnExpand.disabled = isWriteLocked() || isIdSubmittedInTab(row.id);
         btnExpand.textContent = expandedIds.has(row.id) ? '收起' : '展开';
         btnExpand.addEventListener('click', () => {
+          if (isWriteLocked() || isIdSubmittedInTab(row.id)) return;
           if (expandedIds.has(row.id)) expandedIds.delete(row.id);
           else { ensureEditState(row); expandedIds.add(row.id); }
           renderTable({ preserveScroll: true });
@@ -1460,169 +3281,1062 @@ export function mountNegativeManager(root, {
 
   function renderPager() {
     const pager = el('pager');
+    if (!pager) return;
     pager.innerHTML = '';
     const total = data?.total ?? 0;
     const pages = Math.max(1, Math.ceil(total / pageSize));
+    const displayPage = total === 0 ? 1 : Math.min(page, pages);
     const info = document.createElement('span');
     info.className = 'ads-subtle';
-    info.textContent = `共 ${total} 条 · 第 ${page} / ${pages} 页`;
+    info.dataset.nmPageInfo = '1';
+    const limitNote = (tab === 'suggested' && total > MAX_BATCH_ACTION_IDS)
+      ? `（单页最多 200 条 · 单次批量操作上限 ${MAX_BATCH_ACTION_IDS} 条）`
+      : (total > 200 ? '（单页最多 200 条）' : '');
+    info.textContent = `共 ${total} 条 · 第 ${displayPage} / ${pages} 页${limitNote}`;
+
+    const sizeLabel = document.createElement('label');
+    sizeLabel.className = 'am-pagesize-label';
+    sizeLabel.append(document.createTextNode('每页'));
+    const sizeSel = document.createElement('select');
+    sizeSel.dataset.nmPagesize = '1';
+    sizeSel.setAttribute('aria-label', '每页显示条数');
+    sizeSel.disabled = busy;
+    const active = getActiveState();
+    const activeSize = active.pageSize;
+    const activePages = Math.max(1, Math.ceil(total / activeSize));
+    for (const sz of PAGE_SIZE_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = String(sz);
+      opt.textContent = `${sz} 条`;
+      if (sz === activeSize) opt.selected = true;
+      sizeSel.appendChild(opt);
+    }
+    sizeSel.addEventListener('change', () => {
+      const curSize = getActiveState().pageSize;
+      if (busy) {
+        sizeSel.value = String(curSize);
+        return;
+      }
+      const nextSize = Number(sizeSel.value);
+      if (!PAGE_SIZE_OPTIONS.includes(nextSize)) {
+        sizeSel.value = String(curSize);
+        return;
+      }
+      if (nextSize === curSize) return;
+      if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+        sizeSel.value = String(curSize);
+        return;
+      }
+      const searchPatch = consumePendingSearchPatch();
+      reload({ nextState: { ...(searchPatch || {}), page: 1, pageSize: nextSize }, clearOnSuccess: true });
+    });
+    sizeLabel.appendChild(sizeSel);
+
     const prev = document.createElement('button');
     prev.type = 'button';
     prev.className = 'ads-button pw-btn-sm';
+    prev.dataset.nmPrev = '1';
     prev.textContent = '上一页';
-    prev.disabled = page <= 1;
+    prev.disabled = busy || active.page <= 1;
     prev.addEventListener('click', () => {
-      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-      page -= 1;
-      reload();
+      const cur = getActiveState();
+      if (busy || cur.page <= 1) return;
+      if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+      const searchPatch = consumePendingSearchPatch();
+      reload({ nextState: { ...(searchPatch || {}), page: searchPatch ? 1 : (cur.page - 1) }, clearOnSuccess: true });
     });
+
     const next = document.createElement('button');
     next.type = 'button';
     next.className = 'ads-button pw-btn-sm';
+    next.dataset.nmNext = '1';
     next.textContent = '下一页';
-    next.disabled = page >= pages;
+    next.disabled = busy || active.page >= activePages;
     next.addEventListener('click', () => {
-      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-      page += 1;
-      reload();
+      const cur = getActiveState();
+      const curPages = Math.max(1, Math.ceil((data?.total ?? 0) / cur.pageSize));
+      if (busy || cur.page >= curPages) return;
+      if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+      const searchPatch = consumePendingSearchPatch();
+      reload({ nextState: { ...(searchPatch || {}), page: searchPatch ? 1 : (cur.page + 1) }, clearOnSuccess: true });
     });
-    pager.append(info, prev, next);
+
+    pager.append(info, sizeLabel, prev, next);
   }
 
   function renderTable({ preserveScroll = false } = {}) {
     if (tab === 'applied') renderAppliedTable();
     else renderSuggestedOrIgnoredTable({ preserveScroll });
     renderPager();
-    updateBatchBar();
+    syncBusyUi();
   }
 
-  async function reload() {
+  function applyCommittedState(st) {
+    tab = st.tab;
+    q = st.q;
+    selectedModel = st.selectedModel;
+    selectedModelLabel = st.selectedModelLabel;
+    selectedAsin = st.selectedAsin;
+    candidateType = st.candidateType;
+    urgency = st.urgency;
+    relevance = st.relevance;
+    source = st.source;
+    matchTypeFilter = st.matchTypeFilter;
+    sortBy = st.sortBy;
+    sortDir = st.sortDir;
+    page = st.page;
+    pageSize = st.pageSize;
+  }
+
+  function snapshotBusinessState() {
+    return {
+      committed: getCommittedState(),
+      data,
+      selectedIds: new Set(selectedIds),
+      expandedIds: new Set(expandedIds),
+      editsById: new Map([...editsById.entries()].map(([id, st]) => [id, {
+        ...st,
+        selectedTargetKeys: new Set(st.selectedTargetKeys),
+        initialTargetKeys: new Set(st.initialTargetKeys),
+        knownServerTargetKeys: new Set(st.knownServerTargetKeys || []),
+        excludedTargetKeys: new Set(st.excludedTargetKeys || []),
+      }])),
+      recalcSyncLocked,
+      staleAppliedUntilSeq: new Map(staleAppliedUntilSeq),
+    };
+  }
+
+  function restoreBusinessState(snap) {
+    applyCommittedState(snap.committed);
+    data = snap.data;
+    selectedIds.clear();
+    for (const id of snap.selectedIds) selectedIds.add(id);
+    expandedIds.clear();
+    for (const id of snap.expandedIds) expandedIds.add(id);
+    editsById.clear();
+    for (const [id, st] of snap.editsById.entries()) {
+      editsById.set(id, {
+        ...st,
+        selectedTargetKeys: new Set(st.selectedTargetKeys),
+        initialTargetKeys: new Set(st.initialTargetKeys),
+        knownServerTargetKeys: new Set(st.knownServerTargetKeys || []),
+        excludedTargetKeys: new Set(st.excludedTargetKeys || []),
+      });
+    }
+    recalcSyncLocked = snap.recalcSyncLocked;
+    staleAppliedUntilSeq.clear();
+    if (snap.staleAppliedUntilSeq) {
+      for (const [id, v] of snap.staleAppliedUntilSeq.entries()) staleAppliedUntilSeq.set(id, v);
+    }
+  }
+
+  function buildNegativesQueryParams(storeId, cc, eff) {
+    const sp = new URLSearchParams({
+      storeId,
+      countryCode: cc,
+      tab: eff.tab,
+      page: String(eff.page),
+      pageSize: String(eff.pageSize),
+      sortBy: eff.sortBy,
+      sortDir: eff.sortDir,
+    });
+    if (eff.q.trim()) sp.set('q', eff.q.trim());
+    if (eff.selectedModel) sp.set('model', eff.selectedModel);
+    if (eff.selectedAsin) sp.set('asin', eff.selectedAsin);
+    if (eff.tab === 'applied') {
+      if (eff.source) sp.set('source', eff.source);
+      if (eff.matchTypeFilter) sp.set('matchType', eff.matchTypeFilter);
+    } else {
+      if (eff.candidateType) sp.set('candidateType', eff.candidateType);
+      if (eff.urgency) sp.set('urgency', eff.urgency);
+      if (eff.relevance) sp.set('relevance', eff.relevance);
+    }
+    return sp;
+  }
+
+  function hasProposalAdoptDrift(seenRow, liveRow, chosenKeys) {
+    if (!seenRow || !liveRow) return true;
+    if ((seenRow.matchType || '') !== (liveRow.matchType || '')) return true;
+    if ((seenRow.asin || '') !== (liveRow.asin || '')) return true;
+    if ((seenRow.updatedAt || '') !== (liveRow.updatedAt || '')) return true;
+    if ((seenRow.scopeSummary?.overallStatus || '') !== (liveRow.scopeSummary?.overallStatus || '')) return true;
+    if (Number(seenRow.evidence?.clicks ?? 0) !== Number(liveRow.evidence?.clicks ?? 0)) return true;
+    if (Number(seenRow.evidence?.orders ?? 0) !== Number(liveRow.evidence?.orders ?? 0)) return true;
+    if (Number(seenRow.evidence?.cost ?? 0) !== Number(liveRow.evidence?.cost ?? 0)) return true;
+    const seenMap = new Map((seenRow.targets || []).map((t, i) => [targetKey(t, i), t]));
+    const liveMap = new Map((liveRow.targets || []).map((t, i) => [targetKey(t, i), t]));
+    if (!sameKeySet(new Set(seenMap.keys()), new Set(liveMap.keys()))) return true;
+    for (const [k, stObj] of seenMap.entries()) {
+      const ltObj = liveMap.get(k);
+      if (!ltObj) return true;
+      if (Number(stObj.clicks ?? 0) !== Number(ltObj.clicks ?? 0)) return true;
+      if (Number(stObj.orders ?? 0) !== Number(ltObj.orders ?? 0)) return true;
+      if (Number(stObj.cost ?? 0) !== Number(ltObj.cost ?? 0)) return true;
+      if ((stObj.scopeStatus || '') !== (ltObj.scopeStatus || '')) return true;
+      if (String(stObj.campaignName || '') !== String(ltObj.campaignName || '')) return true;
+      if (String(stObj.adGroupName || '') !== String(ltObj.adGroupName || '')) return true;
+      const seenShared = (stObj.sharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
+      const liveShared = (ltObj.sharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
+      if (seenShared !== liveShared) return true;
+    }
+    for (const ck of chosenKeys) {
+      const ltObj = liveMap.get(ck);
+      if (!ltObj || isBlockingScope(ltObj.scopeStatus)) return true;
+    }
+    return false;
+  }
+
+  function reconcileEditsWithFreshItems(freshItems) {
+    for (const row of freshItems) {
+      const st = editsById.get(row.id);
+      if (!st) continue;
+      if (!st.userEdited || (!st.targetsChangedSinceEdit && !(st.excludedTargetKeys?.size > 0) && !hasEditEntryChanged(st, st.latestServerMatchType))) {
+        editsById.delete(row.id);
+        continue;
+      }
+      st.latestServerMatchType = row.matchType;
+      const liveAllKeys = new Set((row.targets || []).map((t, idx) => targetKey(t, idx)));
+      const liveDefKeys = defaultTargetKeysForRow(row);
+      const prevKnownKeys = st.knownServerTargetKeys || st.initialTargetKeys || new Set();
+      if (!sameKeySet(prevKnownKeys, liveAllKeys)) {
+        const addedCnt = [...liveAllKeys].filter(k => !prevKnownKeys.has(k)).length;
+        const removedCnt = [...prevKnownKeys].filter(k => !liveAllKeys.has(k)).length;
+        for (const k of [...st.selectedTargetKeys]) {
+          if (!liveAllKeys.has(k)) st.selectedTargetKeys.delete(k);
+        }
+        st.initialTargetKeys = new Set(liveDefKeys);
+        st.knownServerTargetKeys = liveAllKeys;
+        st.targetsChangedSinceEdit = true;
+        st.targetsAddedCount = (st.targetsAddedCount || 0) + addedCnt;
+        st.targetsRemovedCount = (st.targetsRemovedCount || 0) + removedCnt;
+      }
+    }
+  }
+
+  function renderCountsAndExecPill(srcData) {
+    const pill = el('exec-pill');
+    if (!srcData) {
+      el('cnt-suggested').textContent = '0';
+      el('cnt-applied').textContent = '0';
+      el('cnt-ignored').textContent = '0';
+      if (pill) {
+        pill.textContent = '执行器：加载中…';
+        pill.className = 'pw-exec-pill';
+      }
+      return;
+    }
+    const counts = srcData.counts || {};
+    el('cnt-suggested').textContent = String(counts.suggested ?? 0);
+    el('cnt-applied').textContent = String(counts.applied ?? 0);
+    el('cnt-ignored').textContent = String(counts.ignored ?? 0);
+
+    if (srcData.executor?.enabled) {
+      pill.textContent = '执行器：开（采纳后自动下发亚马逊）';
+      pill.className = 'pw-exec-pill pw-exec-on';
+    } else {
+      pill.textContent = '执行器：关（采纳后需手动去后台挂）';
+      pill.className = 'pw-exec-pill pw-exec-off';
+    }
+  }
+
+  async function _reloadWithOutcome({
+    nextState = null,
+    clearOnSuccess = false,
+    baseFromCommitted = false,
+    _clampAttempt = 0,
+    _ignorePending = false,
+    _clearUnverifiedOnCommit = false,
+    _staleRetryAttempt = 0,
+  } = {}) {
     const storeId = getStoreId();
     const cc = getCountryCode();
-    if (!storeId) return;
+    if (!storeId) return 'failed';
+    rememberContext();
+    const startCtxKey = currentContextKey();
+    const hasPending = Boolean(!_ignorePending && pendingState);
+    const shouldClearOnSuccess = Boolean(clearOnSuccess || (hasPending && pendingClearOnSuccess));
+    const shouldLockWrites = Boolean(shouldClearOnSuccess || (hasPending && pendingNavInFlight) || _clampAttempt > 0);
+    const baseState = (nextState && !baseFromCommitted)
+      ? getActiveState()
+      : (hasPending && !baseFromCommitted ? pendingState : getCommittedState());
+    const eff = {
+      ...baseState,
+      ...(nextState && typeof nextState === 'object' ? nextState : {}),
+    };
+    const isNavigating = Boolean(nextState || hasPending);
     const reqSeq = ++loadSeq;
+    const getStartCoordSeq = sharedCoord.seq;
+    pendingState = isNavigating ? eff : null;
+    pendingNavInFlight = shouldLockWrites;
+    pendingClearOnSuccess = shouldClearOnSuccess;
+    pendingDiscardConfirmed = shouldClearOnSuccess;
+    syncBusyUi();
     try {
-      const sp = new URLSearchParams({
-        storeId,
-        countryCode: cc,
-        tab,
-        page: String(page),
-        pageSize: String(pageSize),
-        sortBy,
-        sortDir,
+      const sp = buildNegativesQueryParams(storeId, cc, eff);
+      const rawData = await call(`/ads-auth/proposals/negatives?${sp.toString()}`);
+      if (reqSeq !== loadSeq) return 'superseded'; // Discard stale out-of-order response!
+      const curCtxVer = sharedCoord.ctxVersion?.get(`${storeId}|${cc}`) || 0;
+      if (eff.tab === 'applied' && getStartCoordSeq < curCtxVer) {
+        if (_staleRetryAttempt < 2) {
+          return _reloadWithOutcome({
+            nextState: isNavigating ? eff : null,
+            clearOnSuccess: shouldClearOnSuccess,
+            baseFromCommitted: true,
+            _clampAttempt,
+            _ignorePending: true,
+            _clearUnverifiedOnCommit,
+            _staleRetryAttempt: _staleRetryAttempt + 1,
+          });
+        }
+        throw new Error('已否列表状态刚刚更新，请点击「刷新」同步最新数据。');
+      }
+
+      const nextData = validateAndNormalizeNegativesPayload(rawData, {
+        reqPage: eff.page,
+        reqPageSize: eff.pageSize,
+        reqTab: eff.tab,
+        reqStoreId: storeId,
+        reqCountryCode: cc,
       });
-      if (q.trim()) sp.set('q', q.trim());
-      if (selectedModel) sp.set('model', selectedModel);
-      if (selectedAsin) sp.set('asin', selectedAsin);
-      if (tab === 'applied') {
-        if (source) sp.set('source', source);
-        if (matchTypeFilter) sp.set('matchType', matchTypeFilter);
-      } else {
-        if (candidateType) sp.set('candidateType', candidateType);
-        if (urgency) sp.set('urgency', urgency);
-        if (relevance) sp.set('relevance', relevance);
-      }
-      const nextData = await call(`/ads-auth/proposals/negatives?${sp.toString()}`);
-      if (reqSeq !== loadSeq) return; // Discard stale out-of-order response!
-      data = nextData;
-
-      const counts = data.counts || {};
-      el('cnt-suggested').textContent = String(counts.suggested ?? 0);
-      el('cnt-applied').textContent = String(counts.applied ?? 0);
-      el('cnt-ignored').textContent = String(counts.ignored ?? 0);
-
-      const pill = el('exec-pill');
-      if (data.executor?.enabled) {
-        pill.textContent = '执行器：开（采纳后自动下发亚马逊）';
-        pill.className = 'pw-exec-pill pw-exec-on';
-      } else {
-        pill.textContent = '执行器：关（采纳后需手动去后台挂）';
-        pill.className = 'pw-exec-pill pw-exec-off';
+      const nextTotal = nextData.total;
+      const maxPages = Math.max(1, Math.ceil(nextTotal / eff.pageSize));
+      if (nextTotal > 0 && eff.page > maxPages && nextData.items.length === 0) {
+        if (_clampAttempt < MAX_PAGE_CLAMP_ATTEMPTS) {
+          return _reloadWithOutcome({
+            nextState: { ...eff, page: maxPages },
+            clearOnSuccess: shouldClearOnSuccess,
+            baseFromCommitted: true,
+            _clampAttempt: _clampAttempt + 1,
+            _ignorePending: true,
+            _clearUnverifiedOnCommit,
+          });
+        }
+        if (eff.page > 1 && _clampAttempt === MAX_PAGE_CLAMP_ATTEMPTS) {
+          return _reloadWithOutcome({
+            nextState: { ...eff, page: 1 },
+            clearOnSuccess: shouldClearOnSuccess,
+            baseFromCommitted: true,
+            _clampAttempt: _clampAttempt + 1,
+            _ignorePending: true,
+            _clearUnverifiedOnCommit,
+          });
+        }
       }
 
-      syncTabButtons();
-      renderModelBar();
-      renderTable();
+      // Authoritative reconciliation for guarded rows on NM refresh (P1-R22-04 / P1-R26-01):
+      // Path A ('applied'): verify guarded rollback/retry/revoke rows directly against GET /ads-auth/proposals/ledger
+      // using the same strict proof helpers as proposal-workbench, and ALWAYS re-read live sharedCoord guard metadata
+      // AFTER awaiting ledger responses so concurrent PW/NM anchor updates can never be bypassed or missed!
+      const pendingAppliedReleases = { applied: [], retry: [], rbUpdates: [] };
+      if (eff.tab === 'applied' && nextData.items.length > 0) {
+        const appliedCheckTargets = new Map(); // proposalId -> { item, appRef, retRef }
+        for (const it of nextData.items) {
+          const pid = it?.proposalId;
+          if (!pid) continue;
+          const ck = makeCoordKey(storeId, cc, pid);
+          const hasApp = hasCoordGuard(sharedCoord, ck, 'applied');
+          const hasRet = hasCoordGuard(sharedCoord, ck, 'retry');
+          const aMeta = hasApp ? sharedCoord.appliedGuardMeta.get(ck) : null;
+          const rMeta = hasRet ? sharedCoord.retryGuardMeta.get(ck) : null;
+          const revokeFloorMs = Math.max(
+            aMeta?.originVersion?.adoptedMs ?? -1,
+            aMeta?.originVersion?.decidedMs ?? -1,
+            aMeta?.originVersion?.updatedMs ?? -1,
+          );
+          const canCheckApp = Boolean(
+            aMeta
+            && getStartCoordSeq >= (aMeta.guardSeq ?? aMeta.seq ?? 0)
+            && (
+              aMeta.action === 'rollback'
+              || (
+                aMeta.action === 'revoke'
+                && aMeta.confirmed === true
+                && revokeFloorMs >= 0
+                && parseIsoMs(it.adoptedAt) != null
+                && parseIsoMs(it.adoptedAt) > revokeFloorMs
+              )
+            )
+          );
+          const canCheckRet = Boolean(rMeta && getStartCoordSeq >= (rMeta.guardSeq ?? rMeta.seq ?? 0));
+          if (canCheckApp || canCheckRet) {
+            appliedCheckTargets.set(pid, {
+              item: it,
+              appRef: canCheckApp ? { seq: aMeta.seq, guardSeq: aMeta.guardSeq, action: aMeta.action } : null,
+              retRef: canCheckRet ? { seq: rMeta.seq, guardSeq: rMeta.guardSeq } : null,
+            });
+          }
+        }
+        if (appliedCheckTargets.size > 0) {
+          const statusPriority = [];
+          const pushSt = st => { if (LEDGER_VALID_STATUSES.has(st) && !statusPriority.includes(st)) statusPriority.push(st); };
+          for (const { item } of appliedCheckTargets.values()) {
+            if (typeof item.proposalStatus === 'string') pushSt(item.proposalStatus);
+            if (typeof item.execStatus === 'string') pushSt(item.execStatus);
+          }
+          for (const st of ['failed', 'applied', 'executed', 'approved', 'adopted_manual', 'rolling_back']) pushSt(st);
+          const remainingIds = new Set(appliedCheckTargets.keys());
+          const matchedLedgerById = new Map();
+          const LEDGER_RECON_PAGE_SIZE = 200;
+          const MAX_RECON_PAGES = 20;
+          let reconValid = true;
+          try {
+            for (const stName of statusPriority) {
+              if (remainingIds.size === 0 || !reconValid) break;
+              let ledPage = 1;
+              let maxLedPages = 1;
+              while (ledPage <= maxLedPages && ledPage <= MAX_RECON_PAGES && remainingIds.size > 0) {
+                const ledQs = new URLSearchParams({
+                  storeId,
+                  countryCode: cc,
+                  status: stName,
+                  page: String(ledPage),
+                  pageSize: String(LEDGER_RECON_PAGE_SIZE),
+                });
+                const rawLed = await call(`/ads-auth/proposals/ledger?${ledQs.toString()}`);
+                if (reqSeq !== loadSeq || !isViewActiveForContext(startCtxKey)) return 'superseded';
+                if (!validatePreRollbackLedgerPage(rawLed, {
+                  reqStoreId: storeId,
+                  reqCountryCode: cc,
+                  reqPage: ledPage,
+                  reqPageSize: LEDGER_RECON_PAGE_SIZE,
+                  reqStatus: stName,
+                })) {
+                  reconValid = false;
+                  break;
+                }
+                for (const lr of rawLed.items) {
+                  if (!remainingIds.has(lr.id)) continue;
+                  if (lr.proposalType === 'negative_keyword') {
+                    matchedLedgerById.set(lr.id, lr);
+                    remainingIds.delete(lr.id);
+                  }
+                }
+                maxLedPages = Math.max(1, Math.ceil(rawLed.total / LEDGER_RECON_PAGE_SIZE));
+                if (rawLed.items.length === 0) break;
+                ledPage += 1;
+              }
+            }
+          } catch {
+            reconValid = false;
+          }
+          if (reqSeq !== loadSeq || !isViewActiveForContext(startCtxKey)) return 'superseded';
+          const postReconCtxVer = sharedCoord.ctxVersion?.get(`${storeId}|${cc}`) || 0;
+          if (reconValid && getStartCoordSeq >= postReconCtxVer) {
+            for (const [pid, { item, appRef, retRef }] of appliedCheckTargets.entries()) {
+              const lr = matchedLedgerById.get(pid);
+              if (!lr) continue;
+              const ck = makeCoordKey(storeId, cc, pid);
+              if (retRef && hasCoordGuard(sharedCoord, ck, 'retry')) {
+                const liveRMeta = sharedCoord.retryGuardMeta.get(ck) || null;
+                if (
+                  liveRMeta
+                  && liveRMeta.seq === retRef.seq
+                  && liveRMeta.guardSeq === retRef.guardSeq
+                  && getStartCoordSeq >= (liveRMeta.guardSeq ?? liveRMeta.seq ?? 0)
+                  && ((nmHasConsistentLedgerMeta(liveRMeta, lr) && lr.status !== 'failed') || nmHasNewPostActionFailure(liveRMeta, lr))
+                ) {
+                  pendingAppliedReleases.retry.push({ pid, seq: liveRMeta.seq, guardSeq: liveRMeta.guardSeq, row: lr });
+                }
+              }
+              if (appRef && hasCoordGuard(sharedCoord, ck, 'applied')) {
+                const liveAMeta = sharedCoord.appliedGuardMeta.get(ck) || null;
+                if (
+                  liveAMeta
+                  && liveAMeta.seq === appRef.seq
+                  && liveAMeta.guardSeq === appRef.guardSeq
+                  && liveAMeta.action === appRef.action
+                  && getStartCoordSeq >= (liveAMeta.guardSeq ?? liveAMeta.seq ?? 0)
+                ) {
+                  if (liveAMeta.action === 'rollback') {
+                    if (nmIsValidRollingBackObservation(liveAMeta, lr)) {
+                      pendingAppliedReleases.rbUpdates.push({
+                        key: ck,
+                        seq: liveAMeta.seq,
+                        guardSeq: liveAMeta.guardSeq,
+                        row: lr,
+                        version: extractLedgerRowVersion(lr),
+                      });
+                    } else if (nmHasNewPostActionFailure(liveAMeta, lr) || nmHasPostRollbackRetryCycle(liveAMeta, lr)) {
+                      pendingAppliedReleases.applied.push({
+                        pid,
+                        seq: liveAMeta.seq,
+                        guardSeq: liveAMeta.guardSeq,
+                        action: liveAMeta.action,
+                        row: lr,
+                      });
+                    }
+                  } else if (liveAMeta.action === 'revoke' && liveAMeta.confirmed === true) {
+                    const liveRevokeFloorMs = Math.max(
+                      liveAMeta.originVersion?.adoptedMs ?? -1,
+                      liveAMeta.originVersion?.decidedMs ?? -1,
+                      liveAMeta.originVersion?.updatedMs ?? -1,
+                    );
+                    if (
+                      liveRevokeFloorMs >= 0
+                      && parseIsoMs(item.adoptedAt) != null
+                      && parseIsoMs(item.adoptedAt) > liveRevokeFloorMs
+                      && nmHasConfirmedReAdoptAfterRevoke(liveAMeta, lr)
+                    ) {
+                      pendingAppliedReleases.applied.push({
+                        pid,
+                        seq: liveAMeta.seq,
+                        guardSeq: liveAMeta.guardSeq,
+                        action: liveAMeta.action,
+                        row: lr,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const prevSnap = snapshotBusinessState();
+      const tabChanged = eff.tab !== tab;
+      const qChanged = eff.q !== q;
+      const finalPage = nextTotal === 0 ? 1 : Math.min(eff.page, maxPages);
+      let staleSubmittedEchoCount = 0;
+      try {
+        applyCommittedState({ ...eff, page: finalPage });
+        pendingState = null;
+        pendingNavInFlight = false;
+        pendingClearOnSuccess = false;
+        pendingDiscardConfirmed = false;
+        if (eff.tab === 'applied') {
+          for (const [rid, reqVer] of [...staleAppliedUntilSeq.entries()]) {
+            if (getStartCoordSeq >= reqVer) staleAppliedUntilSeq.delete(rid);
+          }
+          for (const upd of pendingAppliedReleases.rbUpdates) {
+            if (!hasCoordGuard(sharedCoord, upd.key, 'applied')) continue;
+            const curMeta = sharedCoord.appliedGuardMeta.get(upd.key);
+            if (
+              curMeta
+              && curMeta.seq === upd.seq
+              && curMeta.guardSeq === upd.guardSeq
+              && curMeta.action === 'rollback'
+              && getStartCoordSeq >= (curMeta.guardSeq ?? curMeta.seq ?? 0)
+              && nmIsValidRollingBackObservation(curMeta, upd.row)
+            ) {
+              const prevRbUpdated = curMeta.rollingBackVersion?.updatedMs ?? null;
+              if (prevRbUpdated == null || (upd.version?.updatedMs != null && upd.version.updatedMs >= prevRbUpdated)) {
+                sharedCoord.appliedGuardMeta.set(upd.key, {
+                  ...curMeta,
+                  confirmed: true,
+                  observedRollingBack: true,
+                  rollingBackVersion: { ...upd.version },
+                });
+              }
+            }
+          }
+          const releasedApp = [];
+          const releasedRet = [];
+          for (const rel of pendingAppliedReleases.applied) {
+            const ck = makeCoordKey(storeId, cc, rel.pid);
+            if (!hasCoordGuard(sharedCoord, ck, 'applied')) continue;
+            const curMeta = sharedCoord.appliedGuardMeta.get(ck);
+            if (
+              !curMeta
+              || curMeta.seq !== rel.seq
+              || curMeta.guardSeq !== rel.guardSeq
+              || curMeta.action !== rel.action
+              || getStartCoordSeq < (curMeta.guardSeq ?? curMeta.seq ?? 0)
+            ) {
+              continue;
+            }
+            const stillProven = curMeta.action === 'rollback'
+              ? (nmHasNewPostActionFailure(curMeta, rel.row) || nmHasPostRollbackRetryCycle(curMeta, rel.row))
+              : nmHasConfirmedReAdoptAfterRevoke(curMeta, rel.row);
+            if (stillProven) {
+              releaseCoordGuard(sharedCoord, ck, 'applied');
+              releasedApp.push(rel.pid);
+            }
+          }
+          for (const rel of pendingAppliedReleases.retry) {
+            const ck = makeCoordKey(storeId, cc, rel.pid);
+            if (!hasCoordGuard(sharedCoord, ck, 'retry')) continue;
+            const curMeta = sharedCoord.retryGuardMeta.get(ck);
+            if (
+              !curMeta
+              || curMeta.seq !== rel.seq
+              || curMeta.guardSeq !== rel.guardSeq
+              || getStartCoordSeq < (curMeta.guardSeq ?? curMeta.seq ?? 0)
+            ) {
+              continue;
+            }
+            if ((nmHasConsistentLedgerMeta(curMeta, rel.row) && rel.row.status !== 'failed') || nmHasNewPostActionFailure(curMeta, rel.row)) {
+              releaseCoordGuard(sharedCoord, ck, 'retry');
+              releasedRet.push(rel.pid);
+            }
+          }
+          const releasedAll = [...new Set([...releasedApp, ...releasedRet])];
+          if (releasedAll.length > 0) {
+            const ctxVer = bumpCoordCtxVersion(sharedCoord, storeId, cc);
+            emitGuardSyncToBus(storeId, cc, {
+              invalidateStalePwGet: true,
+              releasedPwLedgerIds: releasedAll,
+              releasedAppliedIds: releasedApp,
+              releasedRetryIds: releasedRet,
+              releasedLedgerIds: releasedAll,
+              ctxVersion: ctxVer,
+            });
+          }
+        } else if (eff.tab === 'suggested' || eff.tab === 'ignored') {
+          // Path B (P1-R22-04 / P1-R23-02): Release cross-window restored / revoked / re-ignored tab guards ONLY when
+          // the confirmed authoritative row carries strictly advanced timestamps & matching lifecycle fields.
+          const releasedIgnoredIds = [];
+          for (const it of nextData.items) {
+            if (!it?.id) continue;
+            const ck = makeCoordKey(storeId, cc, it.id);
+            if (!hasCoordGuard(sharedCoord, ck, eff.tab)) continue;
+            const tMeta = sharedCoord.tabGuardMeta?.get(`${ck}|${eff.tab}`) || null;
+            if (nmCanReleaseCrossWindowTabGuard(tMeta, it, eff.tab, getStartCoordSeq)) {
+              releaseCoordGuard(sharedCoord, ck, eff.tab);
+              if (eff.tab === 'ignored') releasedIgnoredIds.push(it.id);
+            }
+          }
+          if (releasedIgnoredIds.length > 0) {
+            const ctxVer = bumpCoordCtxVersion(sharedCoord, storeId, cc);
+            emitGuardSyncToBus(storeId, cc, {
+              invalidateStalePwGet: true,
+              releasedPwIgnoredIds: releasedIgnoredIds,
+              ctxVersion: ctxVer,
+            });
+          }
+        }
+
+        // Check if any still-guarded ID from eff.tab is echoed back by a lagging response.
+        // Guards without authoritative version advancement proof are NEVER guessed away on GET.
+        const rawPresentKeys = new Set(
+          nextData.items.map(it => (eff.tab === 'applied' ? it.proposalId : it.id)).filter(Boolean),
+        );
+        for (const gid of rawPresentKeys) {
+          if (isIdSubmittedInTab(gid, eff.tab)) {
+            staleSubmittedEchoCount += 1;
+          }
+        }
+        const effectiveItems = staleSubmittedEchoCount > 0
+          ? nextData.items.filter(it => !isRowSubmittedInTab(it, eff.tab))
+          : nextData.items;
+        // Keep server's true nextTotal so multi-page pagination (e.g. 51 items -> page 2) remains reachable!
+        const effectiveData = staleSubmittedEchoCount > 0
+          ? { ...nextData, total: nextTotal, items: effectiveItems }
+          : nextData;
+
+        if (shouldClearOnSuccess) {
+          clearSelectionAndEdits();
+        } else {
+          const presentIds = new Set(effectiveItems.map(it => it.id));
+          for (const id of [...selectedIds]) if (!presentIds.has(id)) selectedIds.delete(id);
+          reconcileEditsWithFreshItems(effectiveItems);
+          for (const id of [...editsById.keys()]) {
+            if (isIdSubmittedInTab(id, eff.tab)) editsById.delete(id);
+          }
+          for (const id of [...expandedIds]) {
+            if (isIdSubmittedInTab(id, eff.tab)) expandedIds.delete(id);
+          }
+        }
+        data = effectiveData;
+
+        renderCountsAndExecPill(data);
+
+        if (tabChanged) renderFilters();
+        else syncFilterDom({ forceQ: Boolean(searchDraft == null && (qChanged || (nextState && Object.hasOwn(nextState, 'q')))) });
+        syncTabButtons();
+        renderModelBar();
+        staleDomLocked = false;
+        recalcSyncLocked = false;
+        renderTable();
+        if (_clearUnverifiedOnCommit && staleSubmittedEchoCount === 0) {
+          setUnverifiedFlash('');
+        }
+        if (staleSubmittedEchoCount > 0) {
+          showFlash('部分已提交记录尚未完成服务端状态同步，已自动暂隐并锁定防重复提交，请稍后点击「刷新」。', { syncWarning: true });
+        } else if (flashIsSyncWarning) {
+          showFlash('');
+        }
+      } catch (renderErr) {
+        restoreBusinessState(prevSnap);
+        try {
+          renderCountsAndExecPill(data);
+          if (tabChanged) renderFilters();
+          else syncFilterDom({ forceQ: searchDraft == null });
+          syncTabButtons();
+          renderModelBar();
+          renderTable();
+        } catch {
+          staleDomLocked = true;
+        }
+        throw renderErr;
+      }
+      return 'committed';
     } catch (e) {
-      if (reqSeq !== loadSeq) return;
+      if (reqSeq !== loadSeq) return 'superseded';
+      pendingState = null;
+      pendingNavInFlight = false;
+      pendingClearOnSuccess = false;
+      pendingDiscardConfirmed = false;
+      if (recalcSyncLocked) {
+        showFlash('列表刷新失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。', { syncWarning: true });
+      }
+      syncFilterDom({ forceQ: searchDraft == null });
+      syncTabButtons();
+      renderPager();
+      syncBusyUi();
       onError(e);
+      return 'failed';
     }
+  }
+
+  async function reload(opts = {}) {
+    if (busy) return true;
+    const outcome = await _reloadWithOutcome(opts);
+    return outcome !== 'failed';
   }
 
   for (const btn of root.querySelectorAll('[data-nm-tab]')) {
     btn.addEventListener('click', () => {
+      if (busy) return;
       const nextTab = btn.dataset.nmTab;
-      if (nextTab === tab) return;
-      if (!clearSelectionAndEdits({ confirmIfDirty: true })) return;
-      tab = nextTab;
-      if (tab !== 'applied' && selectedModel === '__unattributed__') {
-        selectedModel = '';
-        selectedModelLabel = '';
-      }
-      page = 1;
-      sortBy = tab === 'applied' ? 'adoptedAt' : 'cost';
-      sortDir = 'desc';
-      renderFilters();
-      syncTabButtons();
-      reload();
+      const cur = getActiveState();
+      if (nextTab === cur.tab) return;
+      if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+      const searchPatch = consumePendingSearchPatch();
+      const dropUnattr = nextTab !== 'applied' && cur.selectedModel === '__unattributed__';
+      reload({
+        nextState: {
+          ...(searchPatch || {}),
+          tab: nextTab,
+          selectedModel: dropUnattr ? '' : cur.selectedModel,
+          selectedModelLabel: dropUnattr ? '' : cur.selectedModelLabel,
+          page: 1,
+          sortBy: nextTab === 'applied' ? 'adoptedAt' : 'cost',
+          sortDir: 'desc',
+        },
+        clearOnSuccess: true,
+      });
     });
   }
-  el('refresh').addEventListener('click', () => reload());
+  el('refresh').addEventListener('click', () => {
+    if (busy) return;
+    const pendingSearch = peekPendingSearchPatch();
+    if (pendingSearch && !pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+      return;
+    }
+    const searchPatch = consumePendingSearchPatch();
+    if (pendingState || searchPatch) {
+      reload({
+        nextState: { ...(pendingState || {}), ...(searchPatch || {}), ...(searchPatch ? { page: 1 } : {}) },
+        clearOnSuccess: pendingClearOnSuccess || Boolean(searchPatch),
+        _clearUnverifiedOnCommit: true,
+      });
+      return;
+    }
+    reload({ _clearUnverifiedOnCommit: true });
+  });
   el('recalc').addEventListener('click', async () => {
     const storeId = getStoreId();
     const cc = getCountryCode();
-    if (!storeId || busy) return;
+    if (!storeId || busy || pendingNavInFlight) return;
+    const startCtxKey = currentContextKey();
+    let recalcSucceeded = false;
+    let recalcSynced = false;
+    let recalcWasSkipped = false;
+    let recalcSuccessFlash = '';
     const recalcBtn = el('recalc');
     const refreshBtn = el('refresh');
+    loadSeq += 1;
+    pendingState = null;
+    pendingNavInFlight = false;
+    pendingClearOnSuccess = false;
+    pendingDiscardConfirmed = false;
     busy = true;
+    syncBusyUi();
     if (recalcBtn) { recalcBtn.disabled = true; recalcBtn.textContent = '重算中…'; }
     if (refreshBtn) refreshBtn.disabled = true;
     showFlash('正在按当前最新阈值与知识库重算本站否词建议，请稍候…');
+    let recalcResultKind = 'pending'; // 'ok' | 'skipped' | 'bad' | 'uncertain_2xx'
     try {
       const res = await call('/ads-auth/proposals/negatives/generate', {
         method: 'POST',
         body: { storeId, countryCode: cc, force: true },
       });
-      await reload();
-      if (res?.skipped) {
-        showFlash('本站否词建议正在后台计算中，已刷新当前列表，请稍候再点「刷新」查看。');
+      if (!isViewActiveForContext(startCtxKey)) return;
+      loadSeq += 1;
+      recalcSucceeded = true;
+      recalcSyncLocked = true;
+      syncBusyUi();
+      const parsedRecalc = parseRecalcReceipt(res, storeId, cc);
+      recalcResultKind = parsedRecalc.kind;
+      recalcWasSkipped = parsedRecalc.kind === 'skipped';
+      if (parsedRecalc.kind === 'bad') {
+        setUnverifiedFlash('重算已收到响应但回执异常，结果尚未确认，请核实最新列表数据。');
+        recalcSuccessFlash = '已刷新同步最新列表（列表已解锁），请核实重算结果。';
+      } else if (parsedRecalc.kind === 'skipped') {
+        setUnverifiedFlash('本站否词建议正在后台计算中，列表数据可能继续更新；提交时仅按当前已展示并确认的范围生效，建议稍后点击「刷新」核实。');
+        recalcSuccessFlash = '本站否词建议正在后台计算中，已刷新当前列表，请稍候再点「刷新」查看。';
+      } else if (parsedRecalc.partialStale) {
+        const staleList = parsedRecalc.staleKbAsins.length
+          ? `（跳过：${parsedRecalc.staleKbAsins.join('、')}）`
+          : '';
+        recalcSuccessFlash = `⚠️ 部分完成：计算期间部分知识库或阈值已更新，已安全跳过过期写入${staleList}（已处理新增 ${parsedRecalc.ins} 条、更新 ${parsedRecalc.upd} 条、清理 ${parsedRecalc.cln} 条），请再点一次「按最新阈值重算」补齐。`;
       } else {
-        const ins = Number(res?.insertedCount ?? res?.inserted ?? 0);
-        const upd = Number(res?.updatedCount ?? res?.updated ?? 0);
-        const cln = Number(res?.cleanedCount ?? res?.cleaned ?? 0);
-        if (res?.status === 'partial_stale') {
-          const staleList = Array.isArray(res?.staleKbAsins) && res.staleKbAsins.length
-            ? `（跳过：${res.staleKbAsins.join('、')}）`
-            : '';
-          showFlash(`⚠️ 部分完成：计算期间部分知识库或阈值已更新，已安全跳过过期写入${staleList}（已处理新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条），请再点一次「按最新阈值重算」补齐。`);
-        } else {
-          showFlash(`已按最新阈值重算本站否词建议（新增 ${ins} 条、更新 ${upd} 条、清理 ${cln} 条）。`);
+        recalcSuccessFlash = `已按最新阈值重算本站否词建议（新增 ${parsedRecalc.ins} 条、更新 ${parsedRecalc.upd} 条、清理 ${parsedRecalc.cln} 条）。`;
+      }
+      if (!deferredOpenTab) {
+        const outcome = await _reloadWithOutcome({ _ignorePending: true });
+        if (outcome === 'committed') {
+          recalcSynced = true;
+          if (isViewActiveForContext(startCtxKey)) {
+            showFlash(recalcSuccessFlash, { syncWarning: parsedRecalc.kind === 'bad' });
+          }
+        } else if (outcome === 'failed' && isViewActiveForContext(startCtxKey)) {
+          showFlash(parsedRecalc.kind === 'bad'
+            ? '列表刷新失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'
+            : (recalcWasSkipped
+              ? '本站否词建议正在后台计算中，但列表刷新失败，请点击「刷新」同步最新数据。'
+              : '重算已完成，但列表刷新失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'), { syncWarning: true });
         }
+      } else {
+        showFlash(parsedRecalc.kind === 'bad'
+          ? '重算回执异常，正在切换目标视图并刷新列表…'
+          : (recalcWasSkipped
+            ? '本站否词建议正在后台计算中，正在切换目标视图并刷新列表…'
+            : '重算响应已收到，正在切换目标视图并刷新列表…'), { syncWarning: true });
       }
     } catch (e) {
-      showFlash(`重算否词建议失败：${e?.message || e?.code || '请稍后重试'}`);
-      onError(e);
+      const isUncertain2xx = Number(e?.status) >= 200 && Number(e?.status) < 300
+        && (e?.code === 'INVALID_JSON' || e?.afterHttpResponse === true || e?.isNetworkError === true);
+      const isServer5xx = Number(e?.status) >= 500;
+      const isUncertainNetwork = !isUncertain2xx
+        && !isServer5xx
+        && e?.code !== 'CONTEXT_CHANGED'
+        && e?.beforeSend !== true
+        && (e?.isNetworkError === true || e?.name === 'TimeoutError');
+      if (isUncertain2xx && isViewActiveForContext(startCtxKey)) {
+        loadSeq += 1;
+        recalcSucceeded = true;
+        recalcSyncLocked = true;
+        recalcResultKind = 'uncertain_2xx';
+        recalcSuccessFlash = '已刷新同步最新列表（列表已解锁），请核实重算结果。';
+        setUnverifiedFlash('重算已收到成功响应但回执读取失败，结果尚未确认，请核实最新列表数据。');
+        showFlash('已锁定旧列表防误提交，请点击「刷新」同步最新数据。', { syncWarning: true });
+        syncBusyUi();
+        onError(e);
+      } else if (isServer5xx && isViewActiveForContext(startCtxKey)) {
+        loadSeq += 1;
+        recalcSucceeded = true;
+        recalcSyncLocked = true;
+        recalcResultKind = 'server_5xx';
+        recalcSuccessFlash = '已刷新同步最新列表（列表已解锁），请核实部分重算后的最新数据。';
+        setUnverifiedFlash('重算过程中发生服务端异常，部分产品数据可能已更新，结果尚未确认，请核实最新列表数据。');
+        showFlash('已锁定旧列表防误提交，请点击「刷新」同步最新数据。', { syncWarning: true });
+        syncBusyUi();
+        onError(e);
+      } else if (isUncertainNetwork && isViewActiveForContext(startCtxKey)) {
+        loadSeq += 1;
+        recalcSucceeded = true;
+        recalcSyncLocked = true;
+        recalcResultKind = 'uncertain_network';
+        recalcSuccessFlash = '已刷新同步最新列表（列表已解锁），后台重算可能仍在进行，请核实最新列表数据。';
+        setUnverifiedFlash('重算请求超时或连接中断，后台可能仍在计算中，结果尚未确认，请稍后点击「刷新」核实最新列表数据。');
+        showFlash('已锁定旧列表防误提交，请点击「刷新」同步最新数据。', { syncWarning: true });
+        syncBusyUi();
+        onError(e);
+      } else if (isViewActiveForContext(startCtxKey)) {
+        showFlash(`重算否词建议失败：${e?.message || e?.code || '请稍后重试'}`);
+        onError(e);
+      }
     } finally {
       busy = false;
       if (recalcBtn) { recalcBtn.disabled = false; recalcBtn.textContent = '按最新阈值重算'; }
       if (refreshBtn) refreshBtn.disabled = false;
+      syncBusyUi();
+      if (deferredOpenTab && isViewActiveForContext(startCtxKey)) {
+        const pendingJump = deferredOpenTab;
+        deferredOpenTab = null;
+        const jumpOutcome = await openTabImpl(pendingJump.nextTab, pendingJump.opts, { detailed: true });
+        if (recalcSucceeded && !recalcSynced && isViewActiveForContext(startCtxKey)) {
+          const isUnverifiedRecalc = recalcResultKind === 'bad' || recalcResultKind === 'uncertain_2xx' || recalcResultKind === 'uncertain_network' || recalcResultKind === 'server_5xx';
+          if (jumpOutcome === 'committed') {
+            recalcSynced = true;
+            showFlash(recalcSuccessFlash, { syncWarning: isUnverifiedRecalc });
+          } else if (jumpOutcome === 'canceled') {
+            recalcSyncLocked = true;
+            syncBusyUi();
+            const outcome = await _reloadWithOutcome({ _ignorePending: true });
+            if (outcome === 'committed') {
+              recalcSynced = true;
+              if (isViewActiveForContext(startCtxKey)) showFlash(recalcSuccessFlash, { syncWarning: isUnverifiedRecalc });
+            } else if (outcome === 'failed' && isViewActiveForContext(startCtxKey)) {
+              showFlash(isUnverifiedRecalc
+                ? '列表刷新失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'
+                : (recalcWasSkipped
+                  ? '本站否词建议正在后台计算中，但列表刷新失败，请点击「刷新」同步最新数据。'
+                  : '重算已完成，但列表刷新失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'), { syncWarning: true });
+            }
+          } else if (jumpOutcome === 'failed') {
+            recalcSyncLocked = true;
+            syncBusyUi();
+            showFlash(isUnverifiedRecalc
+              ? '目标视图加载失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'
+              : (recalcWasSkipped
+                ? '本站否词建议正在后台计算中，但目标视图加载失败，请点击「刷新」同步最新数据。'
+                : '重算已完成，但目标视图加载失败，已锁定旧列表防误提交，请点击「刷新」同步最新数据。'), { syncWarning: true });
+          }
+        }
+      } else if (!isViewActiveForContext(startCtxKey)) {
+        deferredOpenTab = null;
+      } else {
+        flushDeferredSearchDraft(startCtxKey);
+      }
     }
   });
-  el('batch-clear').addEventListener('click', () => { selectedIds.clear(); updateBatchBar(); renderTable(); });
-  el('batch-ignore').addEventListener('click', () => submitAction('ignore', [...selectedIds]));
+  el('batch-clear').addEventListener('click', () => {
+    if (isWriteLocked()) return;
+    selectedIds.clear();
+    updateBatchBar();
+    renderTable({ preserveScroll: true });
+  });
+  el('batch-ignore').addEventListener('click', () => {
+    if (isWriteLocked()) return;
+    submitAction('ignore', [...selectedIds]);
+  });
   el('batch-adopt').addEventListener('click', () => {
+    if (isWriteLocked()) return;
     const ids = [...selectedIds];
     const itemsById = new Map((data?.items || []).map(x => [x.id, x]));
     const rows = ids.map(id => itemsById.get(id)).filter(Boolean);
     prepareAndSubmitAdopt(rows);
   });
 
+  async function openTabImpl(nextTab, opts = {}, { detailed = false } = {}) {
+    if (!['suggested', 'applied', 'ignored'].includes(nextTab)) {
+      if (busy) return detailed ? 'superseded' : true;
+      const outcome = await _reloadWithOutcome();
+      return detailed ? outcome : (outcome !== 'failed');
+    }
+    if (busy) {
+      deferredOpenTab = {
+        nextTab,
+        opts: opts && typeof opts === 'object' ? { ...opts } : {},
+      };
+      if (!pendingUnverifiedFlash) {
+        showFlash('当前操作提交中，完成后将自动切换至目标视图…');
+      }
+      return detailed ? 'queued' : true;
+    }
+    if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+      return detailed ? 'canceled' : true;
+    }
+    clearSearchDraft();
+    const cur = getCommittedState();
+    const activePageSize = getActiveState().pageSize;
+    const nextState = {
+      tab: nextTab,
+      page: 1,
+      pageSize: activePageSize,
+      sortBy: nextTab === 'applied' ? 'adoptedAt' : 'cost',
+      sortDir: 'desc',
+    };
+    if (opts && typeof opts === 'object' && Object.hasOwn(opts, 'relevance')) {
+      nextState.relevance = String(opts.relevance || '');
+      nextState.selectedModel = '';
+      nextState.selectedModelLabel = '';
+      nextState.selectedAsin = '';
+      nextState.candidateType = '';
+      nextState.urgency = '';
+      nextState.q = '';
+    } else {
+      nextState.relevance = '';
+      if (nextTab !== 'applied' && cur.selectedModel === '__unattributed__') {
+        nextState.selectedModel = '';
+        nextState.selectedModelLabel = '';
+      }
+    }
+    const outcome = await _reloadWithOutcome({ nextState, clearOnSuccess: true, baseFromCommitted: true, _ignorePending: true });
+    return detailed ? outcome : (outcome !== 'failed');
+  }
+
+  function notifyExternalAction(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (handledExternalEvents.has(ev)) return;
+    if (typeof root?.isConnected === 'boolean' && !root.isConnected) return;
+    const curStore = getStoreId();
+    const curCc = getCountryCode();
+    if (!curStore || ev.storeId !== curStore || ev.countryCode !== curCc) return;
+    if (ev.guardOnly) {
+      handledExternalEvents.add(ev);
+      if (ev.invalidateStaleGet) {
+        const reqVer = typeof ev.ctxVersion === 'number' ? ev.ctxVersion : sharedCoord.seq;
+        const releasedList = Array.isArray(ev.releasedLedgerIds)
+          ? ev.releasedLedgerIds
+          : (Array.isArray(ev.releasedRetryIds) ? ev.releasedRetryIds : []);
+        for (const rid of releasedList) {
+          if (typeof rid === 'string' && rid) {
+            staleAppliedUntilSeq.set(rid, Math.max(staleAppliedUntilSeq.get(rid) || 0, reqVer));
+          }
+        }
+      }
+      syncBusyUi();
+      return;
+    }
+    if (ev.action !== 'revoke' && ev.action !== 'restore' && ev.action !== 'rollback') return;
+    if (!Array.isArray(ev.ids) || !ev.ids.length) return;
+    handledExternalEvents.add(ev);
+    const coord = getProposalActionCoordinator();
+    const evSeq = typeof ev.opSeq === 'number' ? ev.opSeq : ++coord.seq;
+    const sourceTab = ev.action === 'restore' ? 'ignored' : 'applied';
+    const freshIds = [];
+    for (const id of ev.ids) {
+      if (typeof id !== 'string' || !id.trim()) continue;
+      const ck = makeCoordKey(curStore, curCc, id);
+      const prevSeq = coord.latestApplied.get(ck) || 0;
+      if (evSeq >= prevSeq) {
+        coord.latestApplied.set(ck, evSeq);
+        freshIds.push(id);
+      }
+    }
+    if (!freshIds.length) return;
+    applyConfirmedTransitionGuards(freshIds, ev.action, sourceTab, curStore, curCc);
+    syncBusyUi();
+  }
+
+  const externalBusListener = ev => {
+    if (typeof root?.isConnected === 'boolean' && !root.isConnected) {
+      getProposalActionBus().delete(externalBusListener);
+      return;
+    }
+    notifyExternalAction(ev);
+  };
+  getProposalActionBus().add(externalBusListener);
+
   renderFilters();
   syncTabButtons();
 
   return {
     reload,
+    notifyExternalAction,
     resetForStore() {
+      clearSearchDraft({ resetInput: true });
+      deferredOpenTab = null;
+      staleDomLocked = false;
+      recalcSyncLocked = false;
+      staleAppliedUntilSeq.clear();
+      setUnverifiedFlash('');
+      clearCoordContext(sharedCoord, lastCtxStore, lastCtxCountry);
+      const curS = getStoreId();
+      const curC = getCountryCode();
+      if (curS) clearCoordContext(sharedCoord, curS, curC);
+      lastCtxStore = '';
+      lastCtxCountry = '';
+      coordViewRec.lastCtx = '';
+      loadSeq += 1;
+      pendingState = null;
+      pendingNavInFlight = false;
+      pendingClearOnSuccess = false;
+      pendingDiscardConfirmed = false;
       data = null;
       page = 1;
       selectedModel = '';
@@ -1631,34 +4345,10 @@ export function mountNegativeManager(root, {
       clearSelectionAndEdits();
       showFlash('');
       renderModelBar();
+      renderPager();
     },
     openTab(nextTab, opts = {}) {
-      if (['suggested', 'applied', 'ignored'].includes(nextTab)) {
-        clearSelectionAndEdits();
-        tab = nextTab;
-        if (opts && typeof opts === 'object' && Object.hasOwn(opts, 'relevance')) {
-          relevance = String(opts.relevance || '');
-          selectedModel = '';
-          selectedModelLabel = '';
-          selectedAsin = '';
-          candidateType = '';
-          urgency = '';
-          q = '';
-          renderModelBar();
-        } else {
-          relevance = '';
-          if (tab !== 'applied' && selectedModel === '__unattributed__') {
-            selectedModel = '';
-            selectedModelLabel = '';
-          }
-        }
-        page = 1;
-        sortBy = tab === 'applied' ? 'adoptedAt' : 'cost';
-        sortDir = 'desc';
-        renderFilters();
-        syncTabButtons();
-      }
-      return reload();
+      return openTabImpl(nextTab, opts);
     },
   };
 }

@@ -299,7 +299,7 @@ function buildTrendSvg(dailyTrend, curCtx = null) {
   wrap.append(svg);
   const legend = document.createElement('div');
   legend.className = 'cd-chart-legend';
-  legend.innerHTML = `<span><i class="cd-dot-cost"></i>每日花费（${curCode}，左轴）</span><span><i class="cd-dot-order"></i>7天订单（单，右轴）</span>`;
+  legend.innerHTML = `<span><i class="cd-dot-cost"></i>每日花费（${curCode}，左轴）</span><span><i class="cd-dot-order"></i>订单（单，右轴）</span>`;
   wrap.append(legend);
   return wrap;
 }
@@ -563,8 +563,8 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
     const curLabel = curCtx?.code || '—';
     const cards = [
       { label: `花费 ${curLabel}`, value: moneyFmt(metrics.cost, curCtx), prev: `上期 ${moneyFmt(prev.cost, curCtx)}`, delta: delta.cost, lowerIsBetter: true },
-      { label: `7天销售额 ${curLabel}`, value: moneyFmt(metrics.sales7d, curCtx), prev: `上期 ${moneyFmt(prev.sales7d, curCtx)}`, delta: delta.sales7d, lowerIsBetter: false },
-      { label: '7天订单', value: intFmt(metrics.purchases7d), prev: `上期 ${intFmt(prev.purchases7d)}`, delta: delta.purchases7d, lowerIsBetter: false },
+      { label: `销售额 ${curLabel}`, value: moneyFmt(metrics.sales7d, curCtx), prev: `上期 ${moneyFmt(prev.sales7d, curCtx)}`, delta: delta.sales7d, lowerIsBetter: false },
+      { label: '订单', value: intFmt(metrics.purchases7d), prev: `上期 ${intFmt(prev.purchases7d)}`, delta: delta.purchases7d, lowerIsBetter: false },
       { label: 'ACoS', value: pctFmt(metrics.acos), prev: `上期 ${pctFmt(prev.acos)}`, delta: delta.acos, lowerIsBetter: true },
       { label: '点击 / CTR', value: `${intFmt(metrics.clicks)} · ${pctFmt(metrics.ctr)}`, prev: `上期点击 ${intFmt(prev.clicks)}`, delta: delta.clicks, lowerIsBetter: false },
       { label: 'CPC / CPA', value: `${moneyFmt(metrics.cpc, curCtx)} · ${moneyFmt(metrics.cpa, curCtx)}`, prev: `上期 CPA ${moneyFmt(prev.cpa, curCtx)}`, delta: delta.cpa, lowerIsBetter: true },
@@ -928,7 +928,7 @@ export function mountCampaignDetail(container, { call, getStoreId, onBack, onErr
 
       const dr = data.dateRange;
       el('today-warn').hidden = !dr?.includesToday;
-      el('period-hint').textContent = `本期 ${dr.startDate} ~ ${dr.endDate} ｜ 对比上期 ${dr.previousStartDate} ~ ${dr.previousEndDate}`;
+      el('period-hint').textContent = `本期 ${dr.startDate} ~ ${dr.endDate} ｜ 对比上期 ${dr.previousStartDate} ~ ${dr.previousEndDate} ｜ 销售额与订单按所选统计日期汇总（7天归因）`;
 
       renderKpis(data.metrics, data.previousMetrics, data.delta, curCtx);
 
