@@ -5,7 +5,7 @@ import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-hardening-5items';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';
-import { mountOpsCards } from './ops-cards.mjs?v=20261230-hardening-5items';
+import { mountOpsCards } from './ops-cards.mjs?v=20261230-req015-windows';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-hardening-5items';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261230-req014-history';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
