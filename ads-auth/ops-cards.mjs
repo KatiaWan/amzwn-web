@@ -38,6 +38,10 @@ const fmtMonthDayHm = v => {
   }
 };
 const round2 = n => Math.round(Number(n) * 100) / 100;
+const STRICT_ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+function isStrictIso(ts) {
+  return typeof ts === 'string' && STRICT_ISO_DATETIME_RE.test(ts.trim()) && Number.isFinite(Date.parse(ts.trim()));
+}
 
 function makeBadge(text, cls) {
   const span = document.createElement('span');
@@ -266,7 +270,8 @@ export function mountOpsCards(root, {
 
   function buildCard(card) {
     const sym = cardsData?.currencySymbol || siteInfo(getCountryCode()).symbol || '$';
-    const execEnabled = Boolean(cardsData?.executor?.enabled);
+    const renderedExecutorEnabled = typeof cardsData?.executor?.enabled === 'boolean' ? cardsData.executor.enabled : null;
+    const execEnabled = Boolean(renderedExecutorEnabled);
     const storeId = getStoreId();
     const cc = getCountryCode();
 
@@ -1341,9 +1346,21 @@ function buildRetroDiagnosisBlock(retro, sym) {
       ignoreAllBtn.disabled = true;
       adoptBtn.disabled = true;
       try {
+        const ignoreExpectedUpdatedAt = {};
+        for (const id of ids) {
+          const ts = aiEntries.get(id)?.proposal?.updatedAt;
+          if (isStrictIso(ts)) ignoreExpectedUpdatedAt[id] = ts;
+        }
+        // R2-P1-08: Never silently downgrade version protection when any proposal lacks updatedAt!
+        if (Object.keys(ignoreExpectedUpdatedAt).length !== ids.length) {
+          showFlash('部分建议缺少最新版本时间戳，已暂停忽略，请先点击「刷新卡片」后再试。', 'err');
+          updateSummary();
+          return;
+        }
+        const ignoreBody = { storeId, countryCode: cc, action: 'ignore', ids, expectedUpdatedAt: ignoreExpectedUpdatedAt };
         await call('/ads-auth/proposals/action', {
           method: 'POST',
-          body: { storeId, countryCode: cc, action: 'ignore', ids },
+          body: ignoreBody,
         });
         for (const id of ids) {
           handledAiIds.add(id);
@@ -1363,6 +1380,7 @@ function buildRetroDiagnosisBlock(retro, sym) {
         showFlash(`已忽略活动「${card.campaignName}」的 ${ids.length} 张单子。`, 'ok');
       } catch (e) {
         onError(e);
+        showFlash(e?.details?.message || e?.code || '忽略失败，请刷新核对最新状态', 'err');
         updateSummary();
       }
     });
@@ -1392,9 +1410,29 @@ function buildRetroDiagnosisBlock(retro, sym) {
       adoptBtn.disabled = true;
       showFlash('');
       try {
+        const body = { storeId, countryCode: cc, action: 'adopt', ids, overrides, manualItems: manuals };
+        if (typeof renderedExecutorEnabled === 'boolean') {
+          body.expectedExecutorEnabled = renderedExecutorEnabled;
+        }
+        const expectedUpdatedAt = {};
+        for (const id of ids) {
+          const ts = aiEntries.get(id)?.proposal?.updatedAt;
+          if (isStrictIso(ts)) {
+            expectedUpdatedAt[id] = ts;
+          }
+        }
+        // R2-P1-08: Require complete updatedAt map whenever adopting existing AI proposals (pure manualItems has ids.length === 0)
+        if (ids.length > 0) {
+          if (Object.keys(expectedUpdatedAt).length !== ids.length) {
+            showFlash('部分 AI 建议缺少最新版本时间戳，已暂停提交，请先点击「刷新卡片」后再试。', 'err');
+            updateSummary();
+            return;
+          }
+          body.expectedUpdatedAt = expectedUpdatedAt;
+        }
         const res = await call('/ads-auth/proposals/action', {
           method: 'POST',
-          body: { storeId, countryCode: cc, action: 'adopt', ids, overrides, manualItems: manuals },
+          body,
         });
         // Keep card visible and stamp per-item execution status!
         for (const u of (res.updated || [])) {
@@ -1518,8 +1556,9 @@ function buildRetroDiagnosisBlock(retro, sym) {
         urgency: filterUrg,
       });
       if (filterQ) qs.set('q', filterQ);
-      cardsData = await call(`/ads-auth/ops/cards?${qs.toString()}`);
+      const nextData = await call(`/ads-auth/ops/cards?${qs.toString()}`);
       if (seq !== loadSeq) return;
+      cardsData = nextData;
       renderTopHeader();
       renderCardsList();
       // Immediately kick off progressive 2-concurrency live-check for the current page's cards!

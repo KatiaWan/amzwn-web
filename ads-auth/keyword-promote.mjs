@@ -33,7 +33,66 @@ const fmtDateTime = v => {
     return String(v);
   }
 };
-const round2 = n => Math.round(Number(n) * 100) / 100;
+const round2 = n => {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return NaN;
+  return Math.round(Number(`${num.toFixed(10)}e2`)) / 100;
+};
+// R9-P1-05: Strict scalar unrounded bid validation matching backend validateStrictPromoteBid (rejects boolean/array/blank & validates [0.02, 1000] BEFORE rounding)
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+function parseStrictPromoteBidInput(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0.02 || raw > 1000) return { ok: false, raw, rounded: NaN };
+    return { ok: true, raw, rounded: round2(raw) };
+  }
+  if (typeof raw !== 'string') return { ok: false, raw: NaN, rounded: NaN };
+  const s = raw.trim();
+  if (!s || !STRICT_DECIMAL_RE.test(s)) return { ok: false, raw: NaN, rounded: NaN };
+  const num = Number(s);
+  if (!Number.isFinite(num) || num < 0.02 || num > 1000) return { ok: false, raw: num, rounded: NaN };
+  return { ok: true, raw: num, rounded: round2(num) };
+}
+const STRICT_ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+function isValidIso(v) {
+  return typeof v === 'string' && STRICT_ISO_DATETIME_RE.test(v.trim()) && Number.isFinite(Date.parse(v.trim()));
+}
+function getPromoteRollbackBlockReason(item) {
+  if (!item) return '';
+  if (item.rollbackBlockedReason === 'PROMOTE_INVALID_CREATED_KEYWORD_ID') {
+    return '该拓词单的新建关键词编号格式异常（非标量 ID），禁止自动回滚以免误暂停既有词；请前往亚马逊后台人工核实。';
+  }
+  if (item.rollbackBlockedReason === 'PROMOTE_UNVERIFIED_OWNERSHIP') {
+    return '该拓词单创建结果待核实或缺少本单新建归属凭证，为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。';
+  }
+  if (item.rollbackBlockedReason === 'PROMOTE_ALREADY_EXISTED_NOT_ROLLBACKABLE') {
+    return '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。';
+  }
+  if (item.rollbackBlockedReason === 'PROMOTE_MISSING_CREATED_KEYWORD_ID') {
+    return '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。';
+  }
+  const log = item.executionLog && typeof item.executionLog === 'object' ? item.executionLog : {};
+  // R6-P2-03: Check writeOutcomeUnknown FIRST so unknown/contradictory 207 never misleads as "alreadyExisted"!
+  if (log.writeOutcomeUnknown === true) {
+    return '该拓词单上次创建结果待核实（未确认本单创建归属），为防止误暂停线上既有词，已禁止自动回滚；请先在亚马逊后台核实。';
+  }
+  // R9-P2-01: Check corrupted non-scalar `createdKeywordId` BEFORE alreadyExisted/createdByExecutor!
+  const rawId = log.createdKeywordId;
+  const hasRawId = rawId !== undefined && rawId !== null && rawId !== '';
+  const isScalarId = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId));
+  if (hasRawId && (!isScalarId || !/^\d{1,40}$/.test(String(rawId).trim()))) {
+    return '该拓词单的新建关键词编号格式异常（非标量 ID），禁止自动回滚以免误暂停既有词；请前往亚马逊后台人工核实。';
+  }
+  if (log.alreadyExisted === true || log.createdByExecutor === false) {
+    return '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。';
+  }
+  if (!isScalarId || !/^\d{1,40}$/.test(String(rawId).trim())) {
+    return '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。';
+  }
+  if (log.createdByExecutor !== true) {
+    return '该拓词单缺少本单新建归属凭证（历史旧单或异常记录），为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。';
+  }
+  return '';
+}
 
 function makeBadge(text, cls) {
   const span = document.createElement('span');
@@ -46,6 +105,7 @@ export function mountKeywordPromote(root, {
   call,
   getStoreId,
   getCountryCode = () => 'US',
+  isViewActive = () => true,
   onError = () => {},
   onOpenCampaign = null,
   onAskHelp = null,
@@ -58,6 +118,7 @@ export function mountKeywordPromote(root, {
   let data = null;
   let busy = false;
   let loadSeq = 0;
+  let viewGen = 0;
   const expandedLogIds = new Set();
   const rowLogsCache = new Map();
   const rowLogsLoading = new Set();
@@ -156,26 +217,165 @@ export function mountKeywordPromote(root, {
     renderList();
   }
 
+  const inFlightPostIds = new Set();
+
   async function runAction(action, ids, overrides = null, confirmText = null) {
     if (busy || !ids.length) return;
+    // R6-P2-02: Separate in-flight POST tracking from pre-check busy lock so switching tabs/modules
+    // while a POST is already in flight NEVER lets the same proposal be submitted twice!
+    if (ids.some(id => inFlightPostIds.has(id))) {
+      showFlash('该建议正在提交处理中，请稍候完成后再试。', 'err');
+      return;
+    }
+    if ((action === 'rollback' || action === 'retry') && data?.executor?.enabled === false) {
+      showFlash(action === 'rollback'
+        ? '当前站点执行器已关闭，无法自动回滚；请先开启执行器或前往亚马逊后台手动暂停。'
+        : '当前站点执行器已关闭，无法自动重试；请先开启执行器后再试。', 'err');
+      return;
+    }
+    const itemsById = new Map((data?.items || []).map(it => [it.id, it]));
+    // R6-P0-03: Block ordinary retry when last rollback outcome is unknown!
+    if (action === 'retry' && ids.some(id => itemsById.get(id)?.executionLog?.rollbackOutcomeUnknown === true)) {
+      showFlash('该建议上次回滚结果尚待核实，禁止普通重试以免重新触发正向写入；请点击「核实回滚结果」。', 'err');
+      return;
+    }
+    const seenExpectedUpdatedAt = {};
+    const seenStatusById = new Map();
+    for (const id of ids) {
+      const seenIt = itemsById.get(id);
+      if (seenIt && isValidIso(seenIt.updatedAt)) {
+        seenExpectedUpdatedAt[id] = seenIt.updatedAt;
+        seenStatusById.set(id, seenIt.status || '');
+      }
+    }
+    // R2-P1-08: Never silently downgrade version protection when any proposal lacks a valid updatedAt!
+    if (Object.keys(seenExpectedUpdatedAt).length !== ids.length) {
+      showFlash('当前记录缺少最新版本时间戳，已暂停提交，请先点击「刷新」后再试。', 'err');
+      return;
+    }
+    if (action === 'rollback') {
+      const blockedMsg = ids.map(id => getPromoteRollbackBlockReason(itemsById.get(id))).find(Boolean);
+      if (blockedMsg) {
+        showFlash(blockedMsg, 'err');
+        return;
+      }
+    }
+    const isReadonlyRollbackVerify = action === 'rollback'
+      && ids.length > 0
+      && ids.every(id => itemsById.get(id)?.executionLog?.rollbackOutcomeUnknown === true);
     if (confirmText && typeof window !== 'undefined' && !window.confirm(confirmText)) return;
     const storeId = getStoreId();
     const countryCode = getCountryCode();
     if (!storeId) return;
+    const seenExecutorEnabled = typeof data?.executor?.enabled === 'boolean' ? data.executor.enabled : null;
+    // R3-P2-02 + R5-P2-02: Capture full page context, loadSeq AND parent main-tab viewGen/isViewActive
+    // so switching EITHER internal sub-tab OR main workbench tab immediately invalidates in-flight prechecks!
+    const startTab = tab;
+    const startMatchType = matchTypeFilter;
+    const startQ = qText;
+    const startPage = page;
+    const startLoadSeq = loadSeq;
+    const startViewGen = viewGen;
+    const isSameView = () => (
+      isViewActive()
+      && viewGen === startViewGen
+      && getStoreId() === storeId
+      && getCountryCode() === countryCode
+      && tab === startTab
+      && matchTypeFilter === startMatchType
+      && qText === startQ
+      && page === startPage
+      && loadSeq === startLoadSeq
+    );
     busy = true;
     showFlash('');
+    let postDispatched = false;
     try {
-      const body = { storeId, countryCode, action, ids };
+      if (action === 'rollback' || action === 'retry') {
+        const liveQs = new URLSearchParams({
+          storeId,
+          countryCode,
+          tab: startTab,
+          matchType: startMatchType,
+          page: String(startPage),
+          pageSize: String(pageSize),
+        });
+        if (startQ) liveQs.set('q', startQ);
+        const live = await call(`/ads-auth/proposals/promotes?${liveQs.toString()}`);
+        if (!isSameView()) return;
+        if (live?.executor && typeof live.executor.enabled === 'boolean') {
+          data = data ? { ...data, executor: { ...data.executor, ...live.executor } } : live;
+        }
+        if (live?.executor?.enabled === false) {
+          renderHeader();
+          renderList();
+          showFlash(action === 'rollback'
+            ? '当前站点执行器已关闭，无法自动回滚；请先开启执行器或前往亚马逊后台手动暂停。'
+            : '当前站点执行器已关闭，无法自动重试；请先开启执行器后再试。', 'err');
+          return;
+        }
+        // R2-P1-08: Compare live pre-check item version/status against user-seen version; NEVER silently substitute unseen updatedAt!
+        const liveById = new Map((Array.isArray(live?.items) ? live.items : []).map(lr => [lr.id, lr]));
+        for (const id of ids) {
+          const liveItem = liveById.get(id);
+          if (!liveItem || liveItem.updatedAt !== seenExpectedUpdatedAt[id] || (seenStatusById.get(id) && liveItem.status !== seenStatusById.get(id))) {
+            if (live) data = live;
+            renderHeader();
+            renderList();
+            showFlash('该转正/词组建议刚刚在后台更新或状态已变更，已刷新最新数据，请核对后再操作。', 'err');
+            return;
+          }
+          if (action === 'rollback') {
+            const liveBlockedMsg = getPromoteRollbackBlockReason(liveItem);
+            if (liveBlockedMsg) {
+              data = live;
+              renderHeader();
+              renderList();
+              showFlash(liveBlockedMsg, 'err');
+              return;
+            }
+          }
+        }
+      }
+      const body = { storeId, countryCode, action, ids, expectedUpdatedAt: seenExpectedUpdatedAt };
       if (overrides) body.overrides = overrides;
-      const res = await call('/ads-auth/proposals/action', { method: 'POST', body });
-      const labelMap = { adopt: '采纳', ignore: '忽略', restore: '恢复', revoke: '撤销', retry: '重试', rollback: '发起回滚（暂停新建关键词）' };
-      showFlash(`已${labelMap[action] || '处理'} ${res.updatedCount} 张${res.skippedCount ? `（跳过 ${res.skippedCount} 张）` : ''}。`, 'ok');
+      if ((action === 'adopt' || action === 'rollback' || action === 'retry') && typeof seenExecutorEnabled === 'boolean') {
+        body.expectedExecutorEnabled = seenExecutorEnabled;
+      }
+      postDispatched = true;
+      for (const id of ids) inFlightPostIds.add(id);
+      let res;
+      try {
+        res = await call('/ads-auth/proposals/action', { method: 'POST', body });
+      } finally {
+        for (const id of ids) inFlightPostIds.delete(id);
+      }
+      if (!isSameView()) {
+        // If user switched away while POST was in flight and switched back to this same view before POST resolved,
+        // refresh the returned view so stale pre-POST rows are synced with authoritative server state.
+        if (isViewActive() && getStoreId() === storeId && getCountryCode() === countryCode && tab === startTab) {
+          void reload();
+        }
+        return;
+      }
+      const labelMap = { adopt: '采纳', ignore: '忽略', restore: '恢复', revoke: '撤销', retry: '重试', rollback: '发起回滚（暂停新建关键词）', cancel_rollback: '取消回滚并退回失败态' };
+      if (isReadonlyRollbackVerify) {
+        showFlash(`已提交只读核实回滚结果请求（共 ${res.updatedCount} 张，不会重复下发暂停指令）${res.skippedCount ? `（跳过 ${res.skippedCount} 张）` : ''}。`, 'ok');
+      } else {
+        showFlash(`已${labelMap[action] || '处理'} ${res.updatedCount} 张${res.skippedCount ? `（跳过 ${res.skippedCount} 张）` : ''}。`, 'ok');
+      }
       await reload();
     } catch (e) {
+      if (!isSameView()) {
+        if (postDispatched && isViewActive() && getStoreId() === storeId && getCountryCode() === countryCode && tab === startTab) {
+          void reload();
+        }
+        return;
+      }
       showFlash(e?.details?.message || e?.message || '操作失败', 'err');
       onError(e);
     } finally {
-      busy = false;
+      if (viewGen === startViewGen) busy = false;
     }
   }
 
@@ -203,6 +403,13 @@ export function mountKeywordPromote(root, {
     title.className = 'kp-card-title';
     title.textContent = `${mtInfo.prefix} · ${item.keywordText || pv.keywordText || item.value}`;
     headLeft.append(title, makeBadge(mtInfo.badge, mtInfo.cls), makeBadge(stInfo.label, stInfo.cls));
+    if (item.stalePreOpen === true) {
+      const preBadge = makeBadge('开闸前旧单', 'pw-badge-warn');
+      preBadge.title = item.status === 'rolling_back'
+        ? '该回滚单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，可点击「取消回滚」退回失败态'
+        : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤销后重新采纳';
+      headLeft.append(preBadge);
+    }
 
     const headRight = document.createElement('div');
     headRight.className = 'kp-card-meta';
@@ -321,9 +528,30 @@ export function mountKeywordPromote(root, {
     bidInp.min = '0.02';
     bidInp.max = '1000';
     bidInp.className = 'oc-num-input';
-    bidInp.value = pv.bid != null ? String(pv.bid) : '';
+    bidInp.dataset.kpBidInput = item.id;
+    // R9-P1-05: Never silently stringify corrupted non-scalar historical bids (e.g. [1.25], true) into a valid input value!
+    const rawPropBid = pv.bid;
+    const hasRawPropBid = rawPropBid !== undefined && rawPropBid !== null && rawPropBid !== '';
+    const propBidCheck = hasRawPropBid ? parseStrictPromoteBidInput(rawPropBid) : { ok: false };
+    const hasCorruptedPropBid = hasRawPropBid && !propBidCheck.ok;
+    if (propBidCheck.ok) {
+      bidInp.value = String(propBidCheck.raw);
+    } else {
+      bidInp.value = '';
+      if (hasCorruptedPropBid) {
+        bidInp.placeholder = '原建议竞价异常，请手填 0.02~1000';
+        bidInp.dataset.kpInvalidPropBid = '1';
+      }
+    }
     bidInp.disabled = item.status !== 'pending';
     bidWrap.appendChild(bidInp);
+    if (hasCorruptedPropBid && item.status === 'pending') {
+      const warnBid = document.createElement('span');
+      warnBid.className = 'ads-subtle kp-bid-warn';
+      warnBid.dataset.kpBidWarn = item.id;
+      warnBid.textContent = '（原建议竞价格式异常或越界，禁止直接提交，请手动填写 0.02~1000 数值）';
+      bidWrap.appendChild(warnBid);
+    }
 
     const actions = document.createElement('div');
     actions.className = 'kp-actions';
@@ -331,14 +559,18 @@ export function mountKeywordPromote(root, {
       const adoptBtn = document.createElement('button');
       adoptBtn.type = 'button';
       adoptBtn.className = 'ads-button ads-primary';
+      adoptBtn.dataset.kpAdopt = item.id;
       adoptBtn.textContent = data?.executor?.enabled ? '采纳并新建关键词' : '采纳（手动记账）';
       adoptBtn.addEventListener('click', () => {
-        const nextBid = round2(Number(bidInp.value));
-        if (!Number.isFinite(nextBid) || nextBid < 0.02 || nextBid > 1000) {
-          showFlash('竞价必须是 0.02 ~ 1000 之间的正数', 'err');
+        // R9-P1-05: Validate RAW unrounded input against [0.02, 1000] BEFORE decimal rounding (rejects 0.019 / 1000.004 / blank / non-scalar)!
+        const bidCheck = parseStrictPromoteBidInput(bidInp.value);
+        if (!bidCheck.ok) {
+          showFlash(hasCorruptedPropBid && !String(bidInp.value || '').trim()
+            ? '原建议竞价格式异常或越界，请先手动输入 0.02 ~ 1000 之间的合法竞价后再采纳'
+            : '竞价原始值必须在 0.02 ~ 1000 之间（不会将越界值四舍五入放行）', 'err');
           return;
         }
-        const ov = { bid: nextBid, matchType: mt };
+        const ov = { bid: bidCheck.rounded, matchType: mt };
         if (agSelect && agSelect.value) ov.adGroupId = agSelect.value;
         runAction('adopt', [item.id], { [item.id]: ov });
       });
@@ -364,26 +596,84 @@ export function mountKeywordPromote(root, {
         revBtn.addEventListener('click', () => runAction('revoke', [item.id]));
         actions.appendChild(revBtn);
       }
-      if (item.status === 'failed') {
+      const execOff = data?.executor?.enabled === false;
+      const isRollbackUnknown = item.executionLog?.rollbackOutcomeUnknown === true;
+      if (item.status === 'failed' && !isRollbackUnknown) {
         const retryBtn = document.createElement('button');
         retryBtn.type = 'button';
         retryBtn.className = 'ads-button';
+        retryBtn.dataset.kpRetry = item.id;
         retryBtn.textContent = '重试';
+        if (execOff) {
+          retryBtn.disabled = true;
+          retryBtn.dataset.kpExecOff = '1';
+          retryBtn.title = '当前站点执行器已关闭，请先开启执行器后再重试';
+        }
         retryBtn.addEventListener('click', () => runAction('retry', [item.id]));
         actions.appendChild(retryBtn);
       }
       if (['applied', 'executed', 'failed'].includes(item.status)) {
+        const blockedMsg = getPromoteRollbackBlockReason(item);
         const rbBtn = document.createElement('button');
         rbBtn.type = 'button';
         rbBtn.className = 'ads-button';
-        rbBtn.textContent = '一键回滚（暂停）';
+        rbBtn.dataset.kpRollback = item.id;
+        if (blockedMsg) {
+          const isOutcomeUnknown = item.executionLog?.writeOutcomeUnknown === true;
+          const rawKwId = item.executionLog?.createdKeywordId;
+          const hasRawKwId = rawKwId !== undefined && rawKwId !== null && rawKwId !== '';
+          const isScalarKwId = typeof rawKwId === 'string' || (typeof rawKwId === 'number' && Number.isSafeInteger(rawKwId));
+          const isInvalidKwId = !isOutcomeUnknown && (
+            item.rollbackBlockedReason === 'PROMOTE_INVALID_CREATED_KEYWORD_ID'
+            || (hasRawKwId && (!isScalarKwId || !/^\d{1,40}$/.test(String(rawKwId).trim())))
+          );
+          const isUnverified = !isOutcomeUnknown && !isInvalidKwId && (
+            item.rollbackBlockedReason === 'PROMOTE_UNVERIFIED_OWNERSHIP'
+            || (item.executionLog?.createdKeywordId && item.executionLog?.createdByExecutor !== true)
+          );
+          const isExisting = !isOutcomeUnknown && !isInvalidKwId && !isUnverified && (
+            item.rollbackBlockedReason === 'PROMOTE_ALREADY_EXISTED_NOT_ROLLBACKABLE'
+            || item.executionLog?.alreadyExisted === true
+            || item.executionLog?.createdByExecutor === false
+          );
+          rbBtn.disabled = true;
+          rbBtn.dataset.kpRollbackBlocked = '1';
+          rbBtn.textContent = isOutcomeUnknown
+            ? '创建结果待核实不可回滚'
+            : (isInvalidKwId ? '编号异常不可回滚' : (isUnverified ? '归属未核实不可回滚' : (isExisting ? '既有词不可回滚' : '无新建词不可回滚')));
+          rbBtn.title = blockedMsg;
+        } else {
+          rbBtn.textContent = isRollbackUnknown ? '核实回滚结果' : '一键回滚（暂停）';
+          if (execOff) {
+            rbBtn.disabled = true;
+            rbBtn.dataset.kpExecOff = '1';
+            rbBtn.title = '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动暂停';
+          }
+        }
         rbBtn.addEventListener('click', () => runAction(
           'rollback',
           [item.id],
           null,
-          `确认回滚「${item.keywordText || pv.keywordText}」？执行器将把该关键词状态设为 PAUSED（不会归档），并回读确认。`,
+          isRollbackUnknown
+            ? `确认只读核实「${item.keywordText || pv.keywordText}」上次回滚是否已暂停？（不会重复下发写请求）`
+            : `确认回滚「${item.keywordText || pv.keywordText}」？执行器将把该关键词状态设为 PAUSED（不会归档），并回读确认。`,
         ));
         actions.appendChild(rbBtn);
+      }
+      if (item.status === 'rolling_back' && item.stalePreOpen === true) {
+        const cancelRbBtn = document.createElement('button');
+        cancelRbBtn.type = 'button';
+        cancelRbBtn.className = 'ads-button';
+        cancelRbBtn.dataset.kpCancelRollback = item.id;
+        cancelRbBtn.textContent = '取消回滚';
+        cancelRbBtn.title = '该回滚单发起于执行器关闭期间或本次开闸前，取消后退回失败态';
+        cancelRbBtn.addEventListener('click', () => runAction(
+          'cancel_rollback',
+          [item.id],
+          null,
+          '该回滚单在执行器关闭期间或本次开闸前发起，执行器不会自动处理。确定取消回滚并退回失败态？',
+        ));
+        actions.appendChild(cancelRbBtn);
       }
       const logBtn = document.createElement('button');
       logBtn.type = 'button';
@@ -399,7 +689,19 @@ export function mountKeywordPromote(root, {
     // Execution status note (if present)
     const logObj = item.executionLog || {};
     const execNotes = [];
-    if (logObj.createdKeywordId) execNotes.push(`关键词 ID：${logObj.createdKeywordId}`);
+    const rawNoteKwId = logObj.createdKeywordId;
+    const hasRawNoteKwId = rawNoteKwId !== undefined && rawNoteKwId !== null && rawNoteKwId !== '';
+    const isScalarNoteKwId = typeof rawNoteKwId === 'string' || (typeof rawNoteKwId === 'number' && Number.isSafeInteger(rawNoteKwId));
+    const isInvalidNoteKwId = item.rollbackBlockedReason === 'PROMOTE_INVALID_CREATED_KEYWORD_ID'
+      || (hasRawNoteKwId && (!isScalarNoteKwId || !/^\d{1,40}$/.test(String(rawNoteKwId).trim())));
+    if (hasRawNoteKwId && !isInvalidNoteKwId) execNotes.push(`关键词 ID：${String(rawNoteKwId).trim()}`);
+    if (logObj.writeOutcomeUnknown === true) {
+      execNotes.push('创建结果待核实 · 禁止自动回滚');
+    } else if (isInvalidNoteKwId) {
+      execNotes.push('关键词编号格式异常 · 禁止自动回滚');
+    } else if (logObj.alreadyExisted === true || logObj.createdByExecutor === false) {
+      execNotes.push(`复用线上既有词${logObj.existingKeywordId ? `（ID：${logObj.existingKeywordId}）` : ''} · 不可自动回滚`);
+    }
     if (logObj.readbackText) execNotes.push(logObj.readbackText);
     if (logObj.rollbackNote) execNotes.push(logObj.rollbackNote);
     if (logObj.lastError) execNotes.push(`错误：${logObj.lastError}`);
@@ -582,7 +884,15 @@ export function mountKeywordPromote(root, {
       page = 1;
       reload();
     },
+    cancelPending() {
+      viewGen += 1;
+      loadSeq += 1;
+      busy = false;
+    },
     resetForStore() {
+      viewGen += 1;
+      loadSeq += 1;
+      busy = false;
       data = null;
       page = 1;
       expandedLogIds.clear();

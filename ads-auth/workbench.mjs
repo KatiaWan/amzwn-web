@@ -3,10 +3,10 @@ import { mountAdsManage } from './ads-manage.mjs?v=20261229-req013-016';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261229-req013-016';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261229-req013-016';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261229-req013-016';
-import { mountOpsCards } from './ops-cards.mjs?v=20261228-help-ab';
-import { mountKeywordPromote } from './keyword-promote.mjs?v=20261228-help-ab';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-hardening-5items';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';
+import { mountOpsCards } from './ops-cards.mjs?v=20261230-hardening-5items';
+import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-hardening-5items';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261228-help-ab2';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
@@ -86,6 +86,18 @@ const messages = {
   PAUSE_AND_BUDGET_MUTUALLY_EXCLUSIVE: '同一活动的「收预算」与「暂停活动」二选一，不可同时采纳。',
   MANUAL_NO_CHANGE: '人工修改的数值与当前线上值相同，未生成新单。',
   ACTIVE_BINDING_NOT_FOUND: '当前站点尚未绑定有效广告账户。',
+  PROMOTE_ALREADY_EXISTED_NOT_ROLLBACKABLE: '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。',
+  PROMOTE_MISSING_CREATED_KEYWORD_ID: '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。',
+  PROMOTE_UNVERIFIED_OWNERSHIP: '该拓词单缺少本单新建归属凭证（历史旧单或异常记录），为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。',
+  PROMOTE_TARGET_LOCKED_BY_PRIOR_RECEIPT: '该拓词提案已有创建回执或待核实写入记录，禁止直接变更落地广告组；请先人工核实原关键词或新建独立提案。',
+  EXECUTOR_DISABLED_FOR_ROLLBACK: '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。',
+  EXECUTOR_DISABLED_FOR_RETRY: '当前站点执行器已关闭，无法自动重试下发；请先开启执行器后再试。',
+  EXECUTOR_STATE_DRIFT: '当前站点执行器开关状态刚刚发生变化，已整批拦截，请刷新页面确认后再提交。',
+  PROPOSAL_STALE_CONFLICT: '所选建议刚刚在后台更新或已被其他窗口处理，已整批拦截，请刷新核对最新数据后再提交。',
+  PROPOSAL_EXECUTION_IN_FLIGHT: '该提案正在向亚马逊下发执行中，暂不可撤销或取消；请稍候几秒刷新查看结果（若已生效可一键回滚）。',
+  CANCEL_ROLLBACK_NOT_STALE_PRE_OPEN: '该回滚单处于正常排队执行状态，无需取消；请稍候执行器完成回滚。',
+  INVALID_EXPECTED_EXECUTOR_STATE: '执行器状态校验参数异常，请刷新页面后重试。',
+  INVALID_EXPECTED_UPDATED_AT: '提案版本校验参数异常，请刷新页面后重试。',
 };
 const message = code => messages[code] ?? '操作未完成，请稍后刷新状态；上次有效数据会保留。';
 const dt = v => v ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(v)) : '—';
@@ -636,6 +648,7 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
         call: s.call,
         getStoreId: s.getStoreId,
         getCountryCode: s.getCountryCode,
+        isViewActive: () => activeTab === 'keyword-promote' && !detailOpen && Boolean(root?.isConnected),
         onError: e => error(e),
         onOpenCampaign: (id, name) => openCampaign(id, name, { countryCode }),
         onAskHelp,
@@ -664,6 +677,9 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
     }
     if (prevTab === 'ads-manage' && activeTab !== 'ads-manage') {
       amView?.cancelPending?.();
+    }
+    if (prevTab === 'keyword-promote' && activeTab !== 'keyword-promote') {
+      kpView?.cancelPending?.();
     }
     const unsupportedSiteTab = KNOWN_SITE_ONLY_TABS.has(activeTab) && !KNOWN_SITES_BY_CODE.has(countryCode);
     el('view-overview').hidden = unsupportedSiteTab || activeTab !== 'overview';

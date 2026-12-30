@@ -164,7 +164,7 @@ function parseIsoMs(v) {
 
 function extractLedgerRowVersion(row) {
   if (!row || typeof row !== 'object') {
-    return { updatedMs: null, decidedMs: null, round: null, attempts: null, attemptsInvalid: false, lastFailedMs: null, rollbackMs: null, retriedMs: null, revokedMs: null, expiresMs: null };
+    return { updatedMs: null, decidedMs: null, round: null, attempts: null, attemptsInvalid: false, lastFailedMs: null, rollbackMs: null, rollbackCancelledMs: null, retriedMs: null, revokedMs: null, expiresMs: null };
   }
   const updatedMs = parseIsoMs(row.updatedAt);
   const decidedMs = parseIsoMs(row.decidedAt);
@@ -176,9 +176,10 @@ function extractLedgerRowVersion(row) {
   const attemptsInvalid = hasAttemptsProp && attempts === null;
   const lastFailedMs = log ? parseIsoMs(log.lastFailedAt) : null;
   const rollbackMs = log ? parseIsoMs(log.rollbackAt) : null;
+  const rollbackCancelledMs = log ? parseIsoMs(log.rollbackCancelledAt) : null;
   const retriedMs = log ? parseIsoMs(log.retriedAt) : null;
   const revokedMs = log ? parseIsoMs(log.revokedAt) : null;
-  return { updatedMs, decidedMs, round, attempts, attemptsInvalid, lastFailedMs, rollbackMs, retriedMs, revokedMs, expiresMs };
+  return { updatedMs, decidedMs, round, attempts, attemptsInvalid, lastFailedMs, rollbackMs, rollbackCancelledMs, retriedMs, revokedMs, expiresMs };
 }
 
 function compactTargetForOverride(t) {
@@ -192,6 +193,26 @@ function compactTargetForOverride(t) {
     ...(t?.cost != null ? { cost: Number(t.cost) || 0 } : {}),
     ...(t?.orders != null ? { orders: Number(t.orders) || 0 } : {}),
   };
+}
+
+// R2-P2-01: Deduplicate by campaignId when submitting NEGATIVE_PHRASE so >200 ad-group proposals stay compact!
+function compactTargetsForMatchType(targets, matchType) {
+  const arr = Array.isArray(targets) ? targets : [];
+  if (matchType === 'NEGATIVE_PHRASE') {
+    const seenCamps = new Set();
+    const out = [];
+    for (const t of arr) {
+      const cid = String(t?.campaignId ?? '').trim();
+      if (!cid || seenCamps.has(cid)) continue;
+      seenCamps.add(cid);
+      out.push({
+        campaignId: cid,
+        campaignName: String(t?.campaignName || cid).slice(0, 200),
+      });
+    }
+    return out;
+  }
+  return arr.map(compactTargetForOverride);
 }
 
 function estimateJsonUtf8Bytes(obj) {
@@ -560,6 +581,43 @@ function nmIsValidDirectRollbackFailure(meta, liveRow, { requireStrictlyNewerDf 
   return true;
 }
 
+function nmHasManualRollbackCancel(meta, liveRow) {
+  // R2-P1-07: Verifies cross-window manual `cancel_rollback` (rolling_back -> failed with rollbackCancelledAt)
+  if (!meta || meta.action !== 'rollback' || !liveRow || liveRow.status !== 'failed') return false;
+  if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
+  const origVer = meta.originVersion || meta.guardedVersion || extractLedgerRowVersion(null);
+  const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+  const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+  const hasOrigBase = origVer.updatedMs != null && origVer.decidedMs != null;
+  const hasRbBase = Boolean(rbVer && rbVer.rollbackMs != null && rbVer.updatedMs != null);
+  const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
+  const liveVer = extractLedgerRowVersion(liveRow);
+  if (liveVer.rollbackMs == null || liveVer.rollbackCancelledMs == null) return false;
+  if (liveVer.rollbackCancelledMs < liveVer.rollbackMs) return false;
+  if (liveVer.decidedMs < liveVer.rollbackCancelledMs || liveVer.updatedMs < liveVer.decidedMs) return false;
+  if (liveVer.retriedMs != null && liveVer.rollbackCancelledMs <= liveVer.retriedMs) return false;
+  if (hasOrigBase) {
+    if (liveVer.updatedMs <= origVer.updatedMs || liveVer.decidedMs <= origVer.decidedMs) return false;
+    if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+    if (origVer.rollbackCancelledMs != null && liveVer.rollbackCancelledMs <= origVer.rollbackCancelledMs) return false;
+  }
+  if (hasRbBase) {
+    if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
+    if (liveVer.rollbackCancelledMs < rbVer.rollbackMs) return false;
+    if (liveVer.updatedMs <= rbVer.updatedMs) return false;
+    if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
+    if (rbVer.rollbackCancelledMs != null && liveVer.rollbackCancelledMs <= rbVer.rollbackCancelledMs) return false;
+  }
+  if (hasDfBase) {
+    if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
+    if (liveVer.rollbackCancelledMs <= dfVer.lastFailedMs || liveVer.updatedMs <= dfVer.updatedMs) return false;
+  }
+  if (hasOrigBase || hasRbBase || hasDfBase) return true;
+  if (!meta.confirmed) return false;
+  if (origVer.adoptedMs != null && liveVer.rollbackMs < origVer.adoptedMs) return false;
+  return true;
+}
+
 function nmHasNewPostActionFailure(meta, liveRow) {
   if (!meta || !liveRow || liveRow.status !== 'failed') return false;
   if (!nmHasConsistentLedgerMeta(meta, liveRow)) return false;
@@ -584,10 +642,21 @@ function nmHasNewPostActionFailure(meta, liveRow) {
     const hasRbBase = Boolean(meta.observedRollingBack && rbVer && rbVer.rollbackMs != null && rbVer.updatedMs != null);
     const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
     const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
-    // Path 2 (P1-R23-01 / P1-R25-01 / P1-R27-01): Observed THIS rollback's rolling_back and/or direct failure,
-    // then another window retried and executor failed AGAIN.
+    // Path 2 (P1-R23-01 / P1-R25-01 / P1-R27-01 / R3-P1-09): Observed THIS rollback's rolling_back and/or direct failure
+    // (or missed manual cancel_rollback -> retry -> failed), then another window retried and executor failed AGAIN.
     // When BOTH anchors exist, enforce BOTH lower bounds so neither anchor can ever bypass the other!
-    if (hasRbBase || hasDfBase) {
+    const isCancelBackedRetryFail = Boolean(
+      liveVer.rollbackMs != null
+      && liveVer.rollbackCancelledMs != null
+      && liveVer.retriedMs != null
+      && liveVer.lastFailedMs != null
+      && liveVer.rollbackCancelledMs >= liveVer.rollbackMs
+      && liveVer.retriedMs >= liveVer.rollbackCancelledMs
+      && liveVer.lastFailedMs >= liveVer.retriedMs
+      && (origVer.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > origVer.rollbackCancelledMs)
+      && (rbVer?.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > rbVer.rollbackCancelledMs),
+    );
+    if (hasRbBase || hasDfBase || (isCancelBackedRetryFail && hasOrigBase)) {
       if (liveVer.rollbackMs == null || liveVer.retriedMs == null || liveVer.lastFailedMs == null) return false;
       if (liveVer.retriedMs < liveVer.rollbackMs) return false;
       if (liveVer.decidedMs < liveVer.retriedMs) return false;
@@ -600,7 +669,8 @@ function nmHasNewPostActionFailure(meta, liveRow) {
         if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
         if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
         const rbAttempts = rbVer.attempts != null ? rbVer.attempts : origVer.attempts;
-        if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts < rbAttempts + 2)) return false;
+        const minRbAttemptDelta = isCancelBackedRetryFail ? 1 : 2;
+        if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts < rbAttempts + minRbAttemptDelta)) return false;
       }
       if (hasDfBase) {
         if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
@@ -618,7 +688,8 @@ function nmHasNewPostActionFailure(meta, liveRow) {
         if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
         if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
         if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
-        if (origVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minFailDelta + 1)) return false;
+        const minOrigAttemptDelta = isCancelBackedRetryFail ? minFailDelta : (minFailDelta + 1);
+        if (origVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minOrigAttemptDelta)) return false;
       }
       return true;
     }
@@ -639,46 +710,57 @@ function nmHasPostRollbackRetryCycle(meta, liveRow) {
   const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
   if (!hasOrigBase && !hasRbBase && !hasDfBase) return false;
   const liveVer = extractLedgerRowVersion(liveRow);
-  if (liveVer.rollbackMs == null || liveVer.lastFailedMs == null || liveVer.retriedMs == null) return false;
-  if (liveVer.lastFailedMs < liveVer.rollbackMs) return false;
-  if (liveVer.retriedMs < liveVer.lastFailedMs) return false;
+  const isCancelBackedRetry = Boolean(
+    liveVer.rollbackMs != null
+    && liveVer.rollbackCancelledMs != null
+    && liveVer.retriedMs != null
+    && liveVer.rollbackCancelledMs >= liveVer.rollbackMs
+    && liveVer.retriedMs >= liveVer.rollbackCancelledMs
+    && (origVer.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > origVer.rollbackCancelledMs)
+    && (rbVer?.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > rbVer.rollbackCancelledMs),
+  );
+  const termMs = isCancelBackedRetry ? liveVer.rollbackCancelledMs : liveVer.lastFailedMs;
+  if (liveVer.rollbackMs == null || termMs == null || liveVer.retriedMs == null) return false;
+  if (termMs < liveVer.rollbackMs) return false;
+  if (liveVer.retriedMs < termMs) return false;
   if (liveVer.decidedMs < liveVer.retriedMs) return false;
   if (liveVer.updatedMs < liveVer.decidedMs || liveVer.updatedMs < liveVer.retriedMs) return false;
   const execStepAddsAttempt = liveRow.status === 'executed' || liveRow.status === 'applied';
+  const failAddsAttempt = isCancelBackedRetry ? 0 : 1;
   if (hasOrigBase) {
     if (liveVer.updatedMs <= origVer.updatedMs) return false;
     if (liveVer.decidedMs <= origVer.decidedMs) return false;
     if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
-    if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+    if (!isCancelBackedRetry && origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
     if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
     if (origVer.attempts != null) {
-      const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
+      const minFailDelta = isCancelBackedRetry ? 0 : ((origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1);
       const minTotalDelta = minFailDelta + (execStepAddsAttempt ? 1 : 0);
-      if (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minTotalDelta) return false;
+      if (minTotalDelta > 0 && (liveVer.attempts == null || liveVer.attempts < origVer.attempts + minTotalDelta)) return false;
     }
   }
   if (hasRbBase) {
     if (liveVer.updatedMs <= rbVer.updatedMs) return false;
     if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
     if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
-    if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
+    if (!isCancelBackedRetry && rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
     if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
     if (rbVer.attempts != null) {
-      const minRbDelta = 1 + (execStepAddsAttempt ? 1 : 0);
-      if (liveVer.attempts == null || liveVer.attempts < rbVer.attempts + minRbDelta) return false;
+      const minRbDelta = failAddsAttempt + (execStepAddsAttempt ? 1 : 0);
+      if (minRbDelta > 0 && (liveVer.attempts == null || liveVer.attempts < rbVer.attempts + minRbDelta)) return false;
     }
   }
   if (hasDfBase) {
     if (liveVer.updatedMs <= dfVer.updatedMs) return false;
     if (dfVer.decidedMs != null && liveVer.decidedMs <= dfVer.decidedMs) return false;
     if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
-    if (liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
+    if (!isCancelBackedRetry && liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
     if (liveVer.retriedMs < dfVer.lastFailedMs) return false;
     if (dfVer.retriedMs != null && liveVer.retriedMs <= dfVer.retriedMs) return false;
     const dfAttempts = dfVer.attempts != null ? dfVer.attempts : origVer.attempts;
     if (dfAttempts != null) {
       const minDfDelta = execStepAddsAttempt ? 1 : 0;
-      if (liveVer.attempts == null || liveVer.attempts < dfAttempts + minDfDelta) return false;
+      if (minDfDelta > 0 && (liveVer.attempts == null || liveVer.attempts < dfAttempts + minDfDelta)) return false;
     }
   }
   return true;
@@ -1275,11 +1357,17 @@ export function mountNegativeManager(root, {
       const rowId = (node.dataset?.nmTargetCheck || '').split(':')[0];
       node.disabled = node.dataset.nmTargetBlocked === '1' || locked || isIdSubmittedInTab(rowId);
     }
+    const execOff = data?.executor?.enabled === false;
     for (const node of root.querySelectorAll('[data-nm-adopt], [data-nm-ignore], [data-nm-restore], [data-nm-applied-rollback], [data-nm-applied-revoke], [data-nm-expand], [data-nm-target-toggle]')) {
       const rowId = node.dataset?.nmAdopt || node.dataset?.nmIgnore || node.dataset?.nmRestore
         || node.dataset?.nmAppliedRollback || node.dataset?.nmAppliedRevoke
         || node.dataset?.nmExpand || node.dataset?.nmTargetToggle;
-      node.disabled = locked || isIdSubmittedInTab(rowId);
+      const isAppliedRb = Boolean(node.dataset?.nmAppliedRollback);
+      if (isAppliedRb) {
+        node.dataset.nmExecOff = execOff ? '1' : '0';
+        node.title = execOff ? '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动撤回' : '';
+      }
+      node.disabled = locked || (isAppliedRb && execOff) || isIdSubmittedInTab(rowId);
     }
     updateBatchBar();
   }
@@ -1332,7 +1420,7 @@ export function mountNegativeManager(root, {
     const changedMatch = st.matchType !== row.matchType;
     if (!pinSeenScope && !changedTargets && !changedMatch) return null;
     return {
-      targets: chosenTargets.map(compactTargetForOverride),
+      targets: compactTargetsForMatchType(chosenTargets, st.matchType),
       matchType: st.matchType,
     };
   }
@@ -1745,6 +1833,11 @@ export function mountNegativeManager(root, {
       showFlash(`单次批量操作最多支持 ${MAX_BATCH_ACTION_IDS} 条（当前已选 ${activeIds.length} 条），请取消部分勾选后分批提交。`);
       return;
     }
+    if (action === 'rollback' && data?.executor?.enabled === false) {
+      showFlash('当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动撤回。');
+      syncBusyUi();
+      return;
+    }
     if (confirmText && typeof window !== 'undefined' && !window.confirm(confirmText)) return;
     const storeId = getStoreId();
     const countryCode = getCountryCode();
@@ -1783,16 +1876,40 @@ export function mountNegativeManager(root, {
 
     const appliedMetaSnapshot = new Map();
     const sourceRowVersionById = new Map();
+    const sourceUpdatedAtById = new Map();
     if (Array.isArray(data?.items)) {
       for (const it of data.items) {
         if (actionSourceTab === 'applied' && it?.proposalId) {
           appliedMetaSnapshot.set(it.proposalId, it);
+          if (typeof it.proposalUpdatedAt === 'string' && parseIsoMs(it.proposalUpdatedAt) != null) {
+            sourceUpdatedAtById.set(it.proposalId, it.proposalUpdatedAt);
+          }
         } else if ((actionSourceTab === 'suggested' || actionSourceTab === 'ignored') && it?.id && activeIds.includes(it.id)) {
           sourceRowVersionById.set(it.id, {
             status: typeof it.status === 'string' ? it.status : (actionSourceTab === 'suggested' ? 'pending' : 'ignored'),
             ...extractLedgerRowVersion(it),
           });
+          if (typeof it.updatedAt === 'string' && parseIsoMs(it.updatedAt) != null) {
+            sourceUpdatedAtById.set(it.id, it.updatedAt);
+          }
         }
+      }
+    }
+    if (action === 'ignore' || action === 'restore' || action === 'revoke') {
+      const actionExpectedUpdatedAt = {};
+      for (const id of activeIds) {
+        const ts = sourceUpdatedAtById.get(id);
+        if (typeof ts === 'string' && parseIsoMs(ts) != null) actionExpectedUpdatedAt[id] = ts;
+      }
+      // R2-P1-08: Never silently downgrade version protection when any selected proposal lacks updatedAt!
+      if (Object.keys(actionExpectedUpdatedAt).length !== activeIds.length) {
+        showFlash('所选记录缺少最新版本时间戳，已暂停提交，请先点击「刷新」同步最新数据后再试。');
+        return;
+      }
+      payload.expectedUpdatedAt = actionExpectedUpdatedAt;
+      if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+        showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
+        return;
       }
     }
     const seenSuggestedById = new Map();
@@ -1802,11 +1919,38 @@ export function mountNegativeManager(root, {
       for (const it of data.items) {
         if (it?.id && activeIds.includes(it.id)) {
           seenSuggestedById.set(it.id, it);
-          const ovTargets = payload.overrides?.[it.id]?.targets;
-          if (Array.isArray(ovTargets)) {
+          const ovEntry = payload.overrides?.[it.id];
+          const ovTargets = ovEntry?.targets;
+          const effMt = String(ovEntry?.matchType || it.matchType || '').toUpperCase();
+          if (effMt === 'NEGATIVE_PHRASE' && Array.isArray(ovTargets)) {
+            const campIds = new Set(ovTargets.map(t => String(t?.campaignId || '').trim()).filter(Boolean));
+            const matchedKeys = new Set();
+            (it.targets || []).forEach((t, idx) => {
+              const cid = String(t?.campaignId || '').trim();
+              if (cid && campIds.has(cid)) matchedKeys.add(targetKey(t, idx));
+            });
+            chosenKeysById.set(it.id, matchedKeys);
+          } else if (Array.isArray(ovTargets)) {
             chosenKeysById.set(it.id, new Set(ovTargets.map((t, idx) => targetKey(t, idx))));
           } else {
-            chosenKeysById.set(it.id, defaultTargetKeysForRow(it));
+            const defKeys = defaultTargetKeysForRow(it);
+            if (effMt === 'NEGATIVE_PHRASE') {
+              const campIds = new Set();
+              (it.targets || []).forEach((t, idx) => {
+                if (defKeys.has(targetKey(t, idx))) {
+                  const cid = String(t?.campaignId || '').trim();
+                  if (cid) campIds.add(cid);
+                }
+              });
+              const matchedKeys = new Set();
+              (it.targets || []).forEach((t, idx) => {
+                const cid = String(t?.campaignId || '').trim();
+                if (cid && campIds.has(cid)) matchedKeys.add(targetKey(t, idx));
+              });
+              chosenKeysById.set(it.id, matchedKeys);
+            } else {
+              chosenKeysById.set(it.id, defKeys);
+            }
           }
         }
       }
@@ -1935,7 +2079,8 @@ export function mountNegativeManager(root, {
         const seenRow = seenSuggestedById.get(id);
         const liveRow = liveById.get(id);
         const chosenKeys = chosenKeysById.get(id) || new Set();
-        if (!liveRow || hasProposalAdoptDrift(seenRow, liveRow, chosenKeys)) {
+        const finalMt = payload.overrides?.[id]?.matchType || seenRow?.matchType || '';
+        if (!liveRow || hasProposalAdoptDrift(seenRow, liveRow, chosenKeys, finalMt)) {
           driftedIds.push(id);
         }
       }
@@ -1956,7 +2101,8 @@ export function mountNegativeManager(root, {
         showFlash('提交前核对发现所选建议已在后台更新（生效范围或点击/订单/花费指标有变化），已自动刷新为最新数据，请核对后再次点击采纳。');
         return false;
       }
-      // Zero drift: capture live row timestamps for cross-window guard reconciliation & rebuild overrides from verified live targets!
+      // Zero drift: capture live row timestamps for cross-window guard reconciliation & atomic backend concurrency validation (Hardening Item #3 / T81)!
+      const expectedUpdatedAt = {};
       for (const id of activeIds) {
         const liveRow = liveById.get(id);
         if (liveRow) {
@@ -1964,25 +2110,35 @@ export function mountNegativeManager(root, {
             status: typeof liveRow.status === 'string' ? liveRow.status : 'pending',
             ...extractLedgerRowVersion(liveRow),
           });
+          if (typeof liveRow.updatedAt === 'string' && parseIsoMs(liveRow.updatedAt) != null) {
+            expectedUpdatedAt[id] = liveRow.updatedAt;
+          }
         }
       }
+      payload.expectedExecutorEnabled = liveExecutorEnabled;
+      // R2-P1-08: Never silently omit expectedUpdatedAt when any proposal lacks a valid updatedAt!
+      if (Object.keys(expectedUpdatedAt).length !== activeIds.length) {
+        showFlash('所选建议缺少最新版本时间戳，已暂停采纳，请先点击「刷新」同步最新数据后再试。');
+        return false;
+      }
+      payload.expectedUpdatedAt = expectedUpdatedAt;
       if (payload.overrides) {
         for (const id of activeIds) {
           const liveRow = liveById.get(id);
           const chosenKeys = chosenKeysById.get(id) || new Set();
           if (liveRow && payload.overrides[id]) {
+            const ovMatchType = payload.overrides[id].matchType || liveRow.matchType;
+            const filteredTargets = (liveRow.targets || []).filter((t, idx) => chosenKeys.has(targetKey(t, idx)));
             payload.overrides[id] = {
               ...payload.overrides[id],
-              targets: (liveRow.targets || [])
-                .filter((t, idx) => chosenKeys.has(targetKey(t, idx)))
-                .map(compactTargetForOverride),
+              targets: compactTargetsForMatchType(filteredTargets, ovMatchType),
             };
           }
         }
-        if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
-          showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
-          return false;
-        }
+      }
+      if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+        showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
+        return false;
       }
       return true;
     };
@@ -2037,12 +2193,20 @@ export function mountNegativeManager(root, {
               preRollbackBaselineById.clear();
               return 'invalid';
             }
+            if (rawLed?.executor?.enabled === false) {
+              preRollbackBaselineById.clear();
+              return 'exec_off';
+            }
             for (const lr of rawLed.items) {
               if (!neededSet.has(lr.id)) continue;
               if (lr.proposalType !== 'negative_keyword') continue;
               const ver = extractLedgerRowVersion(lr);
               if (!ver.attemptsInvalid && ver.updatedMs != null && ver.decidedMs != null && ver.round != null && ROLLBACK_ELIGIBLE_STATUSES.has(lr.status)) {
-                preRollbackBaselineById.set(lr.id, { status: lr.status, version: ver });
+                preRollbackBaselineById.set(lr.id, {
+                  status: lr.status,
+                  version: ver,
+                  rawUpdatedAt: typeof lr.updatedAt === 'string' && parseIsoMs(lr.updatedAt) != null ? lr.updatedAt : null,
+                });
                 neededSet.delete(lr.id);
               }
             }
@@ -2063,13 +2227,15 @@ export function mountNegativeManager(root, {
           else appliedRollbackIds.push(id);
         }
         let lookupAborted = false;
+        let lookupExecOff = false;
         let lookupHealthy = true;
         const runStatusPlan = async (idsForGroup, statusOrder) => {
           const needed = new Set(idsForGroup);
           for (const stName of statusOrder) {
-            if (needed.size === 0 || !lookupHealthy || lookupAborted) break;
+            if (needed.size === 0 || !lookupHealthy || lookupAborted || lookupExecOff) break;
             const out = await fetchLiveRollbackBaselinesForStatus(stName, needed);
             if (out === 'aborted') { lookupAborted = true; return; }
+            if (out === 'exec_off') { lookupExecOff = true; return; }
             if (out !== 'ok') { lookupHealthy = false; return; }
           }
         };
@@ -2077,10 +2243,10 @@ export function mountNegativeManager(root, {
           if (failedRollbackIds.length > 0) {
             await runStatusPlan(failedRollbackIds, ['failed']);
           }
-          if (executedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+          if (executedRollbackIds.length > 0 && lookupHealthy && !lookupAborted && !lookupExecOff) {
             await runStatusPlan(executedRollbackIds, ['executed', 'failed', 'applied']);
           }
-          if (appliedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+          if (appliedRollbackIds.length > 0 && lookupHealthy && !lookupAborted && !lookupExecOff) {
             await runStatusPlan(appliedRollbackIds, ['applied', 'failed', 'executed']);
           }
         } catch {
@@ -2088,6 +2254,13 @@ export function mountNegativeManager(root, {
           lookupHealthy = false;
         }
         if (lookupAborted || !isViewActiveForContext(startCtxKey)) return;
+        if (lookupExecOff) {
+          if (data?.executor) data = { ...data, executor: { ...data.executor, enabled: false } };
+          renderCountsAndExecPill(data);
+          syncBusyUi();
+          showFlash('当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动撤回。', { syncWarning: true });
+          return;
+        }
         const missingFailedBaseline = failedRollbackIds.some(fid => preRollbackBaselineById.get(fid)?.status !== 'failed');
         const missingAnyBaseline = !lookupHealthy
           || missingFailedBaseline
@@ -2096,6 +2269,24 @@ export function mountNegativeManager(root, {
           if (isViewActiveForContext(startCtxKey)) {
             showFlash('提交前未能获取到该记录的权威台账版本基线，已暂停本次回滚以防状态失步；请点击「刷新」或前往「AI 提案工作台 → 已处理·台账」核对后重试。', { syncWarning: true });
           }
+          return;
+        }
+        if (typeof data?.executor?.enabled === 'boolean') {
+          payload.expectedExecutorEnabled = data.executor.enabled;
+        }
+        const rbExpectedUpdatedAt = {};
+        for (const id of activeIds) {
+          // R2-P1-08: Always bind to the user-seen proposalUpdatedAt (never silently overwrite with unseen live ledger updatedAt)!
+          const ts = sourceUpdatedAtById.get(id);
+          if (typeof ts === 'string' && parseIsoMs(ts) != null) rbExpectedUpdatedAt[id] = ts;
+        }
+        if (Object.keys(rbExpectedUpdatedAt).length !== activeIds.length) {
+          showFlash('提交前未能获取到所选记录的版本时间戳，已暂停本次回滚，请点击「刷新」后重试。', { syncWarning: true });
+          return;
+        }
+        payload.expectedUpdatedAt = rbExpectedUpdatedAt;
+        if (estimateJsonUtf8Bytes(payload) > MAX_ACTION_PAYLOAD_BYTES) {
+          showFlash('当前勾选批次的广告范围明细超过单次请求体量上限，请减少勾选条数分批提交。');
           return;
         }
       }
@@ -2375,6 +2566,9 @@ export function mountNegativeManager(root, {
         updateBatchBar();
         onError(e);
       } else if (isViewActiveForContext(startCtxKey)) {
+        if (Number(e?.status) === 409 && e?.details?.message) {
+          showFlash(e.details.message, { syncWarning: true });
+        }
         onError(e);
       }
     } finally {
@@ -2458,29 +2652,64 @@ export function mountNegativeManager(root, {
         return;
       }
 
-      const blockingChosen = chosenTargets.find(t => isBlockingScope(t.scopeStatus));
+      // R3-P2-01 + R4-P2-01: When matchType is NEGATIVE_PHRASE (campaign-level), expand effective targets to ALL
+      // origTargets in the selected campaigns AND consume backend-enriched campaignScopeStatus / campaignSharedWithOtherAsins
+      // (which covers ALL ad groups in each campaign — even ad groups NOT present in origTargets!).
+      const effectiveTargets = st.matchType === 'NEGATIVE_PHRASE'
+        ? (() => {
+            const campIds = new Set(chosenTargets.map(t => String(t?.campaignId || '').trim()).filter(Boolean));
+            return origTargets.filter(t => campIds.has(String(t?.campaignId || '').trim()));
+          })()
+        : chosenTargets;
+      const effectiveKeySet = new Set(effectiveTargets.map((t, idx) => targetKey(t, origTargets.indexOf(t) >= 0 ? origTargets.indexOf(t) : idx)));
+      const effectiveTargetScope = (t) => (
+        st.matchType === 'NEGATIVE_PHRASE' && t.campaignScopeStatus
+          ? t.campaignScopeStatus
+          : t.scopeStatus
+      );
+      const effectiveTargetOtherAsins = (t) => {
+        if (st.matchType !== 'NEGATIVE_PHRASE') return t.sharedWithOtherAsins || [];
+        const merged = new Map();
+        for (const oa of (t.campaignSharedWithOtherAsins || [])) {
+          if (oa?.asin && !merged.has(oa.asin)) merged.set(oa.asin, oa);
+        }
+        for (const oa of (t.sharedWithOtherAsins || [])) {
+          if (oa?.asin && !merged.has(oa.asin)) merged.set(oa.asin, oa);
+        }
+        return [...merged.values()];
+      };
+
+      const blockingChosen = effectiveTargets.find(t => isBlockingScope(effectiveTargetScope(t)));
       if (blockingChosen) {
-        showFlash(`无法采纳「${row.value}」：包含 ${blockingScopeBadgeText(blockingChosen.scopeStatus)} 的广告范围，已阻断提交。`);
+        const blkStatus = effectiveTargetScope(blockingChosen);
+        showFlash(`无法采纳「${row.value}」：${st.matchType === 'NEGATIVE_PHRASE' ? '所选活动级否定词组实际覆盖范围内' : '所选广告范围'}包含 ${blockingScopeBadgeText(blkStatus)} 的广告范围，已阻断提交。`);
         return;
       }
 
-      const chosenShared = chosenTargets.filter(t => t.scopeStatus === 'SHARED');
+      const chosenShared = effectiveTargets.filter(t => effectiveTargetScope(t) === 'SHARED');
       if (chosenShared.length > 0) {
         const asinMap = new Map();
         const campLabels = [];
+        const seenCampLabel = new Set();
         for (const t of chosenShared) {
-          campLabels.push(t.adGroupName ? `${t.campaignName} › ${t.adGroupName}` : t.campaignName);
-          for (const oa of (t.sharedWithOtherAsins || [])) {
+          const lbl = st.matchType === 'NEGATIVE_PHRASE'
+            ? (t.campaignName || t.campaignId)
+            : (t.adGroupName ? `${t.campaignName} › ${t.adGroupName}` : t.campaignName);
+          if (lbl && !seenCampLabel.has(lbl)) {
+            seenCampLabel.add(lbl);
+            campLabels.push(lbl);
+          }
+          for (const oa of effectiveTargetOtherAsins(t)) {
             if (!asinMap.has(oa.asin)) asinMap.set(oa.asin, oa);
           }
         }
         const otherList = [...asinMap.values()];
         confirmSharedTargets[row.id] = otherList.map(x => x.asin);
-        sharedWarnings.push(`• 「${row.value}」(${row.product?.modelLabel || row.asin})：范围 [${campLabels.join('；')}] 同时影响 ${formatOtherAsinList(otherList)}`);
+        sharedWarnings.push(`• 「${row.value}」(${row.product?.modelLabel || row.asin})：${st.matchType === 'NEGATIVE_PHRASE' ? '活动级词组范围' : '范围'} [${campLabels.join('；')}] 同时影响 ${formatOtherAsinList(otherList)}`);
       } else {
-        const skippedSharedCnt = origTargets.filter((t, idx) => t.scopeStatus === 'SHARED' && !st.selectedTargetKeys.has(targetKey(t, idx))).length;
+        const skippedSharedCnt = origTargets.filter((t, idx) => effectiveTargetScope(t) === 'SHARED' && !effectiveKeySet.has(targetKey(t, idx))).length;
         if (skippedSharedCnt > 0) {
-          skippedSharedNotes.push(`「${row.value}」已自动跳过 ${skippedSharedCnt} 个混投范围，仅对 ${chosenTargets.length} 个单品专属范围生效`);
+          skippedSharedNotes.push(`「${row.value}」已自动跳过 ${skippedSharedCnt} 个混投范围，仅对 ${effectiveTargets.length} 个单品专属范围生效`);
         }
       }
 
@@ -2796,9 +3025,61 @@ export function mountNegativeManager(root, {
     const optPhrase = document.createElement('option');
     optPhrase.value = 'NEGATIVE_PHRASE';
 
+    const phraseSummaryNote = document.createElement('div');
+    phraseSummaryNote.className = 'ads-subtle nm-fresh-note';
+    phraseSummaryNote.dataset.nmPhraseSummary = row.id;
+    phraseSummaryNote.hidden = true;
+
     const syncExpandSelectionUi = ({ syncParent = true } = {}) => {
       const { chosenTargets, canBeExact, canBePhrase } = computeSelectionState();
-      lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
+      if (st.matchType === 'NEGATIVE_PHRASE' && chosenTargets.length > 0) {
+        // R2-P2-02: Campaign-level phrase negatives apply to the ENTIRE campaign (including unchecked sibling ad groups!),
+        // so aggregate across ALL origTargets belonging to the selected campaignIds — matching backend reconstructTargetsFromRow 1:1!
+        const selectedCampIds = new Set(chosenTargets.map(t => String(t.campaignId || '').trim()).filter(Boolean));
+        let coveredGroupCount = 0;
+        let totClicks = 0;
+        let totOrders = 0;
+        let totCost = 0;
+        const campSharedAsinMap = new Map();
+        let hasCampBlocking = false;
+        for (const ot of origTargets) {
+          const cid = String(ot.campaignId || '').trim();
+          if (!cid || !selectedCampIds.has(cid)) continue;
+          coveredGroupCount += 1;
+          totClicks += Number(ot.clicks || 0);
+          totOrders += Number(ot.orders || 0);
+          totCost += Number(ot.cost || 0);
+          const effSt = ot.campaignScopeStatus || ot.scopeStatus;
+          if (isBlockingScope(effSt)) hasCampBlocking = true;
+          if (effSt === 'SHARED') {
+            for (const oa of (ot.campaignSharedWithOtherAsins || ot.sharedWithOtherAsins || [])) {
+              if (oa?.asin && !campSharedAsinMap.has(oa.asin)) campSharedAsinMap.set(oa.asin, oa);
+            }
+          }
+        }
+        const campSharedOtherList = [...campSharedAsinMap.values()];
+        if (selectedCampIds.size > 0 && (row.targetLevel !== 'campaign' || selectedCampIds.size < coveredGroupCount || campSharedOtherList.length > 0 || hasCampBlocking)) {
+          const extraNote = coveredGroupCount > chosenTargets.length
+            ? `（将对所选活动内全部广告组生效；本建议展示 ${coveredGroupCount} 个，含未勾选同活动组）`
+            : '';
+          const scopeWarnNote = hasCampBlocking
+            ? ' · ⚠️ 活动级归属待核实/受阻'
+            : (campSharedOtherList.length > 0
+              ? ` · ⚠️ 活动级混投涉及 ${formatOtherAsinList(campSharedOtherList)}`
+              : '');
+          lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象 · 将按 ${selectedCampIds.size} 个活动级否定词组合并生效）`;
+          phraseSummaryNote.hidden = false;
+          phraseSummaryNote.textContent = `活动级合并预览：${selectedCampIds.size} 个活动${extraNote} · 汇总 ${fmtNum(totClicks)} 点 / ${fmtNum(totOrders)} 单 / ${fmtMoney(Math.round(totCost * 100) / 100, sym)}${scopeWarnNote}`;
+        } else {
+          lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
+          phraseSummaryNote.hidden = true;
+          phraseSummaryNote.textContent = '';
+        }
+      } else {
+        lh.textContent = `生效范围（已选 ${chosenTargets.length} / ${origTargets.length} 个对象）`;
+        phraseSummaryNote.hidden = true;
+        phraseSummaryNote.textContent = '';
+      }
       optExact.textContent = canBeExact
         ? '否定精准（广告组级）'
         : (row.candidateType === 'phrase'
@@ -2829,6 +3110,7 @@ export function mountNegativeManager(root, {
       syncExpandSelectionUi();
     });
     right.appendChild(sel);
+    right.appendChild(phraseSummaryNote);
 
     if (row.candidateType === 'phrase') {
       const tip = document.createElement('div');
@@ -3253,12 +3535,24 @@ export function mountNegativeManager(root, {
 
       const tdOps = document.createElement('td');
       if (row.source === 'ai_proposal' && row.canRollback) {
+        const execOff = data?.executor?.enabled === false;
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'ads-button pw-btn-sm pw-btn-money';
         b.dataset.nmAppliedRollback = row.proposalId;
+        b.dataset.nmExecOff = execOff ? '1' : '0';
+        if (execOff) {
+          b.disabled = true;
+          b.title = '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动撤回';
+        }
         b.textContent = '回滚 ↩';
-        b.addEventListener('click', () => submitAction('rollback', [row.proposalId], null, '执行器将撤下已挂的否定并回读确认。确定回滚？'));
+        b.addEventListener('click', () => {
+          if (data?.executor?.enabled === false) {
+            showFlash('当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动撤回。');
+            return;
+          }
+          submitAction('rollback', [row.proposalId], null, '执行器将撤下已挂的否定并回读确认。确定回滚？');
+        });
         tdOps.appendChild(b);
       } else if (row.source === 'ai_proposal' && row.canRevoke) {
         const b = document.createElement('button');
@@ -3454,12 +3748,14 @@ export function mountNegativeManager(root, {
     return sp;
   }
 
-  function hasProposalAdoptDrift(seenRow, liveRow, chosenKeys) {
+  function hasProposalAdoptDrift(seenRow, liveRow, chosenKeys, finalMatchType = '') {
     if (!seenRow || !liveRow) return true;
+    const effMatchType = String(finalMatchType || seenRow.matchType || '').toUpperCase();
     if ((seenRow.matchType || '') !== (liveRow.matchType || '')) return true;
     if ((seenRow.asin || '') !== (liveRow.asin || '')) return true;
     if ((seenRow.updatedAt || '') !== (liveRow.updatedAt || '')) return true;
     if ((seenRow.scopeSummary?.overallStatus || '') !== (liveRow.scopeSummary?.overallStatus || '')) return true;
+    if (effMatchType === 'NEGATIVE_PHRASE' && (seenRow.campaignScopeSummary?.overallStatus || '') !== (liveRow.campaignScopeSummary?.overallStatus || '')) return true;
     if (Number(seenRow.evidence?.clicks ?? 0) !== Number(liveRow.evidence?.clicks ?? 0)) return true;
     if (Number(seenRow.evidence?.orders ?? 0) !== Number(liveRow.evidence?.orders ?? 0)) return true;
     if (Number(seenRow.evidence?.cost ?? 0) !== Number(liveRow.evidence?.cost ?? 0)) return true;
@@ -3473,15 +3769,23 @@ export function mountNegativeManager(root, {
       if (Number(stObj.orders ?? 0) !== Number(ltObj.orders ?? 0)) return true;
       if (Number(stObj.cost ?? 0) !== Number(ltObj.cost ?? 0)) return true;
       if ((stObj.scopeStatus || '') !== (ltObj.scopeStatus || '')) return true;
+      if ((stObj.campaignScopeStatus || '') !== (ltObj.campaignScopeStatus || '')) return true;
       if (String(stObj.campaignName || '') !== String(ltObj.campaignName || '')) return true;
       if (String(stObj.adGroupName || '') !== String(ltObj.adGroupName || '')) return true;
       const seenShared = (stObj.sharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
       const liveShared = (ltObj.sharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
       if (seenShared !== liveShared) return true;
+      const seenCampShared = (stObj.campaignSharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
+      const liveCampShared = (ltObj.campaignSharedWithOtherAsins || []).map(x => String(x?.asin || '')).sort().join(',');
+      if (seenCampShared !== liveCampShared) return true;
     }
     for (const ck of chosenKeys) {
       const ltObj = liveMap.get(ck);
-      if (!ltObj || isBlockingScope(ltObj.scopeStatus)) return true;
+      if (!ltObj) return true;
+      const effScope = effMatchType === 'NEGATIVE_PHRASE' && ltObj.campaignScopeStatus
+        ? ltObj.campaignScopeStatus
+        : ltObj.scopeStatus;
+      if (isBlockingScope(effScope)) return true;
     }
     return false;
   }
@@ -3756,7 +4060,7 @@ export function mountNegativeManager(root, {
                         row: lr,
                         version: extractLedgerRowVersion(lr),
                       });
-                    } else if (nmHasNewPostActionFailure(liveAMeta, lr) || nmHasPostRollbackRetryCycle(liveAMeta, lr)) {
+                    } else if (nmHasNewPostActionFailure(liveAMeta, lr) || nmHasManualRollbackCancel(liveAMeta, lr) || nmHasPostRollbackRetryCycle(liveAMeta, lr)) {
                       pendingAppliedReleases.applied.push({
                         pid,
                         seq: liveAMeta.seq,
@@ -3846,7 +4150,7 @@ export function mountNegativeManager(root, {
               continue;
             }
             const stillProven = curMeta.action === 'rollback'
-              ? (nmHasNewPostActionFailure(curMeta, rel.row) || nmHasPostRollbackRetryCycle(curMeta, rel.row))
+              ? (nmHasNewPostActionFailure(curMeta, rel.row) || nmHasManualRollbackCancel(curMeta, rel.row) || nmHasPostRollbackRetryCycle(curMeta, rel.row))
               : nmHasConfirmedReAdoptAfterRevoke(curMeta, rel.row);
             if (stillProven) {
               releaseCoordGuard(sharedCoord, ck, 'applied');

@@ -1,4 +1,4 @@
-import { mountAdsWorkbench } from '../ads-auth/workbench.mjs?v=20261229-req013-016';
+import { mountAdsWorkbench } from '../ads-auth/workbench.mjs?v=20261230-hardening-5items';
 
 // The private report and its sandbox remain unchanged. Only its live viewer is extended.
 const css = `

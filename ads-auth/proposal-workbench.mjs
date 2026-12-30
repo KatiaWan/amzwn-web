@@ -132,12 +132,16 @@ function getProposalActionBus() {
 function guardBucketForPwAction(action) {
   if (action === 'restore') return 'ignored';
   if (action === 'retry') return 'retry';
+  if (action === 'cancel_rollback') return 'cancel_rollback';
   return 'applied'; // revoke / rollback
 }
 
 function isActionGuardedInCoord(coord, key, action) {
   if (action === 'restore') {
     return hasCoordGuard(coord, key, 'ignored');
+  }
+  if (action === 'cancel_rollback') {
+    return hasCoordGuard(coord, key, 'cancel_rollback');
   }
   // revoke / rollback / retry share ledger conflict protection: retry guard blocks rollback/revoke and applied guard blocks retry
   return hasCoordGuard(coord, key, 'applied') || hasCoordGuard(coord, key, 'retry');
@@ -169,6 +173,7 @@ const ALLOWED_RECEIPT_FROM_STATUS = Object.freeze({
   restore: new Set(['ignored', 'expired']),
   retry: new Set(['failed']),
   rollback: new Set(['executed', 'applied', 'failed']),
+  cancel_rollback: new Set(['rolling_back']),
 });
 
 function allowedReceiptToStatuses(action, proposalType = '') {
@@ -185,6 +190,7 @@ function allowedReceiptToStatuses(action, proposalType = '') {
   if (action === 'restore') return new Set(['pending']);
   if (action === 'retry') return new Set(['approved']);
   if (action === 'rollback') return new Set(['rolling_back']);
+  if (action === 'cancel_rollback') return new Set(['failed']);
   return null;
 }
 
@@ -214,7 +220,7 @@ function parseIsoMs(v) {
 
 function extractRowVersion(row) {
   if (!row || typeof row !== 'object') {
-    return { updatedMs: null, decidedMs: null, round: null, attempts: null, attemptsInvalid: false, lastFailedMs: null, rollbackMs: null, retriedMs: null, revokedMs: null, expiresMs: null };
+    return { updatedMs: null, decidedMs: null, round: null, attempts: null, attemptsInvalid: false, lastFailedMs: null, rollbackMs: null, rollbackCancelledMs: null, retriedMs: null, revokedMs: null, expiresMs: null };
   }
   const updatedMs = parseIsoMs(row.updatedAt);
   const decidedMs = parseIsoMs(row.decidedAt);
@@ -226,9 +232,10 @@ function extractRowVersion(row) {
   const attemptsInvalid = hasAttemptsProp && attempts === null;
   const lastFailedMs = log ? parseIsoMs(log.lastFailedAt) : null;
   const rollbackMs = log ? parseIsoMs(log.rollbackAt) : null;
+  const rollbackCancelledMs = log ? parseIsoMs(log.rollbackCancelledAt) : null;
   const retriedMs = log ? parseIsoMs(log.retriedAt) : null;
   const revokedMs = log ? parseIsoMs(log.revokedAt) : null;
-  return { updatedMs, decidedMs, round, attempts, attemptsInvalid, lastFailedMs, rollbackMs, retriedMs, revokedMs, expiresMs };
+  return { updatedMs, decidedMs, round, attempts, attemptsInvalid, lastFailedMs, rollbackMs, rollbackCancelledMs, retriedMs, revokedMs, expiresMs };
 }
 
 function isVersionRegressed(renderedVer, liveVer) {
@@ -239,6 +246,7 @@ function isVersionRegressed(renderedVer, liveVer) {
   if (renderedVer.decidedMs != null && (liveVer.decidedMs == null || liveVer.decidedMs < renderedVer.decidedMs)) return true;
   if (renderedVer.attempts != null && (liveVer.attempts == null || liveVer.attempts < renderedVer.attempts)) return true;
   if (renderedVer.rollbackMs != null && (liveVer.rollbackMs == null || liveVer.rollbackMs < renderedVer.rollbackMs)) return true;
+  if (renderedVer.rollbackCancelledMs != null && (liveVer.rollbackCancelledMs == null || liveVer.rollbackCancelledMs < renderedVer.rollbackCancelledMs)) return true;
   if (renderedVer.retriedMs != null && (liveVer.retriedMs == null || liveVer.retriedMs < renderedVer.retriedMs)) return true;
   if (renderedVer.lastFailedMs != null && (liveVer.lastFailedMs == null || liveVer.lastFailedMs < renderedVer.lastFailedMs)) return true;
   return false;
@@ -567,6 +575,44 @@ function getRowDisplayObject(row) {
   return t0?.targetText || t0?.keywordText || row.value;
 }
 
+function getPromoteRollbackBlockReason(row) {
+  if (!row || row.proposalType !== 'keyword_promote') return '';
+  if (row.rollbackBlockedReason === 'PROMOTE_INVALID_CREATED_KEYWORD_ID') {
+    return '该拓词单的新建关键词编号格式异常（非标量 ID），禁止自动回滚以免误暂停既有词；请前往亚马逊后台人工核实。';
+  }
+  if (row.rollbackBlockedReason === 'PROMOTE_UNVERIFIED_OWNERSHIP') {
+    return '该拓词单创建结果待核实或缺少本单新建归属凭证，为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。';
+  }
+  if (row.rollbackBlockedReason === 'PROMOTE_ALREADY_EXISTED_NOT_ROLLBACKABLE') {
+    return '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。';
+  }
+  if (row.rollbackBlockedReason === 'PROMOTE_MISSING_CREATED_KEYWORD_ID') {
+    return '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。';
+  }
+  const log = row.executionLog && typeof row.executionLog === 'object' ? row.executionLog : {};
+  // R6-P2-03: Check writeOutcomeUnknown FIRST so unknown/contradictory 207 never misleads as "alreadyExisted"!
+  if (log.writeOutcomeUnknown === true) {
+    return '该拓词单上次创建结果待核实（未确认本单创建归属），为防止误暂停线上既有词，已禁止自动回滚；请先在亚马逊后台核实。';
+  }
+  // R9-P2-01: Check corrupted non-scalar `createdKeywordId` BEFORE alreadyExisted/createdByExecutor!
+  const rawId = log.createdKeywordId;
+  const hasRawId = rawId !== undefined && rawId !== null && rawId !== '';
+  const isScalarId = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId));
+  if (hasRawId && (!isScalarId || !/^\d{1,40}$/.test(String(rawId).trim()))) {
+    return '该拓词单的新建关键词编号格式异常（非标量 ID），禁止自动回滚以免误暂停既有词；请前往亚马逊后台人工核实。';
+  }
+  if (log.alreadyExisted === true || log.createdByExecutor === false) {
+    return '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。';
+  }
+  if (!isScalarId || !/^\d{1,40}$/.test(String(rawId).trim())) {
+    return '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。';
+  }
+  if (log.createdByExecutor !== true) {
+    return '该拓词单缺少本单新建归属凭证（历史旧单或异常记录），为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。';
+  }
+  return '';
+}
+
 function formatExecDetail(row, sym = '$') {
   const log = row.executionLog || {};
   const parts = [];
@@ -598,6 +644,20 @@ function formatExecDetail(row, sym = '$') {
 
   if (log.readbackSummary) {
     parts.push(`回读验证 ${log.readbackSummary}`);
+  }
+  if (row.proposalType === 'keyword_promote') {
+    const rawDetailKwId = log.createdKeywordId;
+    const hasRawDetailKwId = rawDetailKwId !== undefined && rawDetailKwId !== null && rawDetailKwId !== '';
+    const isScalarDetailKwId = typeof rawDetailKwId === 'string' || (typeof rawDetailKwId === 'number' && Number.isSafeInteger(rawDetailKwId));
+    const isInvalidDetailKwId = row.rollbackBlockedReason === 'PROMOTE_INVALID_CREATED_KEYWORD_ID'
+      || (hasRawDetailKwId && (!isScalarDetailKwId || !/^\d{1,40}$/.test(String(rawDetailKwId).trim())));
+    if (log.writeOutcomeUnknown === true) {
+      parts.push('创建结果待核实 · 禁止自动回滚');
+    } else if (isInvalidDetailKwId) {
+      parts.push('关键词编号格式异常 · 禁止自动回滚');
+    } else if (log.alreadyExisted === true || log.createdByExecutor === false) {
+      parts.push(`复用线上既有词${log.existingKeywordId ? `（ID ${log.existingKeywordId}）` : ''} · 不可自动回滚`);
+    }
   }
   if (log.rollbackSummary) {
     parts.push(`回滚：${log.rollbackSummary}`);
@@ -723,22 +783,30 @@ export function mountProposalWorkbench(root, {
   };
   const isNonNegProposalType = pType => Boolean(pType && pType !== 'negative_keyword');
   const findRowMeta = id => {
-    const src = (ledgerData?.items || []).find(r => r.id === id)
-      || (ignoredData?.items || []).find(r => r.id === id)
-      || null;
-    if (!src) return { proposalType: '', rowStatus: '', rowVersion: { updatedMs: null, decidedMs: null, round: null }, renderedPage: null };
-    const inIgnored = Boolean((ignoredData?.items || []).some(r => r.id === id));
+    const primary = subTab === 'ignored' ? (ignoredData?.items || []) : (ledgerData?.items || []);
+    const secondary = subTab === 'ignored' ? (ledgerData?.items || []) : (ignoredData?.items || []);
+    let src = primary.find(r => r.id === id) || null;
+    let fromIgnored = subTab === 'ignored' && Boolean(src);
+    if (!src) {
+      src = secondary.find(r => r.id === id) || null;
+      fromIgnored = subTab !== 'ignored' && Boolean(src);
+    }
+    if (!src) return { proposalType: '', rowStatus: '', rowVersion: { updatedMs: null, decidedMs: null, round: null }, renderedPage: null, rawUpdatedAt: null, promoteRollbackBlockReason: '', rollbackOutcomeUnknown: false };
     return {
       proposalType: src.proposalType || '',
       rowStatus: src.status || '',
       rowVersion: extractRowVersion(src),
-      renderedPage: inIgnored ? renderedIgnoredPage : renderedLedgerPage,
+      renderedPage: fromIgnored ? renderedIgnoredPage : renderedLedgerPage,
+      rawUpdatedAt: typeof src.updatedAt === 'string' && parseIsoMs(src.updatedAt) != null ? src.updatedAt : null,
+      promoteRollbackBlockReason: getPromoteRollbackBlockReason(src),
+      rollbackOutcomeUnknown: src.executionLog?.rollbackOutcomeUnknown === true,
     };
   };
   const isLocalNonNegGuarded = (key, action) => {
     const g = localNonNegGuards.get(key);
     if (!g) return false;
     if (action === 'restore') return g.bucket === 'ignored';
+    if (action === 'cancel_rollback') return g.bucket === 'cancel_rollback';
     return g.bucket === 'applied' || g.bucket === 'retry';
   };
   const isPwActionGuarded = (storeId, countryCode, id, action) => {
@@ -911,10 +979,21 @@ export function mountProposalWorkbench(root, {
       const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
       const origAttempts = resolveBaselineAttempts(meta, origVer, origStatus);
       const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
-      // Path 2 (P1-R23-01 / P1-R25-01 / P1-R27-01): Observed THIS rollback's rolling_back and/or direct failure,
-      // then another window retried and executor failed AGAIN.
+      // Path 2 (P1-R23-01 / P1-R25-01 / P1-R27-01 / R3-P1-09): Observed THIS rollback's rolling_back and/or direct failure
+      // (or missed manual cancel_rollback -> retry -> failed), then another window retried and executor failed AGAIN.
       // When BOTH anchors exist, enforce BOTH lower bounds so neither anchor can ever bypass the other!
-      if (hasRbBase || hasDfBase) {
+      const isCancelBackedRetryFail = Boolean(
+        liveVer.rollbackMs != null
+        && liveVer.rollbackCancelledMs != null
+        && liveVer.retriedMs != null
+        && liveVer.lastFailedMs != null
+        && liveVer.rollbackCancelledMs >= liveVer.rollbackMs
+        && liveVer.retriedMs >= liveVer.rollbackCancelledMs
+        && liveVer.lastFailedMs >= liveVer.retriedMs
+        && (origVer.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > origVer.rollbackCancelledMs)
+        && (rbVer?.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > rbVer.rollbackCancelledMs),
+      );
+      if (hasRbBase || hasDfBase || (isCancelBackedRetryFail && hasOrigBase)) {
         if (liveVer.rollbackMs == null || liveVer.retriedMs == null || liveVer.lastFailedMs == null) return false;
         if (liveVer.retriedMs < liveVer.rollbackMs) return false;
         if (liveVer.decidedMs < liveVer.retriedMs) return false;
@@ -927,7 +1006,8 @@ export function mountProposalWorkbench(root, {
           if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
           if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
           const rbAttempts = rbVer.attempts != null ? rbVer.attempts : origAttempts;
-          if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts < rbAttempts + 2)) return false;
+          const minRbAttemptDelta = isCancelBackedRetryFail ? 1 : 2;
+          if (rbAttempts != null && (liveVer.attempts == null || liveVer.attempts < rbAttempts + minRbAttemptDelta)) return false;
         }
         if (hasDfBase) {
           if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
@@ -945,7 +1025,8 @@ export function mountProposalWorkbench(root, {
           if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
           if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
           if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
-          if (origAttempts != null && (liveVer.attempts == null || liveVer.attempts < origAttempts + minFailDelta + 1)) return false;
+          const minOrigAttemptDelta = isCancelBackedRetryFail ? minFailDelta : (minFailDelta + 1);
+          if (origAttempts != null && (liveVer.attempts == null || liveVer.attempts < origAttempts + minOrigAttemptDelta)) return false;
         }
         return true;
       }
@@ -953,9 +1034,46 @@ export function mountProposalWorkbench(root, {
     }
     return false;
   };
+  const hasManualRollbackCancel = (meta, liveRow) => {
+    // R2-P1-07: Verifies cross-window manual `cancel_rollback` (rolling_back -> failed with rollbackCancelledAt)
+    // so Window A unlocks retry/rollback cleanly when Window B cancelled a pre-open rollback!
+    if (!meta || meta.action !== 'rollback' || !liveRow || liveRow.status !== 'failed') return false;
+    if (!hasConsistentVersionAndMeta(meta, liveRow, 'ledger', { requireFullVersion: true })) return false;
+    const origVer = meta.originVersion || meta.guardedVersion || extractRowVersion(null);
+    const rbVer = meta.observedRollingBack ? (meta.rollingBackVersion || null) : null;
+    const dfVer = meta.observedRollbackFailure ? (meta.rollbackFailureVersion || null) : null;
+    const hasOrigBase = origVer.updatedMs != null && origVer.decidedMs != null;
+    const hasRbBase = Boolean(rbVer && rbVer.rollbackMs != null && rbVer.updatedMs != null);
+    const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
+    const liveVer = extractRowVersion(liveRow);
+    if (liveVer.rollbackMs == null || liveVer.rollbackCancelledMs == null) return false;
+    if (liveVer.rollbackCancelledMs < liveVer.rollbackMs) return false;
+    if (liveVer.decidedMs < liveVer.rollbackCancelledMs || liveVer.updatedMs < liveVer.decidedMs) return false;
+    if (liveVer.retriedMs != null && liveVer.rollbackCancelledMs <= liveVer.retriedMs) return false;
+    if (hasOrigBase) {
+      if (liveVer.updatedMs <= origVer.updatedMs || liveVer.decidedMs <= origVer.decidedMs) return false;
+      if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
+      if (origVer.rollbackCancelledMs != null && liveVer.rollbackCancelledMs <= origVer.rollbackCancelledMs) return false;
+    }
+    if (hasRbBase) {
+      if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
+      if (liveVer.rollbackCancelledMs < rbVer.rollbackMs) return false;
+      if (liveVer.updatedMs <= rbVer.updatedMs) return false;
+      if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
+      if (rbVer.rollbackCancelledMs != null && liveVer.rollbackCancelledMs <= rbVer.rollbackCancelledMs) return false;
+    }
+    if (hasDfBase) {
+      if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
+      if (liveVer.rollbackCancelledMs <= dfVer.lastFailedMs || liveVer.updatedMs <= dfVer.updatedMs) return false;
+    }
+    if (hasOrigBase || hasRbBase || hasDfBase) return true;
+    if (!meta.confirmed) return false;
+    if (origVer.adoptedMs != null && liveVer.rollbackMs < origVer.adoptedMs) return false;
+    return true;
+  };
   const hasPostRollbackRetryCycle = (meta, liveRow) => {
-    // Recognizes a genuine post-rollback failure + retry cycle (rolling_back -> failed -> retry -> approved/executed/applied/adopted_manual)
-    // when the UI missed the intermediate 'failed' state (P1-R21-01), while blocking historical retry chains (P1-R22-02)!
+    // Recognizes a genuine post-rollback failure/cancel + retry cycle (rolling_back -> failed -> retry -> approved/executed/applied/adopted_manual)
+    // when the UI missed the intermediate 'failed' state (P1-R21-01 / R2-P1-07), while blocking historical retry chains (P1-R22-02)!
     if (!meta || meta.action !== 'rollback' || !liveRow || !POST_ROLLBACK_RETRY_STATUSES.has(liveRow.status)) return false;
     if (!hasConsistentVersionAndMeta(meta, liveRow, 'ledger', { requireFullVersion: true })) return false;
     const origVer = meta.originVersion || meta.guardedVersion || extractRowVersion(null);
@@ -967,52 +1085,63 @@ export function mountProposalWorkbench(root, {
     const hasDfBase = Boolean(dfVer && dfVer.rollbackMs != null && dfVer.lastFailedMs != null && dfVer.updatedMs != null);
     if (!hasOrigBase && !hasRbBase && !hasDfBase) return false;
     const liveVer = extractRowVersion(liveRow);
-    // Backend causality (workbench-api.mjs:2172-2200 + executor.mjs:1035-1052):
-    // rollbackAt <= lastFailedAt <= retriedAt <= decidedAt <= updatedAt
-    if (liveVer.rollbackMs == null || liveVer.lastFailedMs == null || liveVer.retriedMs == null) return false;
-    if (liveVer.lastFailedMs < liveVer.rollbackMs) return false;
-    if (liveVer.retriedMs < liveVer.lastFailedMs) return false;
+    const isCancelBackedRetry = Boolean(
+      liveVer.rollbackMs != null
+      && liveVer.rollbackCancelledMs != null
+      && liveVer.retriedMs != null
+      && liveVer.rollbackCancelledMs >= liveVer.rollbackMs
+      && liveVer.retriedMs >= liveVer.rollbackCancelledMs
+      && (origVer.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > origVer.rollbackCancelledMs)
+      && (rbVer?.rollbackCancelledMs == null || liveVer.rollbackCancelledMs > rbVer.rollbackCancelledMs),
+    );
+    // Backend causality (workbench-api.mjs + executor.mjs):
+    // rollbackAt <= (lastFailedAt | rollbackCancelledAt) <= retriedAt <= decidedAt <= updatedAt
+    const termMs = isCancelBackedRetry ? liveVer.rollbackCancelledMs : liveVer.lastFailedMs;
+    if (liveVer.rollbackMs == null || termMs == null || liveVer.retriedMs == null) return false;
+    if (termMs < liveVer.rollbackMs) return false;
+    if (liveVer.retriedMs < termMs) return false;
     if (liveVer.decidedMs < liveVer.retriedMs) return false;
     if (liveVer.updatedMs < liveVer.decidedMs || liveVer.updatedMs < liveVer.retriedMs) return false;
-    // Backend executor.mjs:1414, 1786 increments attempts += 1 on approved -> executed for all types except keyword_promote (2249).
+    // Backend executor.mjs increments attempts += 1 on approved -> executed for all types except keyword_promote.
     const execStepAddsAttempt = (liveRow.status === 'executed' || liveRow.status === 'applied')
       && meta.proposalType !== 'keyword_promote';
+    const failAddsAttempt = isCancelBackedRetry ? 0 : 1;
     if (hasOrigBase) {
       if (liveVer.updatedMs <= origVer.updatedMs) return false;
       if (liveVer.decidedMs <= origVer.decidedMs) return false;
       if (origVer.rollbackMs != null && liveVer.rollbackMs <= origVer.rollbackMs) return false;
-      if (origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
+      if (!isCancelBackedRetry && origVer.lastFailedMs != null && liveVer.lastFailedMs <= origVer.lastFailedMs) return false;
       if (origVer.retriedMs != null && liveVer.retriedMs <= origVer.retriedMs) return false;
       const origAttempts = resolveBaselineAttempts(meta, origVer, origStatus);
       if (origAttempts != null) {
-        const minFailDelta = (origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1;
+        const minFailDelta = isCancelBackedRetry ? 0 : ((origStatus && origStatus !== 'failed' && meta.confirmedFromStatus === 'failed') ? 2 : 1);
         const minTotalDelta = minFailDelta + (execStepAddsAttempt ? 1 : 0);
-        if (liveVer.attempts == null || liveVer.attempts < origAttempts + minTotalDelta) return false;
+        if (minTotalDelta > 0 && (liveVer.attempts == null || liveVer.attempts < origAttempts + minTotalDelta)) return false;
       }
     }
     if (hasRbBase) {
       if (liveVer.updatedMs <= rbVer.updatedMs) return false;
       if (rbVer.decidedMs != null && liveVer.decidedMs <= rbVer.decidedMs) return false;
       if (liveVer.rollbackMs < rbVer.rollbackMs) return false;
-      if (rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
+      if (!isCancelBackedRetry && rbVer.lastFailedMs != null && liveVer.lastFailedMs <= rbVer.lastFailedMs) return false;
       if (rbVer.retriedMs != null && liveVer.retriedMs <= rbVer.retriedMs) return false;
       const rbAttempts = rbVer.attempts != null ? rbVer.attempts : resolveBaselineAttempts(meta, origVer, origStatus);
       if (rbAttempts != null) {
-        const minRbDelta = 1 + (execStepAddsAttempt ? 1 : 0);
-        if (liveVer.attempts == null || liveVer.attempts < rbAttempts + minRbDelta) return false;
+        const minRbDelta = failAddsAttempt + (execStepAddsAttempt ? 1 : 0);
+        if (minRbDelta > 0 && (liveVer.attempts == null || liveVer.attempts < rbAttempts + minRbDelta)) return false;
       }
     }
     if (hasDfBase) {
       if (liveVer.updatedMs <= dfVer.updatedMs) return false;
       if (dfVer.decidedMs != null && liveVer.decidedMs <= dfVer.decidedMs) return false;
       if (liveVer.rollbackMs < dfVer.rollbackMs) return false;
-      if (liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
+      if (!isCancelBackedRetry && liveVer.lastFailedMs < dfVer.lastFailedMs) return false;
       if (liveVer.retriedMs < dfVer.lastFailedMs) return false;
       if (dfVer.retriedMs != null && liveVer.retriedMs <= dfVer.retriedMs) return false;
       const dfAttempts = dfVer.attempts != null ? dfVer.attempts : resolveBaselineAttempts(meta, origVer, origStatus);
       if (dfAttempts != null) {
         const minDfDelta = execStepAddsAttempt ? 1 : 0;
-        if (liveVer.attempts == null || liveVer.attempts < dfAttempts + minDfDelta) return false;
+        if (minDfDelta > 0 && (liveVer.attempts == null || liveVer.attempts < dfAttempts + minDfDelta)) return false;
       }
     }
     return true;
@@ -1067,6 +1196,7 @@ export function mountProposalWorkbench(root, {
     const plan = {
       sharedRetryToRelease: [],
       sharedAppliedToRelease: [],
+      sharedCancelRollbackToRelease: [],
       sharedIgnoredToRelease: [],
       appliedGuardBaselineUpdates: [],
       localRollbackBaselineUpdates: [],
@@ -1106,12 +1236,23 @@ export function mountProposalWorkbench(root, {
             if (aMeta.action === 'rollback') {
               if (isValidRollingBackObservation(aMeta, row)) {
                 plan.appliedGuardBaselineUpdates.push({ key: k, version: extractRowVersion(row) });
-              } else if (hasNewPostActionFailure(aMeta, row) || hasPostRollbackRetryCycle(aMeta, row)) {
+              } else if (hasNewPostActionFailure(aMeta, row) || hasManualRollbackCancel(aMeta, row) || hasPostRollbackRetryCycle(aMeta, row)) {
                 plan.sharedAppliedToRelease.push(k);
               }
             } else if (hasConfirmedReAdoptAfterRevoke(aMeta, row)) {
               plan.sharedAppliedToRelease.push(k);
             }
+          }
+        }
+        if (hasCoordGuard(sharedCoord, k, 'cancel_rollback')) {
+          const cMeta = sharedCoord.tabGuardMeta?.get(`${k}|cancel_rollback`) || null;
+          if (
+            cMeta
+            && getStartCoordSeq >= (cMeta.guardSeq ?? cMeta.seq ?? 0)
+            && hasConsistentVersionAndMeta(cMeta, row, 'ledger', { requireFullVersion: true })
+            && row.status !== 'rolling_back'
+          ) {
+            plan.sharedCancelRollbackToRelease.push(k);
           }
         }
       }
@@ -1140,7 +1281,7 @@ export function mountProposalWorkbench(root, {
         if (liveRow) {
           if (isValidRollingBackObservation(g, liveRow)) {
             plan.localRollbackBaselineUpdates.push({ key: k, version: extractRowVersion(liveRow) });
-          } else if (hasNewPostActionFailure(g, liveRow) || hasPostRollbackRetryCycle(g, liveRow)) {
+          } else if (hasNewPostActionFailure(g, liveRow) || hasManualRollbackCancel(g, liveRow) || hasPostRollbackRetryCycle(g, liveRow)) {
             plan.localToDelete.push(k);
           }
         }
@@ -1225,6 +1366,11 @@ export function mountProposalWorkbench(root, {
         if (k.startsWith(prefix)) releasedAppliedIds.push(k.slice(prefix.length));
       }
     }
+    for (const k of (plan.sharedCancelRollbackToRelease || [])) {
+      if (hasCoordGuard(sharedCoord, k, 'cancel_rollback')) {
+        releaseCoordGuard(sharedCoord, k, 'cancel_rollback');
+      }
+    }
     for (const k of (plan.sharedIgnoredToRelease || [])) {
       if (hasCoordGuard(sharedCoord, k, 'ignored')) {
         releaseCoordGuard(sharedCoord, k, 'ignored');
@@ -1256,14 +1402,27 @@ export function mountProposalWorkbench(root, {
     const c = getCountryCode() || lastCtxCountry;
     if (!s) return;
     const locked = busy || pageSwitching;
+    const execOff = summaryData?.executor?.enabled === false;
     for (const b of root.querySelectorAll('[data-pw-revoke]')) {
       b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwRevoke, 'revoke');
     }
     for (const b of root.querySelectorAll('[data-pw-rollback]')) {
-      b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwRollback, 'rollback');
+      const blocked = b.dataset.pwRollbackBlocked === '1';
+      b.dataset.pwExecOff = (!blocked && execOff) ? '1' : '0';
+      if (!blocked && execOff) {
+        b.title = '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动恢复';
+      } else if (!blocked) {
+        b.title = '';
+      }
+      b.disabled = locked || blocked || execOff || isPwActionGuarded(s, c, b.dataset.pwRollback, 'rollback');
     }
     for (const b of root.querySelectorAll('[data-pw-retry]')) {
-      b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwRetry, 'retry');
+      b.dataset.pwExecOff = execOff ? '1' : '0';
+      b.title = execOff ? '当前站点执行器已关闭，请先开启执行器后再重试' : '';
+      b.disabled = locked || execOff || isPwActionGuarded(s, c, b.dataset.pwRetry, 'retry');
+    }
+    for (const b of root.querySelectorAll('[data-pw-cancel-rollback]')) {
+      b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwCancelRollback, 'cancel_rollback');
     }
     for (const b of root.querySelectorAll('[data-pw-restore]')) {
       b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwRestore, 'restore');
@@ -1357,8 +1516,32 @@ export function mountProposalWorkbench(root, {
       const rStatus = (ids.length === 1 && meta?.rowStatus) ? meta.rowStatus : lookedUp.rowStatus;
       const rVersion = (ids.length === 1 && meta?.rowVersion) ? meta.rowVersion : lookedUp.rowVersion;
       const rPage = (ids.length === 1 && typeof meta?.renderedPage === 'number') ? meta.renderedPage : lookedUp.renderedPage;
-      metaById.set(id, { proposalType: pType, rowStatus: rStatus, rowVersion: rVersion, renderedPage: rPage });
+      const rawUpdatedAt = (ids.length === 1 && typeof meta?.rawUpdatedAt === 'string' && parseIsoMs(meta.rawUpdatedAt) != null)
+        ? meta.rawUpdatedAt
+        : lookedUp.rawUpdatedAt;
+      const promoteRollbackBlockReason = (ids.length === 1 && meta?.promoteRollbackBlockReason)
+        ? meta.promoteRollbackBlockReason
+        : lookedUp.promoteRollbackBlockReason;
+      const rollbackOutcomeUnknown = (ids.length === 1 && typeof meta?.rollbackOutcomeUnknown === 'boolean')
+        ? meta.rollbackOutcomeUnknown
+        : Boolean(lookedUp.rollbackOutcomeUnknown);
+      metaById.set(id, { proposalType: pType, rowStatus: rStatus, rowVersion: rVersion, renderedPage: rPage, rawUpdatedAt, promoteRollbackBlockReason, rollbackOutcomeUnknown });
       proposalTypesById.set(id, pType);
+    }
+    if ((action === 'rollback' || action === 'retry') && summaryData?.executor?.enabled === false) {
+      showFlash(action === 'rollback'
+        ? '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。'
+        : '当前站点执行器已关闭，无法自动重试下发；请先开启执行器后再试。');
+      syncPwGuardedButtons();
+      return;
+    }
+    if (action === 'rollback') {
+      const blockedMsg = ids.map(id => metaById.get(id)?.promoteRollbackBlockReason || '').find(Boolean);
+      if (blockedMsg) {
+        showFlash(blockedMsg);
+        syncPwGuardedButtons();
+        return;
+      }
     }
     const coordKeys = ids.map(id => makeCoordKey(storeId, countryCode, id));
     const isAnyGuarded = () => ids.some(id => isPwActionGuarded(storeId, countryCode, id, action));
@@ -1458,6 +1641,19 @@ export function mountProposalWorkbench(root, {
           guardedStatus: baseStatus,
           guardedVersion: { ...appliedBaseVer },
         });
+      } else if (sourceBucket === 'cancel_rollback') {
+        coord.tabGuardMeta.set(`${k}|cancel_rollback`, {
+          seq: opSeq,
+          guardSeq,
+          action: 'cancel_rollback',
+          confirmed: Boolean(complete),
+          proposalType: info.proposalType || 'negative_keyword',
+          guardedStatus: baseStatus || 'rolling_back',
+          guardedVersion: { ...baseVer },
+        });
+        if (complete) {
+          releaseCoordGuard(coord, k, 'applied');
+        }
       } else if (sourceBucket === 'ignored') {
         coord.tabGuardMeta.set(`${k}|ignored`, {
           seq: opSeq,
@@ -1527,6 +1723,10 @@ export function mountProposalWorkbench(root, {
               liveRollbackBaselineById.clear();
               return 'invalid';
             }
+            if (rawLed?.executor?.enabled === false) {
+              liveRollbackBaselineById.clear();
+              return 'exec_off';
+            }
             for (const lr of rawLed.items) {
               if (!neededSet.has(lr.id)) continue;
               if (typeof lr.proposalType !== 'string' || !ALLOWED_PROPOSAL_TYPES.has(lr.proposalType)) continue;
@@ -1534,7 +1734,14 @@ export function mountProposalWorkbench(root, {
               if (expectedType && lr.proposalType !== expectedType) continue;
               const ver = extractRowVersion(lr);
               if (!ver.attemptsInvalid && ver.updatedMs != null && ver.decidedMs != null && ver.round != null && ROLLBACK_ELIGIBLE_STATUSES.has(lr.status)) {
-                liveRollbackBaselineById.set(lr.id, { status: lr.status, proposalType: lr.proposalType, version: ver });
+                liveRollbackBaselineById.set(lr.id, {
+                  status: lr.status,
+                  proposalType: lr.proposalType,
+                  version: ver,
+                  rawUpdatedAt: typeof lr.updatedAt === 'string' && parseIsoMs(lr.updatedAt) != null ? lr.updatedAt : null,
+                  promoteBlockedMsg: getPromoteRollbackBlockReason(lr),
+                  rollbackOutcomeUnknown: lr.executionLog?.rollbackOutcomeUnknown === true,
+                });
                 neededSet.delete(lr.id);
               }
             }
@@ -1556,23 +1763,25 @@ export function mountProposalWorkbench(root, {
           else hasInvalidInitialStatus = true;
         }
         let lookupAborted = false;
+        let lookupExecOff = false;
         let lookupHealthy = !hasInvalidInitialStatus;
         const runStatusPlan = async (idsForGroup, statusOrder) => {
           const needed = new Set(idsForGroup);
           for (const stName of statusOrder) {
-            if (needed.size === 0 || !lookupHealthy || lookupAborted) break;
+            if (needed.size === 0 || !lookupHealthy || lookupAborted || lookupExecOff) break;
             const out = await fetchLiveRollbackBaselinesForStatus(stName, needed);
             if (out === 'aborted') { lookupAborted = true; return; }
+            if (out === 'exec_off') { lookupExecOff = true; return; }
             if (out !== 'ok') { lookupHealthy = false; return; }
           }
         };
         if (lookupHealthy) {
           try {
             if (failedRollbackIds.length > 0) await runStatusPlan(failedRollbackIds, ['failed']);
-            if (executedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+            if (executedRollbackIds.length > 0 && lookupHealthy && !lookupAborted && !lookupExecOff) {
               await runStatusPlan(executedRollbackIds, ['executed', 'failed', 'applied']);
             }
-            if (appliedRollbackIds.length > 0 && lookupHealthy && !lookupAborted) {
+            if (appliedRollbackIds.length > 0 && lookupHealthy && !lookupAborted && !lookupExecOff) {
               await runStatusPlan(appliedRollbackIds, ['applied', 'failed', 'executed']);
             }
           } catch {
@@ -1581,6 +1790,18 @@ export function mountProposalWorkbench(root, {
           }
         }
         if (lookupAborted || !isViewActiveForContext(startCtxKey)) return;
+        if (lookupExecOff) {
+          if (summaryData?.executor) summaryData = { ...summaryData, executor: { ...summaryData.executor, enabled: false } };
+          renderHeader();
+          syncPwGuardedButtons();
+          showFlash('当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
+          return;
+        }
+        const livePromoteBlockedMsg = ids.map(id => liveRollbackBaselineById.get(id)?.promoteBlockedMsg || '').find(Boolean);
+        if (livePromoteBlockedMsg) {
+          showFlash(livePromoteBlockedMsg);
+          return;
+        }
         const missingFailedBaseline = failedRollbackIds.some(fid => liveRollbackBaselineById.get(fid)?.status !== 'failed');
         const missingAnyBaseline = !lookupHealthy
           || missingFailedBaseline
@@ -1612,13 +1833,46 @@ export function mountProposalWorkbench(root, {
             proposalType: liveBase.proposalType,
             rowStatus: liveBase.status,
             rowVersion: liveBase.version,
+            // R2-P1-08: Never silently replace or backfill the user-seen updatedAt with an unseen background version!
+            rawUpdatedAt: prevInfo.rawUpdatedAt || null,
+            rollbackOutcomeUnknown: Boolean(liveBase.rollbackOutcomeUnknown || prevInfo.rollbackOutcomeUnknown),
           });
           proposalTypesById.set(id, liveBase.proposalType);
         }
       }
+      if (action === 'retry') {
+        const sumQs = `storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(countryCode)}`;
+        const liveSum = await call(`/ads-auth/proposals/summary?${sumQs}`);
+        if (!isViewActiveForContext(startCtxKey)) return;
+        if (liveSum?.executor && typeof liveSum.executor.enabled === 'boolean') {
+          summaryData = summaryData
+            ? { ...summaryData, executor: { ...summaryData.executor, ...liveSum.executor } }
+            : liveSum;
+          renderHeader();
+          syncPwGuardedButtons();
+        }
+        if (liveSum?.executor?.enabled === false) {
+          showFlash('当前站点执行器已关闭，无法自动重试下发；请先开启执行器后再试。');
+          return;
+        }
+      }
+      const actionBody = { storeId, countryCode, action, ids };
+      if ((action === 'rollback' || action === 'retry') && typeof summaryData?.executor?.enabled === 'boolean') {
+        actionBody.expectedExecutorEnabled = summaryData.executor.enabled;
+      }
+      const expectedUpdatedAt = {};
+      for (const id of ids) {
+        const ts = metaById.get(id)?.rawUpdatedAt;
+        if (typeof ts === 'string' && parseIsoMs(ts) != null) expectedUpdatedAt[id] = ts;
+      }
+      if (Object.keys(expectedUpdatedAt).length !== ids.length) {
+        showFlash('所选记录缺少最新版本时间戳，已暂停提交，请点击「刷新」同步最新数据后再试。');
+        return;
+      }
+      actionBody.expectedUpdatedAt = expectedUpdatedAt;
       const res = await call('/ads-auth/proposals/action', {
         method: 'POST',
-        body: { storeId, countryCode, action, ids },
+        body: actionBody,
       });
       if (!isViewActiveForContext(startCtxKey)) return;
       pwReloadSeq += 1;
@@ -1647,9 +1901,16 @@ export function mountProposalWorkbench(root, {
       } else if (touchedSharedNeg) {
         broadcastGuardSync();
       }
-      const labelMap = { revoke: '撤销', restore: '恢复', retry: '重试', rollback: '发起回滚' };
+      const labelMap = { revoke: '撤销', restore: '恢复', retry: '重试', rollback: '发起回滚', cancel_rollback: '取消回滚并退回失败态' };
+      const isReadonlyRollbackVerify = action === 'rollback'
+        && ids.length > 0
+        && ids.every(id => metaById.get(id)?.rollbackOutcomeUnknown === true);
       if (receipt.complete) {
-        showFlash(`已${labelMap[action] || '处理'} ${receipt.updatedCount} 条${receipt.skippedCount ? `（跳过 ${receipt.skippedCount} 条不合法状态）` : ''}。`);
+        if (isReadonlyRollbackVerify) {
+          showFlash(`已提交只读核实回滚结果请求（共 ${receipt.updatedCount} 条，不会重复写入亚马逊）${receipt.skippedCount ? `（跳过 ${receipt.skippedCount} 条不合法状态）` : ''}。`);
+        } else {
+          showFlash(`已${labelMap[action] || '处理'} ${receipt.updatedCount} 条${receipt.skippedCount ? `（跳过 ${receipt.skippedCount} 条不合法状态）` : ''}。`);
+        }
       } else {
         showFlash('操作已收到响应但回执不完整，结果尚未确认；已暂停所选记录的重复提交，请点击「刷新」核实最新状态。');
       }
@@ -1820,6 +2081,8 @@ export function mountProposalWorkbench(root, {
         if (touchedSharedNeg) broadcastGuardSync();
         showFlash('服务器返回成功状态但回执读取失败，结果尚未确认；已暂停所选记录的重复提交，请点击「刷新」核实最新状态。');
         syncPwGuardedButtons();
+      } else if (isViewActiveForContext(startCtxKey) && Number(e?.status) === 409 && e?.details?.message) {
+        showFlash(e.details.message);
       }
       onError(e);
     } finally {
@@ -2220,9 +2483,18 @@ export function mountProposalWorkbench(root, {
           doneBtn.disabled = true;
           doneBtn.textContent = '处理中…';
           try {
+            if (typeof ob.updatedAt !== 'string' || parseIsoMs(ob.updatedAt) == null) {
+              if (isViewActiveForContext(startCtx)) {
+                doneBtn.disabled = false;
+                doneBtn.textContent = '已处理 ✓';
+                showFlash('该观察提醒缺少最新版本时间戳，已暂停提交，请点击「刷新」后再试。');
+              }
+              return;
+            }
+            const obsBody = { storeId, countryCode: cc, action: 'adopt', ids: [ob.id], expectedUpdatedAt: { [ob.id]: ob.updatedAt } };
             const res = await call('/ads-auth/proposals/action', {
               method: 'POST',
-              body: { storeId, countryCode: cc, action: 'adopt', ids: [ob.id] },
+              body: obsBody,
             });
             if (!isViewActiveForContext(startCtx)) return;
             const receipt = parseActionReceiptStrict(res, [ob.id], 'adopt', new Map([[ob.id, 'observation_alert']]), { storeId, countryCode: cc });
@@ -2521,6 +2793,16 @@ export function mountProposalWorkbench(root, {
       const tdSt = document.createElement('td');
       const sm = STATUS_META[row.status] || { label: row.status, cls: 'pw-badge-muted' };
       tdSt.appendChild(makeBadge(sm.label, sm.cls));
+      if (row.stalePreOpen === true) {
+        const preEl = document.createElement('div');
+        preEl.className = 'pw-subline';
+        const preBadge = makeBadge('开闸前旧单', 'pw-badge-warn');
+        preBadge.title = row.status === 'rolling_back'
+          ? '该回滚单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，可点击「取消回滚」退回失败态后重新处理'
+          : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳';
+        preEl.appendChild(preBadge);
+        tdSt.appendChild(preEl);
+      }
 
       const tdWho = document.createElement('td');
       tdWho.innerHTML = `<div class="pw-mono pw-subline">${shortUser(row.decidedBy)}</div><div class="ads-subtle pw-subline">${fmtDateTime(row.decidedAt || row.updatedAt)}</div>`;
@@ -2534,7 +2816,17 @@ export function mountProposalWorkbench(root, {
       opsWrap.className = 'pw-ops-wrap';
       const isNeg = row.proposalType === 'negative_keyword';
       const isManual = row.proposalType === 'manual';
-      const rowMeta = { proposalType: row.proposalType || '', rowStatus: row.status || '', rowVersion: extractRowVersion(row), renderedPage: renderedLedgerPage };
+      const promoteBlockedMsg = getPromoteRollbackBlockReason(row);
+      const execOff = summaryData?.executor?.enabled === false;
+      const rowMeta = {
+        proposalType: row.proposalType || '',
+        rowStatus: row.status || '',
+        rowVersion: extractRowVersion(row),
+        renderedPage: renderedLedgerPage,
+        rawUpdatedAt: typeof row.updatedAt === 'string' && parseIsoMs(row.updatedAt) != null ? row.updatedAt : null,
+        promoteRollbackBlockReason: promoteBlockedMsg,
+        rollbackOutcomeUnknown: row.executionLog?.rollbackOutcomeUnknown === true,
+      };
       if (row.status === 'approved') {
         const b = document.createElement('button');
         b.type = 'button';
@@ -2567,31 +2859,108 @@ export function mountProposalWorkbench(root, {
         b.className = 'ads-button pw-btn-sm pw-btn-money';
         b.dataset.pwRollback = row.id;
         b.dataset.pwProposalType = row.proposalType || '';
-        b.textContent = '回滚 ↩';
+        if (promoteBlockedMsg) {
+          b.dataset.pwRollbackBlocked = '1';
+          b.textContent = '不可回滚';
+          b.title = promoteBlockedMsg;
+          b.disabled = true;
+        } else {
+          b.textContent = '回滚 ↩';
+          if (execOff) {
+            b.dataset.pwExecOff = '1';
+            b.title = '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动恢复';
+            b.disabled = true;
+          }
+        }
         const msg = isNeg
           ? '执行器将撤下已挂的否定并回读确认。确定发起回滚？'
           : '执行器将把线上数值/状态恢复回修改前的原值并回读确认。确定发起回滚？';
-        b.addEventListener('click', () => doAction('rollback', [row.id], msg, rowMeta));
+        b.addEventListener('click', () => {
+          if (b.dataset.pwRollbackBlocked === '1' || summaryData?.executor?.enabled === false) {
+            showFlash(promoteBlockedMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
+            return;
+          }
+          doAction('rollback', [row.id], msg, rowMeta);
+        });
         opsWrap.appendChild(b);
       } else if (row.status === 'failed') {
+        const isRollbackUnknown = row.executionLog?.rollbackOutcomeUnknown === true;
         const b1 = document.createElement('button');
         b1.type = 'button';
         b1.className = 'ads-button pw-btn-sm';
         b1.dataset.pwRetry = row.id;
         b1.dataset.pwProposalType = row.proposalType || '';
         b1.textContent = '重试';
-        b1.addEventListener('click', () => doAction('retry', [row.id], null, rowMeta));
+        if (isRollbackUnknown) {
+          b1.dataset.pwRollbackUnknown = '1';
+          b1.title = '上次回滚结果尚待核实，禁止普通重试以免重新触发正向修改；请点「核实回滚结果」';
+          b1.disabled = true;
+        } else if (execOff) {
+          b1.dataset.pwExecOff = '1';
+          b1.title = '当前站点执行器已关闭，请先开启执行器后再重试';
+          b1.disabled = true;
+        }
+        b1.addEventListener('click', () => {
+          if (b1.dataset.pwRollbackUnknown === '1') {
+            showFlash('该提案上次回滚结果尚待核实，禁止普通重试以免重新下发正向修改；请点击「核实回滚结果」。');
+            return;
+          }
+          if (summaryData?.executor?.enabled === false) {
+            showFlash('当前站点执行器已关闭，无法自动重试下发；请先开启执行器后再试。');
+            return;
+          }
+          doAction('retry', [row.id], null, rowMeta);
+        });
         const b2 = document.createElement('button');
         b2.type = 'button';
         b2.className = 'ads-button pw-btn-sm pw-btn-money';
         b2.dataset.pwRollback = row.id;
         b2.dataset.pwProposalType = row.proposalType || '';
-        b2.textContent = '回滚 ↩';
-        const msg = isNeg
-          ? '执行器将撤下已挂上的部分并回读确认。确定回滚？'
-          : '执行器将尝试把线上数值/状态恢复回原值并回读确认。确定回滚？';
-        b2.addEventListener('click', () => doAction('rollback', [row.id], msg, rowMeta));
-        opsWrap.append(b1, b2);
+        if (promoteBlockedMsg) {
+          b2.dataset.pwRollbackBlocked = '1';
+          b2.textContent = '不可回滚';
+          b2.title = promoteBlockedMsg;
+          b2.disabled = true;
+        } else {
+          b2.textContent = isRollbackUnknown ? '核实回滚结果 ↩' : '回滚 ↩';
+          if (execOff) {
+            b2.dataset.pwExecOff = '1';
+            b2.title = '当前站点执行器已关闭，请先开启执行器或前往亚马逊后台手动恢复';
+            b2.disabled = true;
+          }
+        }
+        const msg = isRollbackUnknown
+          ? '将只读核实上次回滚是否已在亚马逊生效（不会重复下发写请求）。确定核实？'
+          : (isNeg
+            ? '执行器将撤下已挂上的部分并回读确认。确定回滚？'
+            : '执行器将尝试把线上数值/状态恢复回原值并回读确认。确定回滚？');
+        b2.addEventListener('click', () => {
+          if (b2.dataset.pwRollbackBlocked === '1' || summaryData?.executor?.enabled === false) {
+            showFlash(promoteBlockedMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
+            return;
+          }
+          doAction('rollback', [row.id], msg, rowMeta);
+        });
+        if (isRollbackUnknown) {
+          opsWrap.append(b2);
+        } else {
+          opsWrap.append(b1, b2);
+        }
+      } else if (row.status === 'rolling_back' && row.stalePreOpen === true) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ads-button pw-btn-sm';
+        b.dataset.pwCancelRollback = row.id;
+        b.dataset.pwProposalType = row.proposalType || '';
+        b.textContent = '取消回滚';
+        b.title = '该回滚单发起于执行器关闭期间或本次开闸前，取消后将退回失败态，便于在执行器开启后重新发起回滚或重试';
+        b.addEventListener('click', () => doAction(
+          'cancel_rollback',
+          [row.id],
+          '该回滚单在执行器关闭期间或本次开闸前发起，执行器不会自动处理。确定取消回滚并退回失败态？',
+          rowMeta,
+        ));
+        opsWrap.appendChild(b);
       }
       const logBtn = document.createElement('button');
       logBtn.type = 'button';
@@ -2679,6 +3048,16 @@ export function mountProposalWorkbench(root, {
       const tdSt = document.createElement('td');
       const sm = STATUS_META[row.status] || { label: row.status, cls: 'pw-badge-muted' };
       tdSt.appendChild(makeBadge(sm.label, sm.cls));
+      if (row.stalePreOpen === true) {
+        const preEl = document.createElement('div');
+        preEl.className = 'pw-subline';
+        const preBadge = makeBadge('开闸前旧单', 'pw-badge-warn');
+        preBadge.title = row.status === 'rolling_back'
+          ? '该回滚单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，可点击「取消回滚」退回失败态后重新处理'
+          : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳';
+        preEl.appendChild(preBadge);
+        tdSt.appendChild(preEl);
+      }
 
       const tdReason = document.createElement('td');
       tdReason.className = 'pw-wrap-text';
@@ -2693,7 +3072,13 @@ export function mountProposalWorkbench(root, {
         btn.dataset.pwRestore = row.id;
         btn.dataset.pwProposalType = row.proposalType || '';
         btn.textContent = '恢复';
-        const rowMeta = { proposalType: row.proposalType || '', rowStatus: row.status || '', rowVersion: extractRowVersion(row), renderedPage: renderedIgnoredPage };
+        const rowMeta = {
+          proposalType: row.proposalType || '',
+          rowStatus: row.status || '',
+          rowVersion: extractRowVersion(row),
+          renderedPage: renderedIgnoredPage,
+          rawUpdatedAt: typeof row.updatedAt === 'string' && parseIsoMs(row.updatedAt) != null ? row.updatedAt : null,
+        };
         btn.addEventListener('click', () => doAction('restore', [row.id], null, rowMeta));
         tdOp.appendChild(btn);
       } else {
