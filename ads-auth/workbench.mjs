@@ -1,12 +1,12 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-req013-016';
 import { mountAdsManage } from './ads-manage.mjs?v=20261229-req013-016';
-import { mountCampaignDetail } from './campaign-detail.mjs?v=20261229-req013-016';
+import { mountCampaignDetail } from './campaign-detail.mjs?v=20261230-req019-strat';
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261230-req017-listing';
-import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
-import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-hardening-5items';
+import { mountKbThresholds } from './kb-thresholds.mjs?v=20261230-req019-strat';
+import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-req019-strat';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';
-import { mountOpsCards } from './ops-cards.mjs?v=20261230-req015-windows';
-import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-hardening-5items';
+import { mountOpsCards } from './ops-cards.mjs?v=20261230-req019-strat';
+import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-req019-strat';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261230-req014-history';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
@@ -81,6 +81,16 @@ const messages = {
   INVALID_BID_VALUE: '竞价必须是 0.02 ~ 1000.00 之间且最多两位小数的数字。',
   INVALID_BUDGET_VALUE: '每日预算必须不低于 1.00 且最多两位小数。',
   INVALID_PLACEMENT_VALUE: '广告位加成必须是 0 ~ 900 之间的整数百分比。',
+  MISSING_PLACEMENT_VALUES: '修改竞价策略或广告位加成时必须同时提供完整三个广告位百分比（0 ~ 900 整数），已拦截防误归零。',
+  INVALID_BIDDING_STRATEGY: '竞价策略缺失或不合法，请刷新页面后重试。',
+  UNSUPPORTED_LIVE_BIDDING_STRATEGY: '当前活动为非标准竞价策略（如基于规则/其他）或活动镜像未同步，请前往亚马逊后台修改。',
+  ROLLBACK_CONFLICT_RETRY_BLOCKED: '该提案此前已在亚马逊生效且线上设置已被更改导致回滚拦截，不能点击普通重试以免覆盖线上最新设置；请前往亚马逊后台核对或点击确认保留线上设置。',
+  ROLLBACK_CONFLICT_ALREADY_ACKNOWLEDGED: '该单已人工确认保留亚马逊线上设置并结案，禁止再次发起回滚以免覆盖后续新轮次调整。',
+  ROLLBACK_SUPERSEDED_BY_NEWER_PROPOSAL: '该活动已有更新的竞价策略/广告位执行记录，禁止回滚历史旧单以免覆盖最新设置。',
+  UNRESOLVED_ROLLBACK_CONFLICT_EXISTS: '该活动存在尚未结案的历史回滚冲突/未核实单据，请先在提案台账点击「确认保留线上」后再提交新单。',
+  APPLIED_PROPOSAL_RETRY_BLOCKED: '该提案此前已在亚马逊执行生效，禁止再次点击正向重试；如需撤销请点击回滚或前往亚马逊后台核对。',
+  FORWARD_WRITE_UNVERIFIED_RETRY_BLOCKED: '该提案已向亚马逊下发写入但执行后回读未确认，禁止直接重试以免重复覆盖；请先前往亚马逊后台核实当前配置。',
+  PROPOSAL_NO_CHANGE: '修改后的终值与当前线上值完全一致，无需提交采纳；若不打算调整请取消勾选或点击忽略。',
   INVALID_STATE_VALUE: '仅允许启用（ENABLED）或暂停（PAUSED），绝不允许归档。',
   NEVER_ARCHIVE_POSITIVE_ENTITY: '安全铁律：禁止归档任何正向广告活动或投放，只允许暂停。',
   PAUSE_AND_BUDGET_MUTUALLY_EXCLUSIVE: '同一活动的「收预算」与「暂停活动」二选一，不可同时采纳。',
@@ -127,12 +137,11 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
   const origin = new URL(apiOrigin).origin;
   if (!(origin === 'https://api.amzwn.com' || (demo && /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)))) throw new Error('UNAPPROVED_API_ORIGIN');
 
-  const siteOptionsHtml = SITES.map(s => `<option value="${s.code}">${s.label}</option>`).join('');
   root.innerHTML = `<div class="ads-row ads-hero"><h1>店铺广告接入与<span class="ads-accent">分析</span></h1><span class="ads-subtle">多站点（美国 US · 欧洲五国 DE/FR/ES/IT/UK）· Sponsored Products</span></div>
     <p class="ads-banner" data-demo hidden>本地预览：使用隔离本地数据库，不会改动线上生产环境。</p>
     <div class="ads-row">
       <label>店铺 <select data-store aria-label="店铺"></select></label>
-      <label>站点 <select data-country aria-label="站点">${siteOptionsHtml}</select></label>
+      <label>站点 <select data-country aria-label="站点"></select></label>
       <button class="ads-button" data-refresh>刷新状态</button>
       <nav class="ads-tabs" role="tablist" aria-label="视图切换">
         <button type="button" role="tab" class="ads-tab" data-tab="overview" aria-selected="true">授权与活动日报</button>
@@ -187,6 +196,16 @@ const STANDARD_FETCH_NETWORK_MSG_RE = /^(failed to fetch|load failed|fetch faile
     </section>`;
 
   const el = k => root.querySelector(`[data-${k}]`), say = t => { if (!disposed) el('status').textContent = t; }, error = e => { if (disposed) return; if (e && (e.code === 'CONTEXT_CHANGED' || e.name === 'AbortError')) return; el('error').hidden = !e; el('error').textContent = e ? message(e.code ?? e.message) : ''; };
+  const countrySelectEl = el('country');
+  if (countrySelectEl) {
+    countrySelectEl.replaceChildren();
+    for (const s of SITES) {
+      const opt = document.createElement('option');
+      opt.value = s.code;
+      opt.textContent = s.label;
+      countrySelectEl.appendChild(opt);
+    }
+  }
   el('demo').hidden = !demo;
   const controls = () => {
     if (disposed) return;

@@ -150,7 +150,10 @@ function isActionGuardedInCoord(coord, key, action) {
 const PW_PAGE_SIZE = 50;
 const MAX_PW_CLAMP_ATTEMPTS = 3;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const STRICT_ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+// R10 P0-04: Exact 1:1 Gregorian leap-year ISO-8601 regex matching backend `workbench-api.mjs` (supports minute precision,
+// optional colon in tz offset, and strictly caps tz offset to PG 18 ±15:59 — NEVER diverging on +16:00 or 10:06Z!).
+const ISO_DATE_CALENDAR_PART_FE = '(?:(?:000[1-9]|00[1-9]\\d|0[1-9]\\d{2}|[1-9]\\d{3})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8]))|(?:(?:0[48]|[2468][048]|[13579][26])00|\\d{2}(?:0[48]|[2468][048]|[13579][26]))-02-29)';
+const STRICT_ISO_DATETIME_RE = new RegExp(`^${ISO_DATE_CALENDAR_PART_FE}T(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|[+-](?:0\\d|1[0-5]):?[0-5]\\d)$`);
 const LEDGER_VALID_STATUSES = new Set(['adopted_manual', 'approved', 'executed', 'applied', 'failed', 'rolling_back', 'rolled_back']);
 const ROLLBACK_ELIGIBLE_STATUSES = new Set(['executed', 'applied', 'failed']);
 const POST_ROLLBACK_RETRY_STATUSES = new Set(['adopted_manual', 'approved', 'executed', 'applied']);
@@ -197,25 +200,15 @@ function allowedReceiptToStatuses(action, proposalType = '') {
 function parseIsoMs(v) {
   if (typeof v !== 'string') return null;
   const s = v.trim();
-  const m = STRICT_ISO_DATETIME_RE.exec(s);
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  const h = Number(m[4]);
-  const mi = Number(m[5]);
-  const sec = Number(m[6]);
-  const tz = m[8];
-  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return null;
-  if (tz !== 'Z') {
-    const tzH = Number(tz.slice(1, 3));
-    const tzM = Number(tz.slice(4, 6));
-    if (tzH > 23 || tzM > 59) return null;
-  }
-  const probe = new Date(Date.UTC(y, mo - 1, d));
-  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null;
+  if (!STRICT_ISO_DATETIME_RE.test(s)) return null;
   const ms = Date.parse(s);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function isValidAcknowledgedAtFrontend(rawLog) {
+  const log = rawLog && typeof rawLog === 'object' && !Array.isArray(rawLog) ? rawLog : null;
+  if (!log || typeof log.rollbackConflictAcknowledgedAt !== 'string') return false;
+  return parseIsoMs(log.rollbackConflictAcknowledgedAt) != null;
 }
 
 function extractRowVersion(row) {
@@ -490,7 +483,7 @@ const ACTION_LABELS = {
   update_target_bid: '调整定向竞价',
   pause_target: '暂停投放',
   enable_target: '恢复投放',
-  update_placement: '调整广告位加成',
+  update_placement: '调整竞价策略 / 广告位',
   update_budget: '调整日预算',
   pause_campaign: '暂停活动',
   enable_campaign: '恢复活动',
@@ -537,33 +530,335 @@ function shortUser(u) {
   return s.length > 10 ? `${s.slice(0, 8)}…` : s;
 }
 
+const STRATEGY_LABELS = Object.freeze({
+  LEGACY_FOR_SALES: '动态竞价-仅降低',
+  AUTO_FOR_SALES: '动态竞价-提高和降低',
+  MANUAL: '固定竞价',
+  RULE_BASED: '基于规则',
+  OTHER: '其他',
+});
+
+function formatStrategyLabel(raw) {
+  if (!raw) return '';
+  const code = String(raw).trim().toUpperCase();
+  return STRATEGY_LABELS[code] || code;
+}
+
 function formatOpsVal(action, val, sym = '$') {
   if (!val || typeof val !== 'object') return '—';
-  if (action === 'create_keyword' || val.keywordText != null) {
+  const act = String(action || '').trim().toLowerCase();
+  if (act === 'create_keyword' || (!act && val.keywordText != null)) {
     const mt = String(val.matchType || '').toUpperCase() === 'EXACT' ? '精准' : '词组';
     const bidStr = val.bid != null ? fmtMoney(val.bid, sym) : '—';
     return `${val.keywordText || '—'}（${mt} · ${bidStr}）`;
   }
-  if (action === 'update_budget' || val.budget != null) {
+  // R10 P2-02: Explicit action dispatch FIRST so an `update_placement` payload carrying extra `state`/`budget`/`bid`
+  // NEVER bypasses strict placement validation and falsely renders "启用"!
+  if (act === 'update_placement' || (!act && (val.placements != null || val.placementBidding != null || val.dynamicBidding != null))) {
+    // R5 + R6 + R8 P2-01: 100% strict parity with backend `parseStrictPlacementsValue({ requireAllThree: true })`:
+    // strict integer `/^\d{1,3}$/`, require all 3 standard placements in EVERY representation (NEVER zero-fill incomplete arrays!),
+    // validate non-standard `SITE_*` / `PLACEMENT_*` keys, and reject non-string `placement` or cross-layer mismatches!
+    const parseStrictPct = raw => {
+      if (typeof raw === 'number') return (Number.isInteger(raw) && raw >= 0 && raw <= 900) ? raw : NaN;
+      if (typeof raw === 'string') {
+        const s = raw.trim();
+        if (!/^\d{1,3}$/.test(s)) return NaN;
+        const n = Number(s);
+        return (Number.isInteger(n) && n >= 0 && n <= 900) ? n : NaN;
+      }
+      return NaN;
+    };
+    const ALIAS = { PLACEMENT_TOP: 'PLACEMENT_TOP', TOS: 'PLACEMENT_TOP', PLACEMENT_REST_OF_SEARCH: 'PLACEMENT_REST_OF_SEARCH', ROS: 'PLACEMENT_REST_OF_SEARCH', PLACEMENT_PRODUCT_PAGE: 'PLACEMENT_PRODUCT_PAGE', PP: 'PLACEMENT_PRODUCT_PAGE' };
+    const STD = ['PLACEMENT_TOP', 'PLACEMENT_REST_OF_SEARCH', 'PLACEMENT_PRODUCT_PAGE'];
+    let corrupt = false;
+    const layers = [val];
+    if (Object.hasOwn(val, 'dynamicBidding') && val.dynamicBidding !== undefined) {
+      if (!val.dynamicBidding || typeof val.dynamicBidding !== 'object' || Array.isArray(val.dynamicBidding) || Object.hasOwn(val.dynamicBidding, 'dynamicBidding')) {
+        corrupt = true;
+      } else {
+        layers.push(val.dynamicBidding);
+      }
+    }
+    let resolvedStrat = '';
+    const sources = [];
+    for (const layer of layers) {
+      if (corrupt) break;
+      // R7 P2-01: Strict parity with backend `extractStrategyFromLayer` (same-layer strategy vs biddingStrategy & cross-layer mismatch -> '异常')
+      if (Object.hasOwn(layer, 'strategy') && layer.strategy !== undefined && layer.strategy !== null && typeof layer.strategy !== 'string') { corrupt = true; break; }
+      if (Object.hasOwn(layer, 'biddingStrategy') && layer.biddingStrategy !== undefined && layer.biddingStrategy !== null && typeof layer.biddingStrategy !== 'string') { corrupt = true; break; }
+      const s1 = (typeof layer.strategy === 'string' && layer.strategy.trim() !== '') ? layer.strategy.trim().toUpperCase() : '';
+      const s2 = (typeof layer.biddingStrategy === 'string' && layer.biddingStrategy.trim() !== '') ? layer.biddingStrategy.trim().toUpperCase() : '';
+      if (s1 && s2 && s1 !== s2) { corrupt = true; break; }
+      const sNorm = s1 || s2;
+      if (sNorm) {
+        if (resolvedStrat && resolvedStrat !== sNorm) { corrupt = true; break; }
+        resolvedStrat = sNorm;
+      }
+      if (Object.hasOwn(layer, 'placements') && layer.placements !== undefined) {
+        if (!layer.placements || typeof layer.placements !== 'object' || Array.isArray(layer.placements)) {
+          corrupt = true;
+          break;
+        }
+        const m = new Map();
+        for (const [k, v] of Object.entries(layer.placements)) {
+          const kNorm = String(k || '').trim().toUpperCase();
+          const c = ALIAS[kNorm];
+          if (!c) {
+            if (kNorm.startsWith('SITE_') || kNorm.startsWith('PLACEMENT_')) {
+              if (!Number.isInteger(parseStrictPct(v))) { corrupt = true; break; }
+            }
+            continue;
+          }
+          const p = parseStrictPct(v);
+          if (!Number.isInteger(p) || (m.has(c) && m.get(c) !== p)) { corrupt = true; break; }
+          m.set(c, p);
+        }
+        if (!corrupt && !STD.every(c => m.has(c))) corrupt = true;
+        if (!corrupt) sources.push(m);
+      }
+      if (!corrupt) {
+        const flatEntries = Object.entries(layer).filter(([k]) => {
+          const kNorm = String(k || '').trim().toUpperCase();
+          return Boolean(ALIAS[kNorm]) || kNorm.startsWith('SITE_') || kNorm.startsWith('PLACEMENT_');
+        });
+        const hasFlatStd = flatEntries.some(([k]) => Boolean(ALIAS[String(k || '').trim().toUpperCase()]));
+        if (flatEntries.length) {
+          const m = new Map();
+          for (const [k, v] of flatEntries) {
+            const kNorm = String(k || '').trim().toUpperCase();
+            const c = ALIAS[kNorm];
+            const p = parseStrictPct(v);
+            if (!Number.isInteger(p)) { corrupt = true; break; }
+            if (!c) continue;
+            if (m.has(c) && m.get(c) !== p) { corrupt = true; break; }
+            m.set(c, p);
+          }
+          if (!corrupt && hasFlatStd) {
+            if (!STD.every(c => m.has(c))) corrupt = true;
+            if (!corrupt) sources.push(m);
+          }
+        }
+      }
+      if (!corrupt && Object.hasOwn(layer, 'placementBidding') && layer.placementBidding !== undefined) {
+        if (!Array.isArray(layer.placementBidding) || layer.placementBidding.length === 0) {
+          corrupt = true;
+          break;
+        }
+        const m = new Map();
+        const seenAll = new Map();
+        for (const it of layer.placementBidding) {
+          if (!it || typeof it !== 'object' || Array.isArray(it)) { corrupt = true; break; }
+          const rawC = typeof it.placement === 'string' ? it.placement.trim().toUpperCase() : '';
+          if (!rawC || !Object.hasOwn(it, 'percentage')) { corrupt = true; break; }
+          const p = parseStrictPct(it.percentage);
+          if (!Number.isInteger(p)) { corrupt = true; break; }
+          const c = ALIAS[rawC] || rawC;
+          if (seenAll.has(c) && seenAll.get(c) !== p) { corrupt = true; break; }
+          seenAll.set(c, p);
+          if (ALIAS[rawC]) m.set(ALIAS[rawC], p);
+        }
+        if (!corrupt && !STD.every(c => m.has(c))) corrupt = true;
+        if (!corrupt) sources.push(m);
+      }
+    }
+    if (!corrupt && sources.length === 0) corrupt = true;
+    if (!corrupt && sources.length > 1) {
+      for (const c of STD) {
+        const refVal = sources[0].get(c);
+        for (let i = 1; i < sources.length; i += 1) {
+          if (refVal !== sources[i].get(c)) {
+            corrupt = true;
+            break;
+          }
+        }
+        if (corrupt) break;
+      }
+    }
+    if (corrupt) return '异常';
+    const baseMap = sources[0];
+    const fmtPct = code => (baseMap.has(code) ? `${baseMap.get(code)}%` : '异常');
+    const stratTxt = resolvedStrat ? `${formatStrategyLabel(resolvedStrat)} · ` : '';
+    return `${stratTxt}TOS ${fmtPct('PLACEMENT_TOP')} / ROS ${fmtPct('PLACEMENT_REST_OF_SEARCH')} / PP ${fmtPct('PLACEMENT_PRODUCT_PAGE')}`;
+  }
+  if (act === 'update_budget' || (!act && val.budget != null)) {
     return val.budget != null && Number.isFinite(Number(val.budget)) ? `${fmtMoney(val.budget, sym)}/日` : '—';
   }
-  if (action === 'update_keyword_bid' || action === 'update_target_bid' || action === 'update_bid' || val.bid != null) {
+  if (act === 'update_keyword_bid' || act === 'update_target_bid' || act === 'update_bid' || (!act && val.bid != null)) {
     return val.bid != null && Number.isFinite(Number(val.bid)) ? fmtMoney(val.bid, sym) : '—';
   }
-  if (action === 'pause_campaign' || action === 'enable_campaign' || action === 'pause_target' || action === 'enable_target' || val.state != null) {
+  if (act === 'pause_campaign' || act === 'enable_campaign' || act === 'pause_target' || act === 'enable_target' || (!act && val.state != null)) {
     const s = String(val.state || '').toUpperCase();
     if (s === 'ENABLED') return '启用';
     if (s === 'PAUSED') return '暂停';
     return s || '—';
   }
-  if (action === 'update_placement' || val.placements != null) {
-    const pl = val.placements || {};
-    const t = Number(pl.PLACEMENT_TOP ?? 0);
-    const r = Number(pl.PLACEMENT_REST_OF_SEARCH ?? 0);
-    const p = Number(pl.PLACEMENT_PRODUCT_PAGE ?? 0);
-    return `TOS ${t}% / ROS ${r}% / PP ${p}%`;
-  }
   return '—';
+}
+
+const TERMINAL_SAFE_WI_STATES_FE = new Set(['never_sent', 'explicitly_rejected', 'completed', 'acknowledged_live_kept']);
+const KNOWN_STRATEGY_SET_FE = new Set(['LEGACY_FOR_SALES', 'AUTO_FOR_SALES', 'MANUAL', 'RULE_BASED', 'OTHER']);
+
+function classifyWriteIntentFrontend(rawLog) {
+  const log = rawLog && typeof rawLog === 'object' && !Array.isArray(rawLog) ? rawLog : {};
+  const wi = log.writeIntent && typeof log.writeIntent === 'object' && !Array.isArray(log.writeIntent) ? log.writeIntent : null;
+  const wiPhase = typeof wi?.phase === 'string' ? wi.phase.trim().toLowerCase() : '';
+  const wiState = typeof wi?.state === 'string' ? wi.state.trim().toLowerCase() : '';
+  const wiHasCorruptState = Boolean(wi && Object.hasOwn(wi, 'state') && wi.state != null && typeof wi.state !== 'string');
+  const wiStartMs = wi && typeof wi.startedAt === 'string' ? parseIsoMs(wi.startedAt) : null;
+  const legacyPresent = Object.hasOwn(log, 'writeIntentAt') && log.writeIntentAt != null && (typeof log.writeIntentAt !== 'string' || log.writeIntentAt.trim() !== '');
+  const legacyPhase = typeof log.writeIntentPhase === 'string' ? log.writeIntentPhase.trim().toLowerCase() : '';
+
+  const corruptRbUnk = Object.hasOwn(log, 'rollbackOutcomeUnknown') && log.rollbackOutcomeUnknown != null && typeof log.rollbackOutcomeUnknown !== 'boolean';
+  const corruptFwdUnk = Object.hasOwn(log, 'writeOutcomeUnknown') && log.writeOutcomeUnknown != null && typeof log.writeOutcomeUnknown !== 'boolean';
+  const corruptFwdUnver = Object.hasOwn(log, 'forwardWriteSentUnverified') && log.forwardWriteSentUnverified != null && typeof log.forwardWriteSentUnverified !== 'boolean';
+
+  const hasRbEvidence = Boolean(
+    (typeof log.rollbackAt === 'string' && log.rollbackAt.trim() !== '')
+    || (typeof log.rollbackCancelledAt === 'string' && log.rollbackCancelledAt.trim() !== '')
+    || (typeof log.rolledBackAt === 'string' && log.rolledBackAt.trim() !== '')
+    || log.rollbackOutcomeUnknown === true || corruptRbUnk
+    || log.rollbackConflictBlocked === true || log.rollbackUnverifiedBaseline === true || log.unresolvedRollbackGuard === true,
+  );
+  const wiIsUnresolved = Boolean(
+    wi && (wiHasCorruptState || (wiState !== '' && !TERMINAL_SAFE_WI_STATES_FE.has(wiState)) || (wiState === '' && wiStartMs != null)),
+  );
+  const wiRbLike = wiPhase === 'rollback' || (wiPhase !== 'execute' && hasRbEvidence);
+  const wiUnresolvedRollback = wiIsUnresolved && wiRbLike;
+  const wiUnresolvedForward = wiIsUnresolved && !wiRbLike;
+
+  const legacyRbLike = legacyPhase === 'rollback' || (legacyPhase !== 'execute' && hasRbEvidence);
+  const legacyUnresolvedRollback = legacyPresent && legacyRbLike;
+  const legacyUnresolvedForward = legacyPresent && !legacyRbLike;
+
+  const hasUnresolvedRollbackWrite = Boolean(
+    log.rollbackOutcomeUnknown === true || corruptRbUnk || wiUnresolvedRollback || legacyUnresolvedRollback,
+  );
+  const hasUnresolvedForwardWrite = Boolean(
+    log.writeOutcomeUnknown === true || corruptFwdUnk || log.forwardWriteSentUnverified === true || corruptFwdUnver
+    || wiUnresolvedForward || legacyUnresolvedForward,
+  );
+  return {
+    wi, wiPhase, wiState, wiStartMs, wiIsUnresolved, wiUnresolvedRollback, wiUnresolvedForward,
+    legacyPresent, legacyPhase, legacyUnresolvedRollback, legacyUnresolvedForward,
+    corruptRbUnk, corruptFwdUnk, corruptFwdUnver,
+    hasUnresolvedRollbackWrite, hasUnresolvedForwardWrite,
+    hasAnyUnresolvedWrite: hasUnresolvedRollbackWrite || hasUnresolvedForwardWrite,
+  };
+}
+
+function extractPlacementStrategyFe(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return '';
+  const candidates = [
+    val.strategy,
+    val.biddingStrategy,
+    val.dynamicBidding && typeof val.dynamicBidding === 'object' ? val.dynamicBidding.strategy : null,
+    val.dynamicBidding && typeof val.dynamicBidding === 'object' ? val.dynamicBidding.biddingStrategy : null,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim().toUpperCase();
+  }
+  return '';
+}
+
+function isValidVerifiedLiveSnapshotFrontend(action, liveVal) {
+  const act = String(action || '').trim().toLowerCase();
+  if (!liveVal || typeof liveVal !== 'object' || Array.isArray(liveVal)) return false;
+  if (act === 'update_placement') {
+    // R10 + R11 P2-01: Match backend `hasCompletePlacementValue` — recognize `strategy`, `biddingStrategy`,
+    // `dynamicBidding.strategy`, AND `dynamicBidding.biddingStrategy`!
+    const strat = extractPlacementStrategyFe(liveVal);
+    if (!KNOWN_STRATEGY_SET_FE.has(strat)) return false;
+    return formatOpsVal('update_placement', liveVal) !== '异常';
+  }
+  if (act === 'update_budget') {
+    return typeof liveVal.budget === 'number' && Number.isFinite(liveVal.budget) && liveVal.budget >= 1;
+  }
+  if (act === 'update_bid' || act === 'update_keyword_bid' || act === 'update_target_bid') {
+    return typeof liveVal.bid === 'number' && Number.isFinite(liveVal.bid) && liveVal.bid >= 0.02 && liveVal.bid <= 1000;
+  }
+  if (act === 'pause_campaign' || act === 'enable_campaign' || act === 'pause_target' || act === 'enable_target') {
+    const st = typeof liveVal.state === 'string' ? liveVal.state.trim().toUpperCase() : '';
+    return st === 'ENABLED' || st === 'PAUSED';
+  }
+  return false;
+}
+
+function isVerifiedRollbackUnknownFreshFrontend(rawLog, ci) {
+  const log = rawLog && typeof rawLog === 'object' && !Array.isArray(rawLog) ? rawLog : {};
+  if (!ci.hasUnresolvedRollbackWrite || ci.corruptRbUnk) return false;
+  // R10 P0-02: Never allow ack when ANY unresolved/corrupt forward write exists!
+  if (ci.hasUnresolvedForwardWrite) return false;
+  if (log.rollbackUnknownLiveMismatchAckEligible !== true) return false;
+  if (ci.legacyUnresolvedRollback || ci.legacyPresent) return false;
+  if (ci.wiUnresolvedRollback && ci.wiState !== 'outcome_unknown' && ci.wiState !== 'abandoned_unknown') return false;
+  const verifiedMs = typeof log.rollbackUnknownVerifiedAt === 'string' ? parseIsoMs(log.rollbackUnknownVerifiedAt) : null;
+  if (verifiedMs == null) return false;
+  if (ci.wiUnresolvedRollback && ci.wi?.startedAt != null && String(ci.wi.startedAt).trim() !== '' && ci.wiStartMs == null) return false;
+  const attemptTs = [
+    typeof log.rollbackAt === 'string' ? parseIsoMs(log.rollbackAt) : null,
+    typeof log.rollbackCancelledAt === 'string' ? parseIsoMs(log.rollbackCancelledAt) : null,
+    typeof log.executedAt === 'string' ? parseIsoMs(log.executedAt) : null,
+    typeof log.forwardExecutedAt === 'string' ? parseIsoMs(log.forwardExecutedAt) : null,
+    typeof log.appliedAt === 'string' ? parseIsoMs(log.appliedAt) : null,
+    // R11 P0-02 Case C: Include ANY valid `wi.startedAt` (including `execute/completed` newer than `verifiedAt`!)
+    ci.wiStartMs,
+  ];
+  for (const ts of attemptTs) {
+    if (ts != null && verifiedMs < ts) return false;
+  }
+  return true;
+}
+
+// R11 P1-03 + P2-01: Exact frontend mirror of backend `parseLiveDynamicBiddingStrict` (accepts Amazon omitting 0% placements!)
+function parseLiveDynamicBiddingFrontend(rawDb) {
+  if (!rawDb || typeof rawDb !== 'object' || Array.isArray(rawDb)) return null;
+  if (Object.hasOwn(rawDb, 'biddingStrategy') && rawDb.biddingStrategy !== undefined) return null;
+  const ALIAS = { PLACEMENT_TOP: 'PLACEMENT_TOP', TOS: 'PLACEMENT_TOP', PLACEMENT_REST_OF_SEARCH: 'PLACEMENT_REST_OF_SEARCH', ROS: 'PLACEMENT_REST_OF_SEARCH', PLACEMENT_PRODUCT_PAGE: 'PLACEMENT_PRODUCT_PAGE', PP: 'PLACEMENT_PRODUCT_PAGE' };
+  for (const k of Object.keys(rawDb)) {
+    const kn = String(k || '').trim().toUpperCase();
+    if (ALIAS[kn] || kn.startsWith('SITE_') || kn.startsWith('PLACEMENT_')) return null;
+  }
+  const strat = typeof rawDb.strategy === 'string' ? rawDb.strategy.trim().toUpperCase() : '';
+  if (!KNOWN_STRATEGY_SET_FE.has(strat)) return null;
+  const map = { PLACEMENT_TOP: 0, PLACEMENT_REST_OF_SEARCH: 0, PLACEMENT_PRODUCT_PAGE: 0 };
+  if (Object.hasOwn(rawDb, 'placementBidding') && rawDb.placementBidding !== undefined) {
+    if (!Array.isArray(rawDb.placementBidding)) return null;
+    const seen = new Map();
+    for (const it of rawDb.placementBidding) {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+      const rc = typeof it.placement === 'string' ? it.placement.trim().toUpperCase() : '';
+      const p = typeof it.percentage === 'number' ? it.percentage : (typeof it.percentage === 'string' && /^\d{1,3}$/.test(it.percentage.trim()) ? Number(it.percentage.trim()) : NaN);
+      if (!rc || !Number.isInteger(p) || p < 0 || p > 900) return null;
+      const c = ALIAS[rc] || rc;
+      if (seen.has(c) && seen.get(c) !== p) return null;
+      seen.set(c, p);
+      if (Object.hasOwn(map, c)) map[c] = p;
+    }
+  }
+  return { strategy: strat, placements: map };
+}
+
+// R11 P2-01 + P1-03: Mirror backend `validatePlacementHistoricalBaselineSync` so frontend ack button matches API 100%!
+function isPlacementBaselineHealthyFrontend(row, exLog) {
+  if (!row || String(row.action || '').trim().toLowerCase() !== 'update_placement') return true;
+  if (!isValidVerifiedLiveSnapshotFrontend('update_placement', row.currentValue)) return false;
+  if (!isValidVerifiedLiveSnapshotFrontend('update_placement', row.proposedValue)) return false;
+  const curFmt = formatOpsVal('update_placement', row.currentValue);
+  const propFmt = formatOpsVal('update_placement', row.proposedValue);
+  if (Object.hasOwn(exLog, 'preDynamicBidding')) {
+    const parsedPre = parseLiveDynamicBiddingFrontend(exLog.preDynamicBidding);
+    if (!parsedPre || formatOpsVal('update_placement', parsedPre) !== curFmt) return false;
+  }
+  if (Object.hasOwn(exLog, 'postDynamicBidding')) {
+    const parsedPost = parseLiveDynamicBiddingFrontend(exLog.postDynamicBidding);
+    if (!parsedPost || formatOpsVal('update_placement', parsedPost) !== propFmt) return false;
+  }
+  if (Object.hasOwn(exLog, 'readbackValue')) {
+    const rb = exLog.readbackValue;
+    if (!isValidVerifiedLiveSnapshotFrontend('update_placement', rb)) return false;
+    if (formatOpsVal('update_placement', rb) !== propFmt) return false;
+  }
+  return true;
 }
 
 function getRowDisplayObject(row) {
@@ -799,7 +1094,7 @@ export function mountProposalWorkbench(root, {
       renderedPage: fromIgnored ? renderedIgnoredPage : renderedLedgerPage,
       rawUpdatedAt: typeof src.updatedAt === 'string' && parseIsoMs(src.updatedAt) != null ? src.updatedAt : null,
       promoteRollbackBlockReason: getPromoteRollbackBlockReason(src),
-      rollbackOutcomeUnknown: src.executionLog?.rollbackOutcomeUnknown === true,
+      rollbackOutcomeUnknown: classifyWriteIntentFrontend(src.executionLog).hasUnresolvedRollbackWrite,
     };
   };
   const isLocalNonNegGuarded = (key, action) => {
@@ -1404,7 +1699,7 @@ export function mountProposalWorkbench(root, {
     const locked = busy || pageSwitching;
     const execOff = summaryData?.executor?.enabled === false;
     for (const b of root.querySelectorAll('[data-pw-revoke]')) {
-      b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwRevoke, 'revoke');
+      b.disabled = b.dataset.pwRevokeBlocked === '1' || locked || isPwActionGuarded(s, c, b.dataset.pwRevoke, 'revoke');
     }
     for (const b of root.querySelectorAll('[data-pw-rollback]')) {
       const blocked = b.dataset.pwRollbackBlocked === '1';
@@ -1417,9 +1712,17 @@ export function mountProposalWorkbench(root, {
       b.disabled = locked || blocked || execOff || isPwActionGuarded(s, c, b.dataset.pwRollback, 'rollback');
     }
     for (const b of root.querySelectorAll('[data-pw-retry]')) {
-      b.dataset.pwExecOff = execOff ? '1' : '0';
-      b.title = execOff ? '当前站点执行器已关闭，请先开启执行器后再重试' : '';
-      b.disabled = locked || execOff || isPwActionGuarded(s, c, b.dataset.pwRetry, 'retry');
+      const retryBlocked = b.dataset.pwRollbackConflict === '1'
+        || b.dataset.pwRollbackUnknown === '1'
+        || b.dataset.pwRetryBlocked === '1';
+      b.dataset.pwExecOff = (!retryBlocked && execOff) ? '1' : '0';
+      if (!retryBlocked) {
+        b.title = execOff ? '当前站点执行器已关闭，请先开启执行器后再重试' : '';
+      }
+      b.disabled = locked || retryBlocked || execOff || isPwActionGuarded(s, c, b.dataset.pwRetry, 'retry');
+    }
+    for (const b of root.querySelectorAll('[data-pw-ack-conflict]')) {
+      b.disabled = locked;
     }
     for (const b of root.querySelectorAll('[data-pw-cancel-rollback]')) {
       b.disabled = locked || isPwActionGuarded(s, c, b.dataset.pwCancelRollback, 'cancel_rollback');
@@ -1740,7 +2043,7 @@ export function mountProposalWorkbench(root, {
                   version: ver,
                   rawUpdatedAt: typeof lr.updatedAt === 'string' && parseIsoMs(lr.updatedAt) != null ? lr.updatedAt : null,
                   promoteBlockedMsg: getPromoteRollbackBlockReason(lr),
-                  rollbackOutcomeUnknown: lr.executionLog?.rollbackOutcomeUnknown === true,
+                  rollbackOutcomeUnknown: classifyWriteIntentFrontend(lr.executionLog).hasUnresolvedRollbackWrite,
                 });
                 neededSet.delete(lr.id);
               }
@@ -1857,6 +2160,13 @@ export function mountProposalWorkbench(root, {
         }
       }
       const actionBody = { storeId, countryCode, action, ids };
+      const isReadonlyRollbackVerifyReq = action === 'rollback'
+        && ids.length > 0
+        && ids.every(id => metaById.get(id)?.rollbackOutcomeUnknown === true);
+      if (isReadonlyRollbackVerifyReq) {
+        // R10 P0-04: Explicit server-enforced read-only verification flag (NEVER silently downgrades to active PUT!)
+        actionBody.readOnlyVerify = true;
+      }
       if ((action === 'rollback' || action === 'retry') && typeof summaryData?.executor?.enabled === 'boolean') {
         actionBody.expectedExecutorEnabled = summaryData.executor.enabled;
       }
@@ -2790,6 +3100,7 @@ export function mountProposalWorkbench(root, {
       const tdAct = document.createElement('td');
       tdAct.textContent = ACTION_LABELS[row.action] || row.action;
 
+      const rowCi = classifyWriteIntentFrontend(row.executionLog);
       const tdSt = document.createElement('td');
       const sm = STATUS_META[row.status] || { label: row.status, cls: 'pw-badge-muted' };
       tdSt.appendChild(makeBadge(sm.label, sm.cls));
@@ -2799,13 +3110,21 @@ export function mountProposalWorkbench(root, {
         const preBadge = makeBadge('开闸前旧单', 'pw-badge-warn');
         preBadge.title = row.status === 'rolling_back'
           ? '该回滚单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，可点击「取消回滚」退回失败态后重新处理'
-          : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳';
+          : (rowCi.hasAnyUnresolvedWrite
+            ? '该排队单存在在途或未决写入凭证，禁止撤回以免掩盖线上改动；执行器将在下次轮询时自动零写入收敛并转人工核实'
+            : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳');
         preEl.appendChild(preBadge);
         tdSt.appendChild(preEl);
       }
 
       const tdWho = document.createElement('td');
-      tdWho.innerHTML = `<div class="pw-mono pw-subline">${shortUser(row.decidedBy)}</div><div class="ads-subtle pw-subline">${fmtDateTime(row.decidedAt || row.updatedAt)}</div>`;
+      const whoUser = document.createElement('div');
+      whoUser.className = 'pw-mono pw-subline';
+      whoUser.textContent = shortUser(row.decidedBy);
+      const whoTime = document.createElement('div');
+      whoTime.className = 'ads-subtle pw-subline';
+      whoTime.textContent = fmtDateTime(row.decidedAt || row.updatedAt);
+      tdWho.append(whoUser, whoTime);
 
       const tdDet = document.createElement('td');
       tdDet.className = 'pw-wrap-text';
@@ -2825,21 +3144,38 @@ export function mountProposalWorkbench(root, {
         renderedPage: renderedLedgerPage,
         rawUpdatedAt: typeof row.updatedAt === 'string' && parseIsoMs(row.updatedAt) != null ? row.updatedAt : null,
         promoteRollbackBlockReason: promoteBlockedMsg,
-        rollbackOutcomeUnknown: row.executionLog?.rollbackOutcomeUnknown === true,
+        rollbackOutcomeUnknown: rowCi.hasUnresolvedRollbackWrite,
       };
+      const isOpsOrManualRow = ['bid_adjust', 'placement_adjust', 'budget_adjust', 'pause_entity', 'manual'].includes(row.proposalType);
+      const fwdUnverifiedRollbackBlockedMsg = (isOpsOrManualRow && !rowCi.hasUnresolvedRollbackWrite && rowCi.hasUnresolvedForwardWrite)
+        ? '该单正向写入结果尚待核实或存在异常标记，禁止直接自动回滚以免覆盖线上设置，请先前往亚马逊后台核实。'
+        : '';
       if (row.status === 'approved') {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'ads-button pw-btn-sm';
         b.dataset.pwRevoke = row.id;
         b.dataset.pwProposalType = row.proposalType || '';
-        b.textContent = '撤回';
+        if (rowCi.hasAnyUnresolvedWrite) {
+          b.dataset.pwRevokeBlocked = '1';
+          b.textContent = '在途不可撤';
+          b.title = '该单存在在途或未决写入凭证，禁止撤回以免掩盖线上改动，请等待执行器只读收敛或前往亚马逊后台核实';
+          b.disabled = true;
+        } else {
+          b.textContent = '撤回';
+        }
         const msg = isNeg
           ? '确定撤回这张排队中的单子？将回到待处理并从否词库移除。'
           : (isManual
             ? '确定撤回这条排队中的人工单？将直接标记为已忽略，不会下发亚马逊。'
             : '确定撤回这张排队中的单子？将回到待处理，不会下发亚马逊。');
-        b.addEventListener('click', () => doAction('revoke', [row.id], msg, rowMeta));
+        b.addEventListener('click', () => {
+          if (b.dataset.pwRevokeBlocked === '1') {
+            showFlash(b.title);
+            return;
+          }
+          doAction('revoke', [row.id], msg, rowMeta);
+        });
         opsWrap.appendChild(b);
       } else if (row.status === 'adopted_manual') {
         const b = document.createElement('button');
@@ -2859,10 +3195,11 @@ export function mountProposalWorkbench(root, {
         b.className = 'ads-button pw-btn-sm pw-btn-money';
         b.dataset.pwRollback = row.id;
         b.dataset.pwProposalType = row.proposalType || '';
-        if (promoteBlockedMsg) {
+        const appliedRollbackBlockMsg = promoteBlockedMsg || fwdUnverifiedRollbackBlockedMsg;
+        if (appliedRollbackBlockMsg) {
           b.dataset.pwRollbackBlocked = '1';
           b.textContent = '不可回滚';
-          b.title = promoteBlockedMsg;
+          b.title = appliedRollbackBlockMsg;
           b.disabled = true;
         } else {
           b.textContent = '回滚 ↩';
@@ -2877,23 +3214,62 @@ export function mountProposalWorkbench(root, {
           : '执行器将把线上数值/状态恢复回修改前的原值并回读确认。确定发起回滚？';
         b.addEventListener('click', () => {
           if (b.dataset.pwRollbackBlocked === '1' || summaryData?.executor?.enabled === false) {
-            showFlash(promoteBlockedMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
+            showFlash(appliedRollbackBlockMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
             return;
           }
           doAction('rollback', [row.id], msg, rowMeta);
         });
         opsWrap.appendChild(b);
       } else if (row.status === 'failed') {
-        const isRollbackUnknown = row.executionLog?.rollbackOutcomeUnknown === true;
+        // R9 + R10 P0-02 + P0-03 + P1-04 + P2-01 + P2-02: 100% parity with backend!
+        const exLog = row.executionLog && typeof row.executionLog === 'object' ? row.executionLog : {};
+        const exCi = rowCi;
+        const isRollbackUnknown = exCi.hasUnresolvedRollbackWrite;
+        const isUnverifiedBaseline = exLog.rollbackUnverifiedBaseline === true;
+        const isRollbackConflict = exLog.rollbackConflictBlocked === true;
+        const hasUnresolvedGuard = exLog.unresolvedRollbackGuard === true;
+        const isConflictAcked = isValidAcknowledgedAtFrontend(exLog);
+        const isAppliedAlready = !isUnverifiedBaseline && !isRollbackConflict && !hasUnresolvedGuard && Boolean(exLog.appliedAt);
+        const isOpsOrManual = isOpsOrManualRow;
+        const isForwardUnverified = !isUnverifiedBaseline && !isRollbackConflict && !hasUnresolvedGuard && !isAppliedAlready && (
+          exLog.forwardWriteSentUnverified === true
+          || exCi.corruptFwdUnver
+          || (isOpsOrManual && (exCi.hasUnresolvedForwardWrite || Boolean(exLog.executedAt) || Boolean(exLog.forwardExecutedAt)))
+        );
         const b1 = document.createElement('button');
         b1.type = 'button';
         b1.className = 'ads-button pw-btn-sm';
         b1.dataset.pwRetry = row.id;
         b1.dataset.pwProposalType = row.proposalType || '';
         b1.textContent = '重试';
-        if (isRollbackUnknown) {
+        if (isConflictAcked) {
+          // R8 P0-02: Once acknowledged keeping live settings, PERMANENTLY disable BOTH Retry AND Rollback!
+          b1.dataset.pwRetryBlocked = '1';
+          b1.dataset.pwConflictAcked = '1';
+          b1.textContent = '已确认结案';
+          b1.title = '该单已人工确认保留亚马逊线上设置并结案，永久禁止再次发起正向重试或回滚';
+          b1.disabled = true;
+        } else if (isRollbackUnknown) {
           b1.dataset.pwRollbackUnknown = '1';
           b1.title = '上次回滚结果尚待核实，禁止普通重试以免重新触发正向修改；请点「核实回滚结果」';
+          b1.disabled = true;
+        } else if (isUnverifiedBaseline) {
+          // R2 P2-02: Distinct message for unverified/missing baseline (never mislabeled as post-applied conflict!)
+          b1.dataset.pwRetryBlocked = '1';
+          b1.title = '该单执行结果未核实或缺少完整可信生效基准，禁止普通重试以免重复覆盖；请先前往亚马逊后台核实';
+          b1.disabled = true;
+        } else if (isRollbackConflict || hasUnresolvedGuard) {
+          b1.dataset.pwRollbackConflict = '1';
+          b1.dataset.pwRetryBlocked = '1';
+          b1.title = '该单存在尚未结案的回滚冲突保护，禁止普通重试以免重复下发覆盖线上设置';
+          b1.disabled = true;
+        } else if (isAppliedAlready) {
+          b1.dataset.pwRetryBlocked = '1';
+          b1.title = '该单此前已在亚马逊执行生效，禁止再次点击正向重试；如需撤销请点击回滚或前往亚马逊后台核对';
+          b1.disabled = true;
+        } else if (isForwardUnverified) {
+          b1.dataset.pwRetryBlocked = '1';
+          b1.title = '该单已向亚马逊下发写入但执行后回读未确认，禁止直接重试以免重复覆盖；请先前往亚马逊后台核实';
           b1.disabled = true;
         } else if (execOff) {
           b1.dataset.pwExecOff = '1';
@@ -2903,6 +3279,14 @@ export function mountProposalWorkbench(root, {
         b1.addEventListener('click', () => {
           if (b1.dataset.pwRollbackUnknown === '1') {
             showFlash('该提案上次回滚结果尚待核实，禁止普通重试以免重新下发正向修改；请点击「核实回滚结果」。');
+            return;
+          }
+          if (b1.dataset.pwRollbackConflict === '1') {
+            showFlash('线上竞价设置已被修改导致回滚拦截，禁止点击重试以免重复下发正向修改，请核实线上设置。');
+            return;
+          }
+          if (b1.dataset.pwRetryBlocked === '1') {
+            showFlash(b1.title || '该单状态不支持普通重试，请先前往亚马逊后台核实。');
             return;
           }
           if (summaryData?.executor?.enabled === false) {
@@ -2916,10 +3300,14 @@ export function mountProposalWorkbench(root, {
         b2.className = 'ads-button pw-btn-sm pw-btn-money';
         b2.dataset.pwRollback = row.id;
         b2.dataset.pwProposalType = row.proposalType || '';
-        if (promoteBlockedMsg) {
+        const ackedRollbackBlockedMsg = isConflictAcked
+          ? '该单已人工确认保留亚马逊线上设置并结案，禁止再次发起回滚以免覆盖后续新轮次调整。'
+          : '';
+        const effectiveRollbackBlockedMsg = ackedRollbackBlockedMsg || promoteBlockedMsg || fwdUnverifiedRollbackBlockedMsg;
+        if (effectiveRollbackBlockedMsg) {
           b2.dataset.pwRollbackBlocked = '1';
-          b2.textContent = '不可回滚';
-          b2.title = promoteBlockedMsg;
+          b2.textContent = isConflictAcked ? '已确认结案' : '不可回滚';
+          b2.title = effectiveRollbackBlockedMsg;
           b2.disabled = true;
         } else {
           b2.textContent = isRollbackUnknown ? '核实回滚结果 ↩' : '回滚 ↩';
@@ -2936,7 +3324,7 @@ export function mountProposalWorkbench(root, {
             : '执行器将尝试把线上数值/状态恢复回原值并回读确认。确定回滚？');
         b2.addEventListener('click', () => {
           if (b2.dataset.pwRollbackBlocked === '1' || summaryData?.executor?.enabled === false) {
-            showFlash(promoteBlockedMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
+            showFlash(effectiveRollbackBlockedMsg || '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。');
             return;
           }
           doAction('rollback', [row.id], msg, rowMeta);
@@ -2945,6 +3333,58 @@ export function mountProposalWorkbench(root, {
           opsWrap.append(b2);
         } else {
           opsWrap.append(b1, b2);
+        }
+        const isVerifiedUnknownMismatchAckable = isRollbackUnknown
+          && isPlacementBaselineHealthyFrontend(row, exLog)
+          && isVerifiedRollbackUnknownFreshFrontend(exLog, exCi)
+          && isValidVerifiedLiveSnapshotFrontend(row.action, exLog.rollbackUnknownVerifiedLiveValue)
+          && !isUnverifiedBaseline;
+        const canShowAckBtn = (
+          isVerifiedUnknownMismatchAckable
+          || (!isRollbackUnknown && !exCi.hasUnresolvedForwardWrite && (isRollbackConflict || isUnverifiedBaseline || hasUnresolvedGuard))
+        ) && !isConflictAcked;
+        if (canShowAckBtn) {
+          const ackBtn = document.createElement('button');
+          ackBtn.type = 'button';
+          ackBtn.className = 'ads-button pw-btn-sm';
+          ackBtn.dataset.pwAckConflict = row.id;
+          ackBtn.textContent = '确认保留线上';
+          ackBtn.title = '确认保留亚马逊当前最新设置（不写回原值），解除该活动后续 AI 建议阻塞';
+          ackBtn.addEventListener('click', async () => {
+            if (busy || pageSwitching) return;
+            if (typeof window !== 'undefined' && !window.confirm('确认保留亚马逊当前线上竞价设置？确认后本单将结案并禁止再次回滚，同时解除该活动后续 AI 建议阻塞（不会向亚马逊发送写请求）。')) return;
+            busy = true;
+            syncPwGuardedButtons();
+            showFlash('');
+            try {
+              const reqBody = {
+                storeId: getStoreId(),
+                countryCode: getCountryCode(),
+                action: 'ack_rollback_conflict',
+                ids: [row.id],
+              };
+              if (rowMeta.rawUpdatedAt) reqBody.expectedUpdatedAt = { [row.id]: rowMeta.rawUpdatedAt };
+              const res = await call('/ads-auth/proposals/action', { method: 'POST', body: reqBody });
+              // R7 P2-04: Verify backend receipt actually updated this row (`acknowledgedConflict === true`) before claiming success!
+              const ackConfirmed = Array.isArray(res?.updated)
+                && res.updated.some(u => u?.id === row.id && u?.acknowledgedConflict === true);
+              if (ackConfirmed) {
+                showFlash('已确认保留亚马逊当前线上设置并结案，该活动后续 AI 建议已恢复正常生成。');
+              } else {
+                showFlash('确认结案未生效（该单状态可能已变化或无需结案），已刷新台账，请核对最新状态。');
+              }
+            } catch (err) {
+              onError(err);
+              showFlash(err?.details?.message || err?.code || '确认失败，请刷新重试。');
+            } finally {
+              busy = false;
+              syncPwGuardedButtons();
+              await reload();
+            }
+          });
+          opsWrap.appendChild(ackBtn);
+        } else if (isConflictAcked) {
+          opsWrap.appendChild(makeBadge('已确认保留线上', 'pw-badge-muted'));
         }
       } else if (row.status === 'rolling_back' && row.stalePreOpen === true) {
         const b = document.createElement('button');
@@ -3045,6 +3485,7 @@ export function mountProposalWorkbench(root, {
       const tdAct = document.createElement('td');
       tdAct.textContent = ACTION_LABELS[row.action] || row.action;
 
+      const rowCi = classifyWriteIntentFrontend(row.executionLog);
       const tdSt = document.createElement('td');
       const sm = STATUS_META[row.status] || { label: row.status, cls: 'pw-badge-muted' };
       tdSt.appendChild(makeBadge(sm.label, sm.cls));
@@ -3054,7 +3495,9 @@ export function mountProposalWorkbench(root, {
         const preBadge = makeBadge('开闸前旧单', 'pw-badge-warn');
         preBadge.title = row.status === 'rolling_back'
           ? '该回滚单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，可点击「取消回滚」退回失败态后重新处理'
-          : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳';
+          : (rowCi.hasAnyUnresolvedWrite
+            ? '该排队单存在在途或未决写入凭证，禁止撤回以免掩盖线上改动；执行器将在下次轮询时自动零写入收敛并转人工核实'
+            : '该排队单发起于执行器关闭期间或本次开闸前，执行器不会自动执行，请撤回后重新采纳');
         preEl.appendChild(preBadge);
         tdSt.appendChild(preEl);
       }

@@ -424,18 +424,26 @@ export function mountKeywordPromote(root, {
     head.append(headLeft, headRight);
     card.appendChild(head);
 
-    // Stats strip
+    // Stats strip (R2 P2-03: pure DOM nodes, zero dynamic innerHTML)
     const stats = document.createElement('div');
     stats.className = 'kp-stats-bar';
     const cpaStr = ev.cpa != null ? fmtMoney(ev.cpa, sym) : '—';
     const affStr = ev.affordableCpa != null ? fmtMoney(ev.affordableCpa, sym) : '—';
-    stats.innerHTML = `
-      <span>近 ${ev.windowDays || 30} 天：出单长尾词 <strong class="pw-mono">${fmtNum(ev.termCount ?? (ev.topTerms?.length || 0))}</strong> 个</span>
-      <span>合计订单 <strong class="pw-mono">${fmtNum(ev.totalOrders)}</strong> 单</span>
-      <span>合计点击 <strong class="pw-mono">${fmtNum(ev.totalClicks)}</strong></span>
-      <span>合计花费 <strong class="pw-mono">${fmtMoney(ev.totalCost, sym)}</strong></span>
-      <span>合计 CPA <strong class="pw-mono">${cpaStr}</strong>（可承受 ${affStr}）</span>
-    `;
+    const addStatSpan = (prefix, boldVal, suffix = '') => {
+      const sp = document.createElement('span');
+      sp.append(document.createTextNode(prefix));
+      const st = document.createElement('strong');
+      st.className = 'pw-mono';
+      st.textContent = String(boldVal);
+      sp.append(st);
+      if (suffix) sp.append(document.createTextNode(suffix));
+      stats.appendChild(sp);
+    };
+    addStatSpan(`近 ${ev.windowDays || 30} 天：出单长尾词 `, fmtNum(ev.termCount ?? (ev.topTerms?.length || 0)), ' 个');
+    addStatSpan('合计订单 ', fmtNum(ev.totalOrders), ' 单');
+    addStatSpan('合计点击 ', fmtNum(ev.totalClicks));
+    addStatSpan('合计花费 ', fmtMoney(ev.totalCost, sym));
+    addStatSpan('合计 CPA ', cpaStr, `（可承受 ${affStr}）`);
     card.appendChild(stats);
 
     // Reason
@@ -598,18 +606,30 @@ export function mountKeywordPromote(root, {
       }
       const execOff = data?.executor?.enabled === false;
       const isRollbackUnknown = item.executionLog?.rollbackOutcomeUnknown === true;
+      const isRetryBlockedByApplied = item.executionLog?.rollbackConflictBlocked === true
+        || Boolean(item.executionLog?.appliedAt)
+        || item.executionLog?.forwardWriteSentUnverified === true;
       if (item.status === 'failed' && !isRollbackUnknown) {
         const retryBtn = document.createElement('button');
         retryBtn.type = 'button';
         retryBtn.className = 'ads-button';
         retryBtn.dataset.kpRetry = item.id;
         retryBtn.textContent = '重试';
-        if (execOff) {
+        if (isRetryBlockedByApplied) {
+          retryBtn.disabled = true;
+          retryBtn.dataset.kpRetryBlocked = '1';
+          retryBtn.title = item.executionLog?.forwardWriteSentUnverified === true
+            ? '该拓词单已下发创建但回读未确认，禁止直接重试以免重复建词；请前往亚马逊后台核实'
+            : '该拓词单此前已执行生效，禁止再次点击正向重试；如需撤销请点击回滚或前往亚马逊后台核对';
+        } else if (execOff) {
           retryBtn.disabled = true;
           retryBtn.dataset.kpExecOff = '1';
           retryBtn.title = '当前站点执行器已关闭，请先开启执行器后再重试';
         }
-        retryBtn.addEventListener('click', () => runAction('retry', [item.id]));
+        retryBtn.addEventListener('click', () => {
+          if (retryBtn.dataset.kpRetryBlocked === '1') return;
+          runAction('retry', [item.id]);
+        });
         actions.appendChild(retryBtn);
       }
       if (['applied', 'executed', 'failed'].includes(item.status)) {

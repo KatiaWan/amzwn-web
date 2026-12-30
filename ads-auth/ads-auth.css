@@ -4039,3 +4039,105 @@
     white-space: normal;
   }
 }
+
+/* Req #019 Tier 2: Bidding strategy badge, read-only risk alert & manual switcher (strictly --amz-* tokens) */
+#ads-workbench .oc-sec-head-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#ads-workbench .oc-strategy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-ink, #17201e);
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  white-space: nowrap;
+}
+#ads-workbench .oc-strategy-badge.oc-strategy-auto {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: color-mix(in srgb, var(--amz-money, #9a5d12) 38%, transparent);
+}
+#ads-workbench .oc-strategy-badge.oc-strategy-locked {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+  border-style: dashed;
+}
+#ads-workbench .oc-strategy-alert {
+  margin: 6px 0 8px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border: 1px solid var(--amz-line, #e0e3de);
+}
+#ads-workbench .oc-strategy-alert-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: color-mix(in srgb, var(--amz-money, #9a5d12) 38%, transparent);
+}
+#ads-workbench .oc-strategy-alert-attn {
+  background: var(--amz-attn-soft, #fbe7ee);
+  color: var(--amz-attn, #b42352);
+  border-color: color-mix(in srgb, var(--amz-attn, #b42352) 35%, transparent);
+}
+#ads-workbench .oc-strategy-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  margin: 6px 0 8px;
+  border-radius: 8px;
+  background: var(--amz-panel-2, #f7f8f6);
+  border: 1px solid var(--amz-line, #e0e3de);
+}
+#ads-workbench .oc-strategy-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .oc-strategy-cur {
+  font-weight: 500;
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .oc-strategy-select {
+  min-width: 170px;
+  max-width: 100%;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+#ads-workbench .oc-strategy-select.oc-input-edited {
+  border-color: var(--amz-brand, #173a39);
+  background: var(--amz-brand-soft, #e2ebe9);
+  font-weight: 600;
+}
+#ads-workbench .oc-strategy-warn {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .oc-strategy-hint {
+  font-size: 12px;
+}
+#ads-workbench .oc-eff-warn {
+  color: var(--amz-money, #9a5d12);
+}
+@media (max-width: 720px) {
+  #ads-workbench .oc-sec-head-meta,
+  #ads-workbench .oc-strategy-row,
+  #ads-workbench .oc-strategy-label {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+}

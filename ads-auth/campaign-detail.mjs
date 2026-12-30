@@ -41,7 +41,7 @@ const EXEC_ACTION_LABEL = Object.freeze({
   update_target_bid: '调整定向竞价',
   pause_target: '暂停投放',
   enable_target: '恢复投放',
-  update_placement: '调整广告位加成',
+  update_placement: '调整竞价策略 / 广告位',
   update_budget: '调整日预算',
   pause_campaign: '暂停活动',
   enable_campaign: '恢复活动',
@@ -299,7 +299,15 @@ function buildTrendSvg(dailyTrend, curCtx = null) {
   wrap.append(svg);
   const legend = document.createElement('div');
   legend.className = 'cd-chart-legend';
-  legend.innerHTML = `<span><i class="cd-dot-cost"></i>每日花费（${curCode}，左轴）</span><span><i class="cd-dot-order"></i>订单（单，右轴）</span>`;
+  const spanCost = document.createElement('span');
+  const dotCost = document.createElement('i');
+  dotCost.className = 'cd-dot-cost';
+  spanCost.append(dotCost, document.createTextNode(`每日花费（${curCode}，左轴）`));
+  const spanOrd = document.createElement('span');
+  const dotOrd = document.createElement('i');
+  dotOrd.className = 'cd-dot-order';
+  spanOrd.append(dotOrd, document.createTextNode('订单（单，右轴）'));
+  legend.append(spanCost, spanOrd);
   wrap.append(legend);
   return wrap;
 }

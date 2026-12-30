@@ -28,6 +28,9 @@ function formatThresholdError(err) {
   if (code === 'MANAGER_PERMISSION_REQUIRED') {
     return '仅管理员可修改「执行器开关」和「单日写操作上限」。';
   }
+  if (code === 'GLOBAL_THRESHOLDS_STALE_CONFLICT' || code === 'GLOBAL_THRESHOLDS_VERSION_REQUIRED') {
+    return d?.message || '全站阈值刚刚已被其他管理员修改（包括执行器开关或单日写上限），已拦截本次保存以防覆盖，请先点击「刷新」核对后再保存。';
+  }
   return `保存未完成（${code}），请稍后重试。`;
 }
 
@@ -342,16 +345,28 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
     if (!storeId || !data || saving) return;
     const canManage = resolveCanManage();
     const managerOnlySet = resolveManagerOnlySet();
+    // R8 P1-05: Submit ONLY actually changed threshold keys (never re-sending stale `executor_enabled` / `executor_daily_write_limit`
+    // from an older open admin tab!) and pass optimistic `expectedGlobalVersion` for backend lock-protected OCC!
     const values = {};
     for (const def of data.definitions || []) {
       if (!canManage && managerOnlySet.has(def.key)) continue;
       const input = root.querySelector(`[data-gth-input="${def.key}"]`);
       if (!input || input.disabled) continue;
-      values[def.key] = Number(input.value);
+      const nextNum = Number(input.value);
+      const prevNum = Number(data.globalValues?.[def.key] ?? def.defaultValue);
+      if (Object.is(nextNum, prevNum) || (Number.isFinite(nextNum) && Number.isFinite(prevNum) && nextNum === prevNum)) {
+        continue;
+      }
+      values[def.key] = nextNum;
+    }
+    if (!Object.keys(values).length) {
+      el('error').hidden = true;
+      el('status').textContent = '阈值未发生变化，无需保存。';
+      return;
     }
     const countryCode = activeCountry();
     const wasExecutorOn = Number(data.globalValues?.executor_enabled ?? 0) === 1;
-    if (canManage && values.executor_enabled === 1 && !wasExecutorOn) {
+    if (canManage && Object.hasOwn(values, 'executor_enabled') && values.executor_enabled === 1 && !wasExecutorOn) {
       const storeLabel = (typeof getStoreName === 'function' ? getStoreName() : '') || storeId;
       const ok = typeof window === 'undefined' || window.confirm(
         `打开后，你在 AI 提案工作台点的采纳会直接改亚马逊后台。确定打开 ${storeLabel} ${countryCode}？`,
@@ -361,15 +376,30 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
         if (sel) sel.value = '0';
         return;
       }
+    } else if (canManage && Object.hasOwn(values, 'executor_enabled') && values.executor_enabled === 0 && wasExecutorOn) {
+      // R7 P1-03: Explicitly disclose the final send-permit linearization boundary when closing the executor!
+      const storeLabel = (typeof getStoreName === 'function' ? getStoreName() : '') || storeId;
+      const ok = typeof window === 'undefined' || window.confirm(
+        `关闭 ${storeLabel} ${countryCode} 执行器后，将立即停止领取新单与 429 重试；但在关闭瞬间已通过最终校验并获许可进入发包阶段的单个请求可能仍会完成，请以提案台账执行日志为准。确定关闭？`,
+      );
+      if (!ok) {
+        const sel = root.querySelector('[data-gth-input="executor_enabled"]');
+        if (sel) sel.value = '1';
+        return;
+      }
     }
     saving = true;
     el('save').disabled = true;
     el('error').hidden = true;
     el('status').textContent = '正在保存全站阈值并同步重算本周作战总表…';
     try {
+      const reqBody = { storeId, countryCode, values };
+      if (typeof data.globalVersion === 'string' && data.globalVersion.trim() !== '') {
+        reqBody.expectedGlobalVersion = data.globalVersion.trim();
+      }
       const res = await call('/ads-auth/kb/thresholds/global', {
         method: 'POST',
-        body: { storeId, countryCode, values },
+        body: reqBody,
       });
       if (disposed) return;
       data = res;
