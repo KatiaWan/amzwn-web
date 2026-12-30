@@ -2619,6 +2619,16 @@
   color: var(--amz-brand, #173a39);
   border: 1px dashed rgba(23, 58, 57, 0.36);
 }
+#ads-workbench .kb-upill-highlight {
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-brand, #173a39);
+  border: 1px solid var(--amz-brand, #173a39);
+}
+#ads-workbench .kb-upill-highlight-bag {
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-brand, #173a39);
+  border: 1px dashed var(--amz-brand, #173a39);
+}
 #ads-workbench .kb-upill-sp {
   background: var(--amz-ok-soft, #e2f1e8);
   color: var(--amz-ok, #2a7f53);
@@ -2678,6 +2688,33 @@
   font-size: 15px;
   color: var(--amz-ink, #17201e);
 }
+#ads-workbench .kb-usage-drawer-head .ads-button {
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-width: 56px;
+}
+#ads-workbench .kb-usage-refresh-feedback {
+  margin: 6px 0 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+#ads-workbench .kb-usage-refresh-feedback.is-error {
+  background: var(--amz-attn-soft, #fbe7ee);
+  border: 1px solid rgba(214, 61, 108, 0.35);
+  color: var(--amz-attn, #d63d6c);
+}
+#ads-workbench .kb-usage-refresh-feedback.is-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  border: 1px solid rgba(154, 93, 18, 0.32);
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .kb-usage-refresh-feedback.is-ok {
+  background: var(--amz-ok-soft, #e2f1e8);
+  border: 1px solid rgba(42, 127, 83, 0.3);
+  color: var(--amz-ok, #2a7f53);
+}
 #ads-workbench .kb-usage-drawer-sub {
   margin: 3px 0 0;
   font-size: 12px;
@@ -2717,6 +2754,8 @@
   line-height: 1.5;
   margin-top: 6px;
   color: var(--amz-ink, #17201e);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 #ads-workbench .kb-usage-snippet-head {
   display: flex;
@@ -2769,6 +2808,121 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.6;
+}
+#ads-workbench .kb-usage-legacy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: var(--amz-money-soft, #fbf1e1);
+  border: 1px solid rgba(154, 93, 18, 0.28);
+  color: var(--amz-money, #9a5d12);
+  font-size: 12px;
+  line-height: 1.45;
+}
+#ads-workbench .kb-usage-subhead {
+  margin: 10px 0 2px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .kb-usage-expand-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  color: var(--amz-brand, #173a39);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#ads-workbench .kb-usage-attr-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin-top: 6px;
+}
+#ads-workbench .kb-usage-attr-row {
+  display: grid;
+  grid-template-columns: minmax(92px, 132px) minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--amz-panel, #ffffff);
+  border: 1px solid var(--amz-line, #e0e3de);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+#ads-workbench .kb-usage-attr-row.is-hit {
+  border-color: rgba(23, 58, 57, 0.35);
+  background: var(--amz-brand-soft, #e2ebe9);
+}
+#ads-workbench .kb-usage-attr-key {
+  font-weight: 600;
+  color: var(--amz-sub, #56605c);
+  overflow-wrap: anywhere;
+}
+#ads-workbench .kb-usage-attr-val {
+  color: var(--amz-ink, #17201e);
+  overflow-wrap: anywhere;
+}
+#ads-workbench .kb-usage-attr-more {
+  margin-top: 6px;
+  padding-block: 2px;
+}
+#ads-workbench .kb-usage-attr-more > summary {
+  font-size: 11.5px;
+  color: var(--amz-brand, #173a39);
+  font-weight: 600;
+}
+#ads-workbench .kb-profile-raw-details {
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 8px;
+  background: var(--amz-panel-2, #f7f8f6);
+  padding: 8px 12px;
+}
+#ads-workbench .kb-profile-raw-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .kb-profile-raw-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#ads-workbench .kb-profile-raw-info {
+  font-size: 11.5px;
+}
+#ads-workbench .kb-profile-raw-bullets {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  #ads-workbench .kb-usage-attr-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
 }
 
 /* Multi-version vzmore cost selector in KB margins card (--amz-* tokens) */

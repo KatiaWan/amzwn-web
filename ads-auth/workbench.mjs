@@ -1,7 +1,7 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-req013-016';
 import { mountAdsManage } from './ads-manage.mjs?v=20261229-req013-016';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261229-req013-016';
-import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261228-help-ab';
+import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261230-req017-listing';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261228-help-ab';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-hardening-5items';
 import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';

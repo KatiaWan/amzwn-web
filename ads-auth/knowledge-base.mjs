@@ -164,6 +164,8 @@ function formatKbError(err) {
     AI_AUTH_COOLDOWN: '大模型密钥鉴权失败已触发 10 分钟熔断，请检查服务器 .env 的 ARK_API_KEY。',
     AI_AUTH_FAILED: '大模型密钥鉴权失败，请检查服务器 .env 的 ARK_API_KEY。',
     MANUAL_NOTES_TOO_LONG: '人工补充定位说明不能超过 4000 字。',
+    MANUAL_NOTES_VERSION_CONFLICT: '人工说明已被其他页面更新，你的本地草稿已保留；核对云端最新版本后可再次点击「保存说明」。',
+    INVALID_MANUAL_VERSION: '人工说明版本号格式无效，请刷新页面后重试。',
     KB_SETTINGS_STALE: '当前知识库配置已被他人更新，请先刷新页面后再保存或采纳。',
     SETTINGS_VERSION_REQUIRED: '缺少知识库配置版本号，请刷新页面后重试。',
     INVALID_SETTINGS_VERSION: '知识库配置版本号格式无效，请刷新页面后重试。',
@@ -243,7 +245,312 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   let saving = false;
   let profileMap = new Map();
   let selectedProfileAsin = '';
-  let profileBusy = false;
+  let profileRegenOpSeq = 0;
+  let activeRegenOpId = 0;
+  let profileLoadFailed = false;
+  let profileLoading = false;
+  let profileGenNotice = null; // { type: 'error'|'warn', text: string, asin?: string } | null
+  let profileLoadErrorMsg = null;
+  const manualDrafts = new Map(); // `${storeId}\0${countryCode}\0${kbId}\0${asin}` -> { text, rev, baseManualVersion }
+  let manualDraftRev = 0;
+  const saveSeqByDraftKey = new Map(); // dKey -> monotonic save request seq (blocks out-of-order overwrites)
+  const activeSaveKeys = new Set(); // dKeys currently saving
+  const manualSaveStatusByKey = new Map(); // dKey -> ASIN-scoped status text
+  const manualSaveErrorByKey = new Map(); // dKey -> ASIN-scoped save error text (R3 P2-09)
+  const manualConflictByKey = new Map(); // dKey -> { cloudVersion, cloudNotes } (R4-P1-05)
+  const confirmedManualByKey = new Map(); // dKey -> { manualNotes, manualUpdatedAt, manualVersion, saveEpoch, getEpoch } (R3/R4/R5 P1-05)
+  const blocklistSyncByKey = new Map(); // dKey -> last blocklistSync payload (R3 P2-09)
+  const blocklistSyncDoneByKey = new Map(); // dKey -> { text, kbId, refreshStatus } (R4 P2-06)
+  const blocklistSyncOpSeqByKey = new Map(); // dKey -> monotonic op seq (R4 P2-06)
+  const activeBlocklistAddByKey = new Map(); // dKey -> active myOpSeq (R4 P2-06)
+  const kbKeywordListsQueue = new Map(); // kbId -> serialized promise tail (R4 P2-06)
+  const confirmedSettingsByKb = new Map(); // `${storeId}\0${cc}\0${kbId}` -> monotonic confirmed { settingsVersion, blocklistKeywords, manualCoreKeywords, allowlistKeywords } (R4 P2-06)
+  const listDraftRev = { manualCore: 0, allowlist: 0, blocklist: 0 }; // per-field monotonic edit rev (R9-P2-02)
+  const listDirtyByField = { manualCore: false, allowlist: false, blocklist: false }; // tracks user edits including intentional clears (R9-P2-02)
+  const negRefreshSeqByScope = new Map(); // scopeKey ('global' | 'sync:<dKey>') -> per-scope monotonic seq (R4 P2-06)
+  const activeNegRefreshByKey = new Map(); // dKey -> active per-scope refresh seq (R4 P2-06)
+  let marginRequestedWeek = undefined; // undefined=unloaded, null=default current, 'YYYY-MM-DD'=explicit week (R5-P2-02)
+  let usageDrawerSeq = 0;
+  let usageDrawerFeedback = null; // { type: 'error'|'warn'|'ok', text, asin } | null
+  let battleRefreshStaleError = null; // { text, asin, kbId, weekStart } | null (R3 P2-03: persists across drawer reopen!)
+  const pendingGeneratedAfterRefByAsin = new Map(); // `${storeId}\0${cc}\0${asin}` -> { minRequiredRef, strictlyAfterRef } (R5-P1-01)
+
+  const getConfirmedKbSettingsKey = (storeId, cc, kbId) => (storeId && cc && kbId ? `${storeId}\0${cc}\0${kbId}` : null);
+
+  function recordConfirmedKbSettings(storeId, cc, kbId, nextSettings) {
+    const key = getConfirmedKbSettingsKey(storeId, cc, kbId);
+    const ver = Number(nextSettings?.settingsVersion || 0);
+    if (!key || !Number.isInteger(ver) || ver < 1) return;
+    const prev = confirmedSettingsByKb.get(key);
+    if (prev && prev.settingsVersion > ver) return;
+    confirmedSettingsByKb.set(key, {
+      settingsVersion: ver,
+      manualCoreKeywords: Array.isArray(nextSettings.manualCoreKeywords) ? [...nextSettings.manualCoreKeywords] : (prev?.manualCoreKeywords || []),
+      allowlistKeywords: Array.isArray(nextSettings.allowlistKeywords) ? [...nextSettings.allowlistKeywords] : (prev?.allowlistKeywords || []),
+      blocklistKeywords: Array.isArray(nextSettings.blocklistKeywords) ? [...nextSettings.blocklistKeywords] : (prev?.blocklistKeywords || []),
+    });
+  }
+
+  function isListingRefSatisfyingGenGuard(ref, guard) {
+    if (!guard) return true;
+    if (guard.minRequiredRef) {
+      return compareListingVersionRefs(ref, guard.minRequiredRef) >= 0;
+    }
+    if (guard.strictlyAfterRef) {
+      return compareListingVersionRefs(ref, guard.strictlyAfterRef) > 0;
+    }
+    return true;
+  }
+
+  const isRegenBusy = () => activeRegenOpId !== 0;
+  const isManualSaving = dKey => Boolean(dKey && activeSaveKeys.has(dKey));
+
+  // R4-P2-06: Serialize per-KB keyword-lists mutations so clicking a new sync bar or manual lists-save
+  // while an older write is in flight cleanly awaits the updated settingsVersion & blocklist instead of colliding with 409!
+  function enqueueKbKeywordListsOp(kbId, taskFn) {
+    const prev = kbKeywordListsQueue.get(kbId) || Promise.resolve();
+    const next = prev.then(() => taskFn(), () => taskFn());
+    const settled = next.finally(() => {
+      if (kbKeywordListsQueue.get(kbId) === settled) kbKeywordListsQueue.delete(kbId);
+    });
+    kbKeywordListsQueue.set(kbId, settled);
+    return next;
+  }
+
+  // R4-P2-06: Invalidate any pending/in-flight/completed blocklist sync state when a new manual-notes version starts or arrives!
+  function invalidateBlocklistSyncForKey(dKey) {
+    if (!dKey) return;
+    blocklistSyncOpSeqByKey.set(dKey, (blocklistSyncOpSeqByKey.get(dKey) || 0) + 1);
+    blocklistSyncByKey.delete(dKey);
+    blocklistSyncDoneByKey.delete(dKey);
+    activeBlocklistAddByKey.delete(dKey);
+    activeNegRefreshByKey.delete(dKey);
+    const scopeKey = `sync:${dKey}`;
+    negRefreshSeqByScope.set(scopeKey, (negRefreshSeqByScope.get(scopeKey) || 0) + 1);
+  }
+
+  /**
+   * Unicode-safe character slice (R4-P2-07: never splits a UTF-16 surrogate pair -> `isWellFormed() === true`).
+   */
+  function safeSliceChars(raw, maxLen) {
+    const s = String(raw ?? '');
+    if (!Number.isFinite(maxLen) || maxLen <= 0) return '';
+    let end = Math.min(s.length, Math.floor(maxLen));
+    if (end > 0 && end < s.length) {
+      const code = s.charCodeAt(end - 1);
+      if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
+    }
+    const sliced = end < s.length ? s.slice(0, end) : s;
+    return typeof sliced.toWellFormed === 'function' ? sliced.toWellFormed() : sliced;
+  }
+
+  /**
+   * Unified monotonic-version + server-timestamp merge for `manualNotes` across BOTH GET and POST (R4-P1-05).
+   * Compares integer `manualVersion` FIRST (solves same-millisecond conflicts deterministically),
+   * then falls back to `manualUpdatedAt` ms without letting stale same-ms POST overwrite a newer GET!
+   */
+  function mergeManualFieldByVersion(existing, incoming, { incomingWinsTie = false, preferExistingOnNoTimestamp = false } = {}) {
+    const exNotes = existing?.manualNotes ?? '';
+    const exUpdatedAt = existing?.manualUpdatedAt ?? null;
+    const exVer = Number.isInteger(existing?.manualVersion) && existing.manualVersion >= 0 ? existing.manualVersion : null;
+    const inNotes = incoming?.manualNotes ?? '';
+    const inUpdatedAt = incoming?.manualUpdatedAt ?? null;
+    const inVer = Number.isInteger(incoming?.manualVersion) && incoming.manualVersion >= 0 ? incoming.manualVersion : null;
+
+    if (exVer !== null && inVer !== null) {
+      if (inVer > exVer) return { manualNotes: inNotes, manualUpdatedAt: inUpdatedAt, manualVersion: inVer, picked: 'incoming' };
+      if (inVer < exVer) return { manualNotes: exNotes, manualUpdatedAt: exUpdatedAt, manualVersion: exVer, picked: 'existing' };
+    }
+    const exMs = typeof exUpdatedAt === 'string' && exUpdatedAt ? Date.parse(exUpdatedAt) : NaN;
+    const inMs = typeof inUpdatedAt === 'string' && inUpdatedAt ? Date.parse(inUpdatedAt) : NaN;
+    const hasEx = Number.isFinite(exMs);
+    const hasIn = Number.isFinite(inMs);
+    if (hasEx && hasIn) {
+      if (inMs > exMs) return { manualNotes: inNotes, manualUpdatedAt: inUpdatedAt, manualVersion: inVer ?? exVer, picked: 'incoming' };
+      if (inMs < exMs) return { manualNotes: exNotes, manualUpdatedAt: exUpdatedAt, manualVersion: exVer ?? inVer, picked: 'existing' };
+      return incomingWinsTie
+        ? { manualNotes: inNotes, manualUpdatedAt: inUpdatedAt, manualVersion: inVer ?? exVer, picked: 'incoming' }
+        : { manualNotes: exNotes, manualUpdatedAt: exUpdatedAt, manualVersion: exVer ?? inVer, picked: 'existing' };
+    }
+    if (hasIn && !hasEx) {
+      return { manualNotes: inNotes, manualUpdatedAt: inUpdatedAt, manualVersion: inVer ?? exVer, picked: 'incoming' };
+    }
+    if (hasEx && !hasIn) {
+      return { manualNotes: exNotes, manualUpdatedAt: exUpdatedAt, manualVersion: exVer ?? inVer, picked: 'existing' };
+    }
+    return preferExistingOnNoTimestamp
+      ? { manualNotes: exNotes, manualUpdatedAt: exUpdatedAt, manualVersion: exVer ?? inVer, picked: 'existing' }
+      : { manualNotes: inNotes, manualUpdatedAt: inUpdatedAt, manualVersion: inVer ?? exVer, picked: 'incoming' };
+  }
+
+  function profileAutoFreshnessMs(p) {
+    if (!p || typeof p !== 'object') return -1;
+    const ts = [
+      p.listingFetchedAt,
+      p.listingRaw?.fetchedAt,
+      p.listingRaw?.lastSummaryAttemptAt,
+      p.generatedAt,
+    ]
+      .map(v => (typeof v === 'string' ? Date.parse(v) : NaN))
+      .filter(Number.isFinite);
+    return ts.length ? Math.max(...ts) : -1;
+  }
+
+  // R5-P1-01 & R4-P1-05: Unified Listing version comparator across profileMap, usageMeta, and 409 conflict profiles.
+  // Compares presence -> schemaVersion -> listing timestamp ms -> monotonic fetchOrderId (BigInt, pg_xid preferred).
+  function normalizeListingVersionRef(obj) {
+    if (!obj || typeof obj !== 'object') {
+      return { hasProfile: false, schemaVersion: 0, updatedMs: -1, fetchOrderId: null, fetchOrderScope: null };
+    }
+    const isUsageMeta = Object.hasOwn(obj, 'hasProfile') || Object.hasOwn(obj, 'profileUpdatedAt');
+    const hasNumericUpdatedMs = typeof obj.updatedMs === 'number' && Number.isFinite(obj.updatedMs) && obj.updatedMs >= 0;
+    const hasProfile = isUsageMeta
+      ? Boolean(obj.hasProfile)
+      : Boolean(obj.listingFetchedAt || obj.listingRaw?.fetchedAt || obj.schemaVersion || obj.listingFetchOrderId || obj.listingRaw?.fetchOrderId || hasNumericUpdatedMs);
+    const schemaVersion = Number(obj.schemaVersion ?? obj.listingRaw?.schemaVersion ?? 0);
+    const rawTime = isUsageMeta
+      ? obj.profileUpdatedAt
+      : (obj.listingFetchedAt || obj.listingRaw?.fetchedAt || obj.generatedAt || null);
+    const parsedMs = typeof rawTime === 'string' && rawTime ? Date.parse(rawTime) : NaN;
+    // R5-P1-01 (Scene D): Strictly idempotent — preserve existing `updatedMs` when already normalized!
+    const updatedMs = Number.isFinite(parsedMs) ? parsedMs : (hasNumericUpdatedMs ? obj.updatedMs : -1);
+    const rawOrderId = obj.listingFetchOrderId ?? obj.fetchOrderId ?? obj.listingRaw?.fetchOrderId ?? obj.fetchSeq ?? obj.listingRaw?.fetchSeq ?? null;
+    const fetchOrderId = (typeof rawOrderId === 'string' || typeof rawOrderId === 'number') && /^\d+$/.test(String(rawOrderId))
+      ? String(rawOrderId)
+      : null;
+    const rawOrderScope = obj.listingFetchOrderScope ?? obj.fetchOrderScope ?? obj.listingRaw?.fetchOrderScope ?? null;
+    // R8-P1-01: Strictly match backend `product-profile.mjs:1107` & `usage-position.mjs:520` —
+    // missing `fetchOrderScope` on legacy `fetchSeq` defaults to `'local_seq'`, NEVER promoted to `'pg_xid'`!
+    const fetchOrderScope = typeof rawOrderScope === 'string' && rawOrderScope.trim()
+      ? rawOrderScope.trim()
+      : (fetchOrderId ? 'local_seq' : null);
+    return {
+      hasProfile,
+      schemaVersion: Number.isFinite(schemaVersion) ? schemaVersion : 0,
+      updatedMs: Number.isFinite(updatedMs) ? updatedMs : -1,
+      fetchOrderId,
+      fetchOrderScope,
+    };
+  }
+
+  function compareListingVersionRefs(a, b) {
+    const ra = normalizeListingVersionRef(a);
+    const rb = normalizeListingVersionRef(b);
+    if (ra.hasProfile !== rb.hasProfile) return ra.hasProfile ? 1 : -1;
+    if (!ra.hasProfile && !rb.hasProfile) return 0;
+    // R4-P1-07 & R8-P1-01: ONLY compare `BigInt(fetchOrderId)` FIRST when BOTH sides explicitly declare `pg_xid`
+    // (never promote unscoped legacy `fetchSeq` to `pg_xid`!).
+    if (ra.fetchOrderId && rb.fetchOrderId && ra.fetchOrderScope === 'pg_xid' && rb.fetchOrderScope === 'pg_xid') {
+      const ba = BigInt(ra.fetchOrderId);
+      const bb = BigInt(rb.fetchOrderId);
+      if (ba !== bb) return ba > bb ? 1 : -1;
+    }
+    if (ra.schemaVersion !== rb.schemaVersion) return ra.schemaVersion > rb.schemaVersion ? 1 : -1;
+    if (ra.updatedMs >= 0 && rb.updatedMs >= 0 && ra.updatedMs !== rb.updatedMs) {
+      return ra.updatedMs > rb.updatedMs ? 1 : -1;
+    }
+    if (ra.fetchOrderId && rb.fetchOrderId) {
+      if (ra.fetchOrderScope === rb.fetchOrderScope) {
+        const ba = BigInt(ra.fetchOrderId);
+        const bb = BigInt(rb.fetchOrderId);
+        if (ba !== bb) return ba > bb ? 1 : -1;
+      } else if (ra.fetchOrderScope === 'pg_xid') {
+        return 1;
+      } else if (rb.fetchOrderScope === 'pg_xid') {
+        return -1;
+      }
+    } else if (ra.fetchOrderId && !rb.fetchOrderId) {
+      return 1;
+    } else if (!ra.fetchOrderId && rb.fetchOrderId) {
+      return -1;
+    }
+    return 0;
+  }
+
+  function compareProfileAutoFreshness(incoming, prev) {
+    const verCmp = compareListingVersionRefs(incoming, prev);
+    if (verCmp !== 0) return verCmp;
+    const inMs = profileAutoFreshnessMs(incoming);
+    const prevMs = profileAutoFreshnessMs(prev);
+    if (inMs !== prevMs) return inMs > prevMs ? 1 : -1;
+    return 0;
+  }
+
+  function getManualDraftKey(asin = selectedProfileAsin, kbIdSnap = selectedId, ccSnap = countryCode, storeIdSnap = getStoreId()) {
+    if (!storeIdSnap || !ccSnap || !kbIdSnap || !asin) return null;
+    return `${storeIdSnap}\0${ccSnap}\0${kbIdSnap}\0${asin}`;
+  }
+
+  function formatKbErrorCode(code) {
+    return formatKbError({ code: code || 'REQUEST_FAILED' });
+  }
+
+  function renderProfileAlerts() {
+    const errEl = el('profile-error');
+    if (!errEl) return;
+    const dKey = getManualDraftKey(selectedProfileAsin);
+    const msgs = [];
+    if (profileGenNotice?.text && (!profileGenNotice.asin || profileGenNotice.asin === selectedProfileAsin)) {
+      msgs.push(profileGenNotice.text);
+    }
+    const manualErr = dKey ? manualSaveErrorByKey.get(dKey) : null;
+    if (manualErr) msgs.push(manualErr);
+    if (profileLoadErrorMsg) msgs.push(profileLoadErrorMsg);
+    const conflict = dKey ? manualConflictByKey.get(dKey) : null;
+    if (!msgs.length && !conflict) {
+      errEl.hidden = true;
+      errEl.replaceChildren();
+      return;
+    }
+    errEl.hidden = false;
+    errEl.replaceChildren();
+    if (msgs.length) {
+      const span = document.createElement('span');
+      span.textContent = msgs.join(' ｜ ');
+      errEl.append(span);
+    }
+    if (conflict && dKey) {
+      const actions = document.createElement('span');
+      actions.style.display = 'inline-flex';
+      actions.style.gap = '6px';
+      actions.style.marginLeft = '8px';
+      actions.style.flexWrap = 'wrap';
+      const btnUseCloud = document.createElement('button');
+      btnUseCloud.type = 'button';
+      btnUseCloud.className = 'ads-button kb-btn-xs';
+      btnUseCloud.dataset.kbManualAdoptCloud = '1';
+      btnUseCloud.textContent = '放弃草稿采用云端版';
+      btnUseCloud.addEventListener('click', () => {
+        manualDrafts.delete(dKey);
+        manualConflictByKey.delete(dKey);
+        manualSaveErrorByKey.delete(dKey);
+        manualSaveStatusByKey.set(dKey, '已切换为最新云端人工说明');
+        renderProductProfile();
+      });
+      const btnRebase = document.createElement('button');
+      btnRebase.type = 'button';
+      btnRebase.className = 'ads-button kb-btn-xs';
+      btnRebase.dataset.kbManualRebaseDraft = '1';
+      btnRebase.textContent = '按最新云端版本继续保存我的草稿';
+      btnRebase.addEventListener('click', () => {
+        const curDraft = manualDrafts.get(dKey);
+        const curConf = confirmedManualByKey.get(dKey);
+        const curProf = profileMap.get(selectedProfileAsin);
+        const latestVer = Number.isInteger(curConf?.manualVersion)
+          ? curConf.manualVersion
+          : (Number.isInteger(curProf?.manualVersion) ? curProf.manualVersion : conflict.cloudVersion);
+        if (curDraft && Number.isInteger(latestVer)) {
+          manualDrafts.set(dKey, { ...curDraft, baseManualVersion: latestVer });
+        }
+        manualConflictByKey.delete(dKey);
+        manualSaveErrorByKey.delete(dKey);
+        renderProfileAlerts();
+        el('profile-manual-save')?.click();
+      });
+      actions.append(btnUseCloud, btnRebase);
+      errEl.append(actions);
+    }
+  }
 
   function formatProfileTime(iso) {
     if (!iso) return '尚未自动建档';
@@ -251,6 +558,253 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       return `生成于 ${new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(iso))}`;
     } catch {
       return `生成于 ${String(iso).slice(0, 16)}`;
+    }
+  }
+
+  const LISTING_ATTR_LABELS = Object.freeze({
+    cpu_model: '处理器型号',
+    processor_description: '处理器说明',
+    ram_memory: '运行内存',
+    hard_disk: '硬盘规格',
+    memory_storage_capacity: '存储容量',
+    storage_capacity_maximum: '最大扩展容量',
+    graphics_coprocessor: '显卡芯片',
+    graphics_description: '显卡说明',
+    graphics_ram: '显存规格',
+    operating_system: '操作系统',
+    operating_system_family: '系统家族',
+    connectivity_technology: '连接技术',
+    hardware_interface: '硬件接口',
+    video_output_interface: '视频输出接口',
+    model_series: '产品系列',
+    model_name: '产品型号',
+    model_number: '型号编号',
+    size: '规格/配置',
+    set_name: '套装配置',
+    included_components: '装箱清单',
+    compatible_devices: '兼容设备',
+    specific_uses_for_product: '适用场景',
+    recommended_uses_for_product: '推荐用途',
+    special_feature: '特色功能',
+    personal_computer_design_type: '主机形态',
+    color: '颜色',
+    style: '风格',
+    item_type_keyword: '类目关键词',
+    memory_clock_speed: '内存频率',
+    memory_speed: '内存速率',
+    system_ram_type: '内存类型',
+    total_usb_ports: 'USB 接口总数',
+    total_usb_3_0_ports: 'USB 3.0 接口数',
+    total_usb_2_0_ports: 'USB 2.0 接口数',
+    total_hdmi_ports: 'HDMI 接口数',
+    total_video_out_ports: '视频输出口总数',
+    warranty_description: '质保服务',
+    flash_memory: '闪存容量',
+    compatible_flash_memory_type: '支持存储卡类型',
+    human_interface_input: '输入设备',
+  });
+
+  function formatAttrLabel(key) {
+    const k = String(key ?? '').trim();
+    return LISTING_ATTR_LABELS[k] || k.replace(/_/g, ' ') || '属性';
+  }
+
+  const ATTR_KEY_RE = /^[a-zA-Z0-9_.-]{1,80}$/;
+
+  function parseRawListingAttributes(rawAttrs) {
+    if (!Array.isArray(rawAttrs)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of rawAttrs) {
+      let key = '';
+      let value = '';
+      if (typeof item === 'string') {
+        const idx = item.indexOf(':');
+        if (idx <= 0) continue;
+        const k = item.slice(0, idx).trim();
+        const v = item.slice(idx + 1).trim();
+        if (!ATTR_KEY_RE.test(k) || !v) continue;
+        key = k;
+        value = v;
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const k = typeof item.key === 'string' ? item.key.trim() : '';
+        if (!k || !ATTR_KEY_RE.test(k)) continue;
+        const vf = item.value;
+        if (typeof vf !== 'string' && typeof vf !== 'number' && typeof vf !== 'boolean') continue;
+        const v = String(vf).trim();
+        if (!v) continue;
+        key = k;
+        value = v;
+      } else {
+        continue;
+      }
+      const dedup = `${key}\0${value}`;
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      out.push({ key, value });
+    }
+    return out;
+  }
+
+  function formatTruncationLabel(trunc) {
+    if (!trunc || !trunc.isTruncated) return '';
+    const labels = {
+      title: '标题',
+      titleHighlights: '标题亮点',
+      brand: '品牌',
+      category: '类目',
+      bullets_count: '要点条数',
+      bullets_length: '单条要点长度',
+      description: '描述',
+      attributes_count: '属性条数',
+      attributes_key: '属性键长度',
+      attributes_value: '属性值长度',
+      total_bytes_budget: '总容量上限',
+    };
+    const fields = Array.isArray(trunc.truncatedFields)
+      ? [...new Set(trunc.truncatedFields.map(f => labels[f] || f))]
+      : [];
+    const c = trunc.counts || null;
+    const countNotes = [];
+    if (c && Number.isFinite(c.bulletsTotal) && c.bulletsTotal > c.bulletsSaved) {
+      countNotes.push(`要点 ${c.bulletsSaved}/${c.bulletsTotal}`);
+    }
+    if (c && Number.isFinite(c.attributesTotal) && c.attributesTotal > c.attributesSaved) {
+      countNotes.push(`属性 ${c.attributesSaved}/${c.attributesTotal}`);
+    }
+    return [fields.join('、'), countNotes.join('、')].filter(Boolean).join('，');
+  }
+
+  function renderProfileRawDetails(prof) {
+    const details = el('profile-raw-details');
+    const summaryMeta = el('profile-raw-meta');
+    const body = el('profile-raw-body');
+    if (!details || !summaryMeta || !body) return;
+    const lr = prof?.listingRaw || {};
+    const title = typeof lr.title === 'string' ? lr.title.trim() : '';
+    const titleHighlights = typeof lr.titleHighlights === 'string' ? lr.titleHighlights.trim() : '';
+    const bullets = Array.isArray(lr.bullets) ? lr.bullets.filter(b => typeof b === 'string').map(b => b.trim()).filter(Boolean) : [];
+    const attrs = parseRawListingAttributes(lr.attributes);
+    const description = typeof lr.description === 'string' ? lr.description.trim() : '';
+    const hasAny = Boolean(title || titleHighlights || bullets.length || attrs.length || description);
+
+    if (!hasAny) {
+      details.hidden = true;
+      summaryMeta.textContent = '';
+      body.replaceChildren();
+      return;
+    }
+
+    details.hidden = false;
+    const isLegacy = Boolean(prof?.needsRefreshForFullListing ?? (Number(lr.schemaVersion || 1) < 2));
+    const trunc = prof?.truncation || lr?.truncation || null;
+    const isTruncated = Boolean(!isLegacy && trunc?.isTruncated);
+    const parts = [
+      title ? '标题' : null,
+      titleHighlights ? '标题亮点' : null,
+      bullets.length ? `${bullets.length} 条要点` : null,
+      attrs.length ? `${attrs.length} 项属性` : null,
+      description ? '含描述' : null,
+    ].filter(Boolean);
+    if (isLegacy) {
+      summaryMeta.textContent = `旧版采集（${parts.join(' · ')}）· 点上方「重新生成」补齐亮点与全部要点`;
+    } else if (isTruncated) {
+      const tNote = formatTruncationLabel(trunc);
+      summaryMeta.textContent = `已采集，部分超限省略（${parts.join(' · ')}${tNote ? ` · 省略：${tNote}` : ''}）`;
+    } else {
+      summaryMeta.textContent = `完整采集（${parts.join(' · ')}）`;
+    }
+
+    body.replaceChildren();
+    const metaLine = document.createElement('div');
+    metaLine.className = 'ads-subtle kb-profile-raw-info';
+    metaLine.textContent = `ASIN：${prof.asin} · 站点：${prof.countryCode || countryCode} · 采集时间：${lr.fetchedAt ? fmtDateTime(lr.fetchedAt) : formatProfileTime(prof.generatedAt)}`;
+    body.append(metaLine);
+
+    if (title) {
+      const box = document.createElement('div');
+      box.className = 'kb-usage-snippet';
+      const h = document.createElement('div');
+      h.className = 'kb-usage-snippet-head';
+      const st = document.createElement('strong');
+      st.textContent = '商品标题（Title）';
+      h.append(st);
+      const t = document.createElement('div');
+      t.textContent = title;
+      box.append(h, t);
+      body.append(box);
+    }
+    if (titleHighlights) {
+      const box = document.createElement('div');
+      box.className = 'kb-usage-snippet';
+      const h = document.createElement('div');
+      h.className = 'kb-usage-snippet-head';
+      const st = document.createElement('strong');
+      st.textContent = '标题亮点（Title Highlights）';
+      h.append(st);
+      const t = document.createElement('div');
+      t.textContent = titleHighlights;
+      box.append(h, t);
+      body.append(box);
+    }
+    if (bullets.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'kb-usage-snippet';
+      const h = document.createElement('div');
+      h.className = 'kb-usage-snippet-head';
+      const st = document.createElement('strong');
+      st.textContent = `产品要点（About this item，共 ${bullets.length} 条）`;
+      h.append(st);
+      wrap.append(h);
+      const ol = document.createElement('ol');
+      ol.className = 'kb-profile-raw-bullets';
+      for (const b of bullets) {
+        const li = document.createElement('li');
+        li.textContent = b;
+        ol.append(li);
+      }
+      wrap.append(ol);
+      body.append(wrap);
+    }
+    if (attrs.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'kb-usage-snippet';
+      const h = document.createElement('div');
+      h.className = 'kb-usage-snippet-head';
+      const st = document.createElement('strong');
+      st.textContent = `商品亮点与规格参数（共 ${attrs.length} 项）`;
+      h.append(st);
+      wrap.append(h);
+      const grid = document.createElement('div');
+      grid.className = 'kb-usage-attr-list';
+      for (const a of attrs) {
+        const row = document.createElement('div');
+        row.className = 'kb-usage-attr-row';
+        const kEl = document.createElement('span');
+        kEl.className = 'kb-usage-attr-key';
+        kEl.textContent = formatAttrLabel(a.key);
+        kEl.title = a.key;
+        const vEl = document.createElement('span');
+        vEl.className = 'kb-usage-attr-val';
+        vEl.textContent = a.value;
+        row.append(kEl, vEl);
+        grid.append(row);
+      }
+      wrap.append(grid);
+      body.append(wrap);
+    }
+    if (description) {
+      const box = document.createElement('div');
+      box.className = 'kb-usage-snippet';
+      const h = document.createElement('div');
+      h.className = 'kb-usage-snippet-head';
+      const st = document.createElement('strong');
+      st.textContent = '商品描述（Product Description）';
+      h.append(st);
+      const t = document.createElement('div');
+      t.textContent = description;
+      box.append(h, t);
+      body.append(box);
     }
   }
 
@@ -267,6 +821,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = asin === selectedProfileAsin ? 'kb-profile-asin-btn is-active' : 'kb-profile-asin-btn';
+      btn.dataset.kbProfileAsinBtn = asin;
       btn.textContent = (kb.heroAsins || []).includes(asin) ? `★ ${asin}` : asin;
       btn.addEventListener('click', () => {
         selectedProfileAsin = asin;
@@ -277,32 +832,88 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
     const prof = profileMap.get(selectedProfileAsin) || null;
     const sum = prof?.aiSummary || null;
+    // R5-P2-03: Never silently treat explicit non-ready `summaryStatus` (`unknown`, `missing`, `invalid`, etc.) as `'ready'`!
+    const summaryStatus = prof
+      ? (typeof prof.summaryStatus === 'string' && prof.summaryStatus.trim() ? prof.summaryStatus.trim() : (sum ? 'ready' : 'missing'))
+      : 'missing';
     const hasManual = Boolean(prof?.manualNotes && prof.manualNotes.trim());
     const badge = el('profile-badge');
-    if (sum) {
+    if (profileLoading && !profileLoaded && !prof) {
+      badge.className = 'kb-profile-badge';
+      badge.textContent = '加载中…';
+    } else if (sum && summaryStatus === 'stale_parse_failed') {
+      badge.className = 'kb-profile-badge is-warn';
+      badge.textContent = hasManual ? '原文已更新（沿用旧摘要）· 含人工补充' : '原文已更新（沿用旧摘要）';
+    } else if (sum && summaryStatus === 'ready') {
       badge.className = 'kb-profile-badge is-ok';
       badge.textContent = hasManual ? '已建档 · 含人工补充' : '已自动建档';
-    } else if (prof?.generatedAt) {
+    } else if (sum) {
+      badge.className = 'kb-profile-badge is-warn';
+      badge.textContent = hasManual ? '历史摘要（仅供参考）· 含人工补充' : '历史摘要（仅供参考）';
+    } else if (summaryStatus === 'parse_failed' || prof?.generatedAt || prof?.listingFetchedAt) {
       badge.className = 'kb-profile-badge is-warn';
       badge.textContent = hasManual ? '已存原文（待重提炼）· 含人工补充' : '已存原文（待重提炼）';
+    } else if (profileLoadFailed && !profileLoaded) {
+      badge.className = 'kb-profile-badge is-warn';
+      badge.textContent = '档案读取失败';
     } else {
       badge.className = 'kb-profile-badge is-empty';
       badge.textContent = hasManual ? '未自动建档 · 含人工补充' : '尚未建档';
     }
 
-    el('profile-time').textContent = selectedProfileAsin
-      ? `${selectedProfileAsin} · ${formatProfileTime(prof?.generatedAt)}${prof?.isFresh ? '（30天缓存有效）' : ''}`
-      : '无可用自家 ASIN';
-    el('profile-positioning').textContent = sum?.positioning || '尚未生成，点右侧「重新生成」即可从官方 Listing 自动提炼。';
+    const legacyNote = prof?.needsRefreshForFullListing ? ' · 旧版采集（可点重新生成补齐亮点与全部要点）' : '';
+    const parseFailNote = summaryStatus === 'stale_parse_failed'
+      ? ' · 原文已更新，AI 提炼失败，当前沿用旧摘要'
+      : (summaryStatus === 'parse_failed'
+        ? ' · 原文已采集，AI 提炼暂未成功（将自动择机重试）'
+        : (sum && summaryStatus !== 'ready' ? ' · 摘要状态待刷新，当前仅展示历史摘要参考' : ''));
+    if (!isRegenBusy()) {
+      el('profile-time').textContent = selectedProfileAsin
+        ? (profileLoading && !profileLoaded && !prof
+          ? `${selectedProfileAsin} · 正在读取产品档案…`
+          : `${selectedProfileAsin} · ${formatProfileTime(prof?.generatedAt)}${prof?.isFresh ? '（30天缓存有效）' : ''}${parseFailNote}${legacyNote}`)
+        : '无可用自家 ASIN';
+    }
+    el('profile-positioning').textContent = (profileLoading && !profileLoaded && !prof)
+      ? '正在读取该产品档案…'
+      : (sum?.positioning || '尚未生成，点右侧「重新生成」即可从官方 Listing 自动提炼。');
     el('profile-audience').textContent = sum?.audience || '—';
     el('profile-compat').textContent = sum?.compat || '—';
     el('profile-negrule').textContent = sum?.negRule || '—';
-    el('profile-manual').value = prof?.manualNotes || '';
-    el('profile-manual-status').textContent = prof?.manualUpdatedAt
-      ? `人工说明保存于 ${formatProfileTime(prof.manualUpdatedAt).replace(/^生成于\s*/, '')}`
-      : '';
-    el('profile-regen').disabled = profileBusy || !profileLoaded || !selectedProfileAsin;
-    el('profile-manual-save').disabled = profileBusy || !profileLoaded || !selectedProfileAsin;
+
+    // R1-02 / R2 P1-02 / R3 P1-02 & P2-09: Always read live context-isolated draft, ASIN-scoped save status & blocklist sync!
+    const dKey = getManualDraftKey(selectedProfileAsin);
+    const liveDraft = dKey ? manualDrafts.get(dKey) : null;
+    const confirmedManual = dKey ? confirmedManualByKey.get(dKey) : null;
+    const baseManualVal = prof ? (prof.manualNotes || '') : (confirmedManual?.manualNotes || '');
+    const nextManualVal = liveDraft ? liveDraft.text : baseManualVal;
+    const manualEl = el('profile-manual');
+    if (manualEl) {
+      manualEl.readOnly = !selectedProfileAsin;
+      if (manualEl.value !== nextManualVal) {
+        manualEl.value = nextManualVal;
+      }
+    }
+    const scopedSaveMsg = dKey ? manualSaveStatusByKey.get(dKey) : null;
+    const effectiveManualUpdatedAt = prof?.manualUpdatedAt || confirmedManual?.manualUpdatedAt || null;
+    if (isManualSaving(dKey)) {
+      el('profile-manual-status').textContent = '正在保存人工补充说明并扫描排除词根…';
+    } else if (scopedSaveMsg) {
+      el('profile-manual-status').textContent = scopedSaveMsg;
+    } else if (liveDraft) {
+      el('profile-manual-status').textContent = '有未保存草稿（点击下方「保存说明」生效）';
+    } else {
+      el('profile-manual-status').textContent = effectiveManualUpdatedAt
+        ? `人工说明保存于 ${formatProfileTime(effectiveManualUpdatedAt).replace(/^生成于\s*/, '')}`
+        : '';
+    }
+    renderProfileAlerts();
+    renderProfileRawDetails(prof);
+    renderBlocklistSyncBar(dKey ? (blocklistSyncByKey.get(dKey) || null) : null, dKey);
+    const retryBtn = el('profile-retry-load');
+    if (retryBtn) retryBtn.hidden = !profileLoadFailed;
+    el('profile-regen').disabled = isRegenBusy() || !profileLoaded || !selectedProfileAsin;
+    el('profile-manual-save').disabled = isManualSaving(dKey) || !profileLoaded || !selectedProfileAsin;
   }
 
   let contextEpoch = 0;
@@ -319,32 +930,55 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   let deletingTarget = null;
   let editingMarginCtx = null;
 
-  async function loadProductProfiles() {
+  async function loadProductProfiles({ preserveSelection = false, preserveGenNotice = false } = {}) {
     const storeId = getStoreId();
     const kb = kbs.find(x => x.id === selectedId) || null;
     const kbIdSnap = kb?.id || null;
     const ccSnap = countryCode;
     const seq = ++profileReqSeq;
-    // R2-P0-10 Scenario B: immediately clear previous KB's manual notes & lock buttons until loaded!
-    profileLoaded = false;
-    profileBusy = false;
-    profileMap = new Map();
-    selectedProfileAsin = '';
-    if (el('profile-manual')) el('profile-manual').value = '';
-    if (el('profile-manual-status')) el('profile-manual-status').textContent = '';
-    if (el('profile-regen')) el('profile-regen').disabled = true;
-    if (el('profile-manual-save')) el('profile-manual-save').disabled = true;
-    if (el('blocklist-sync')) el('blocklist-sync').hidden = true;
-    if (!storeId || !kbIdSnap || disposed) return;
+    const hadPreviousData = preserveSelection && profileMap.size > 0;
+    const ownList = kb ? [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])] : [];
 
-    const ownList = [...new Set([...(kb.heroAsins || []), ...(kb.ownAsins || [])])];
-    el('profile-error').hidden = true;
-    el('profile-badge').className = 'kb-profile-badge';
-    el('profile-badge').textContent = '加载中…';
+    // R2-P0-10 Scenario B, R3 P1-02 & R4-P2-01:
+    // Immediately pre-select `ownList[0]` AND immediately re-render profile header/ASIN buttons/summary
+    // BEFORE the initial GET starts so old KB's ASIN/summary NEVER flashes and typing during load is NEVER lost!
+    if (!preserveSelection) {
+      profileLoaded = false;
+      profileLoading = true;
+      profileLoadFailed = false;
+      profileGenNotice = null;
+      profileLoadErrorMsg = null;
+      activeRegenOpId = 0;
+      profileMap = new Map();
+      selectedProfileAsin = ownList[0] || '';
+      if (el('profile-raw-details')) el('profile-raw-details').hidden = true;
+      if (el('profile-raw-body')) el('profile-raw-body').replaceChildren();
+      if (kb) renderProductProfile();
+    }
+    if (!preserveGenNotice) profileGenNotice = null;
+    profileLoadErrorMsg = null;
+    renderProfileAlerts();
+    if (!hadPreviousData) {
+      if (el('profile-regen')) el('profile-regen').disabled = true;
+      if (el('profile-manual-save')) el('profile-manual-save').disabled = true;
+    }
+    if (!storeId || !kbIdSnap || disposed) {
+      profileLoading = false;
+      return false;
+    }
+
     if (!ownList.length) {
+      profileLoading = false;
       profileLoaded = true;
+      profileLoadFailed = false;
       renderProductProfile();
-      return;
+      return true;
+    }
+    // R3 P1-06 / R4-P1-05: Snapshot each ASIN's confirmed manual save epoch BEFORE GET starts!
+    const manualEpochSnapshot = new Map();
+    for (const asin of ownList) {
+      const dk = getManualDraftKey(asin, kbIdSnap, ccSnap, storeId);
+      if (dk) manualEpochSnapshot.set(dk, confirmedManualByKey.get(dk)?.saveEpoch || 0);
     }
     try {
       const q = new URLSearchParams({
@@ -353,19 +987,102 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         asins: ownList.join(','),
       });
       const res = await call(`/ads-auth/proposals/product-profiles?${q.toString()}`);
-      if (disposed || seq !== profileReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      selectedProfileAsin = ownList[0] || '';
-      for (const p of res?.profiles || []) {
-        profileMap.set(p.asin, p);
+      if (disposed || seq !== profileReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return false;
+      const ownSet = new Set(ownList);
+      for (const existingAsin of [...profileMap.keys()]) {
+        if (!ownSet.has(existingAsin)) profileMap.delete(existingAsin);
       }
+      // R1-02: Respect whatever ASIN the user currently has selected (including switches made while GET was in flight!)
+      if (!selectedProfileAsin || !ownList.includes(selectedProfileAsin)) {
+        selectedProfileAsin = ownList[0] || '';
+      }
+      for (const incoming of res?.profiles || []) {
+        const prev = profileMap.get(incoming.asin) || null;
+        // R3 P1-06 & R5-P1-01: Merge-only protection using schemaVersion + fetchedAt + fetchOrderId!
+        const keepPrevAuto = Boolean(prev && compareProfileAutoFreshness(incoming, prev) < 0);
+        const merged = keepPrevAuto ? { ...prev } : { ...incoming };
+
+        // R4-P1-05 & R4-P2-06: Unified monotonic-version + timestamp comparison for manualNotes across BOTH GET & POST!
+        // Also invalidates any stale blocklistSync suggestions/in-flight ops if a newer manual version arrived from cloud!
+        const dk = getManualDraftKey(incoming.asin, kbIdSnap, ccSnap, storeId);
+        const confirmed = dk ? confirmedManualByKey.get(dk) : null;
+        const startEpoch = dk ? (manualEpochSnapshot.get(dk) || 0) : 0;
+        const incomingManual = {
+          manualNotes: incoming.manualNotes ?? '',
+          manualUpdatedAt: incoming.manualUpdatedAt ?? null,
+          manualVersion: Number.isInteger(incoming.manualVersion) ? incoming.manualVersion : null,
+        };
+        if (confirmed) {
+          const localPostAfterGetStart = confirmed.saveEpoch > startEpoch;
+          const mRes = mergeManualFieldByVersion(
+            confirmed,
+            incomingManual,
+            { incomingWinsTie: !localPostAfterGetStart, preferExistingOnNoTimestamp: localPostAfterGetStart },
+          );
+          merged.manualNotes = mRes.manualNotes;
+          merged.manualUpdatedAt = mRes.manualUpdatedAt;
+          if (mRes.manualVersion !== null) merged.manualVersion = mRes.manualVersion;
+          if (mRes.picked === 'incoming' && dk) {
+            const changedFromConfirmed = (
+              mRes.manualNotes !== confirmed.manualNotes
+              || mRes.manualUpdatedAt !== confirmed.manualUpdatedAt
+              || (mRes.manualVersion !== null && mRes.manualVersion !== confirmed.manualVersion)
+            );
+            confirmedManualByKey.set(dk, {
+              manualNotes: mRes.manualNotes,
+              manualUpdatedAt: mRes.manualUpdatedAt,
+              manualVersion: mRes.manualVersion,
+              saveEpoch: confirmed.saveEpoch,
+              getEpoch: (confirmed.getEpoch || 0) + 1,
+            });
+            if (changedFromConfirmed) {
+              invalidateBlocklistSyncForKey(dk);
+            }
+          }
+        } else {
+          merged.manualNotes = incomingManual.manualNotes;
+          merged.manualUpdatedAt = incomingManual.manualUpdatedAt;
+          if (incomingManual.manualVersion !== null) merged.manualVersion = incomingManual.manualVersion;
+          if (dk && (incomingManual.manualUpdatedAt || incomingManual.manualVersion !== null || incomingManual.manualNotes)) {
+            confirmedManualByKey.set(dk, {
+              manualNotes: incomingManual.manualNotes,
+              manualUpdatedAt: incomingManual.manualUpdatedAt,
+              manualVersion: incomingManual.manualVersion,
+              saveEpoch: 0,
+              getEpoch: 1,
+            });
+          }
+        }
+        profileMap.set(incoming.asin, merged);
+        // R4-P1-05: If the user created a draft BEFORE initial GET completed (`baseManualVersion === null`),
+        // bind its baseline to version 0 (NEVER null, NEVER silently adopting cloud v1/v2!) so saving against
+        // an empty v0 succeeds while saving against pre-existing cloud notes triggers explicit 409 conflict confirmation!
+        if (dk && manualDrafts.has(dk)) {
+          const curDraft = manualDrafts.get(dk);
+          if (curDraft && curDraft.baseManualVersion === null && curDraft.createdBeforeInitialLoad) {
+            manualDrafts.set(dk, { ...curDraft, baseManualVersion: 0, createdBeforeInitialLoad: false });
+          }
+        }
+      }
+      profileLoading = false;
       profileLoaded = true;
+      profileLoadFailed = false;
+      profileLoadErrorMsg = null;
       renderProductProfile();
+      // R5-P1-01: Unified immediate reconciliation whenever profileMap upgrades past battleData's Listing version!
+      if (battleData?.usageMeta?.listingAsin) {
+        reconcileBattleWithLiveProfile(battleData.usageMeta.listingAsin, { kbIdSnap, storeIdSnap: storeId, ccSnap });
+      }
+      return true;
     } catch (e) {
       if (!disposed && seq === profileReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
-        el('profile-error').hidden = false;
-        el('profile-error').textContent = formatKbError(e);
+        profileLoading = false;
+        profileLoadFailed = true;
+        if (hadPreviousData) profileLoaded = true;
+        profileLoadErrorMsg = `产品档案读取失败：${formatKbError(e)}（可点击「重新读取档案」重试）`;
         renderProductProfile();
       }
+      return false;
     }
   }
 
@@ -428,6 +1145,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                 <div class="kb-profile-asins" data-kb-profile-asins></div>
                 <div class="kb-profile-actions">
                   <span class="ads-subtle" data-kb-profile-time></span>
+                  <button type="button" class="ads-button kb-btn-xs" data-kb-profile-retry-load hidden>重新读取档案</button>
                   <button type="button" class="ads-button kb-profile-regen-btn" data-kb-profile-regen title="重新拉取官方 Listing 并调用大模型提炼四句话（消耗 1 次豆包调用）">重新生成</button>
                 </div>
               </div>
@@ -450,6 +1168,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                   <div class="kb-profile-val" data-kb-profile-negrule>—</div>
                 </div>
               </div>
+              <details class="kb-profile-raw-details" data-kb-profile-raw-details hidden>
+                <summary class="kb-profile-raw-summary">
+                  <span>📄 查看已采集 Listing 原文</span>
+                  <span class="ads-subtle" data-kb-profile-raw-meta></span>
+                </summary>
+                <div class="kb-profile-raw-body" data-kb-profile-raw-body></div>
+              </details>
               <div class="kb-profile-manual">
                 <div class="kb-profile-manual-head">
                   <label for="kb-profile-manual-input" class="kb-profile-manual-title">人工补充定位说明</label>
@@ -556,7 +1281,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                   <option value="sp_live">有在投 SP 词</option>
                   <option value="sp_paused_only">仅剩已停 SP 词</option>
                   <option value="sp_shared">⚠️ 含多品混投</option>
-                  <option value="listing_hit">已埋标题或五点</option>
+                  <option value="listing_hit">已埋标题 / 亮点 / 要点 / 描述</option>
+                  <option value="highlight_hit">已埋商品亮点</option>
                   <option value="none">未埋未投</option>
                 </select>
               </label>
@@ -656,6 +1382,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
               <button type="button" class="ads-button ads-primary" data-kb-lists-save>保存三份名单并重算</button>
               <button type="button" class="ads-button" data-kb-neg-refresh title="立即按最新必否词根名单与阈值重算本站否词建议（走站点原有生成流，可能消耗 AI 额度）">立即刷新否词建议</button>
               <span class="ads-subtle" data-kb-lists-status></span>
+              <span class="ads-subtle" data-kb-neg-refresh-status></span>
             </div>
           </section>
         </div>
@@ -800,7 +1527,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (modalMode === 'create' && !nameManuallyEdited && selectedHero.size > 0) {
       const firstHero = [...selectedHero][0];
       const prod = products.find(p => p.asin === firstHero);
-      const suggested = prod?.title ? prod.title.trim().slice(0, 20) : firstHero;
+      const suggested = prod?.title ? safeSliceChars(prod.title.trim(), 20) : firstHero;
       el('name').value = suggested;
     }
   }
@@ -1301,10 +2028,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     onHelpContextChange?.();
   }
 
-  async function loadMargins(weekStart = selectedWeek) {
+  async function loadMargins(weekStart = selectedWeek, { retryCount = 0 } = {}) {
     const storeId = getStoreId();
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
+    const reqWeek = weekStart || null;
+    marginRequestedWeek = reqWeek;
     const seq = ++marginsReqSeq;
     // R2-P0-10 Scenario A: immediately clear previous KB's margin inputs & lock save button until new KB margins load!
     marginData = null;
@@ -1312,10 +2041,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (!storeId || !kbIdSnap || disposed) return;
     try {
       const qs = new URLSearchParams({ storeId, countryCode: ccSnap });
-      if (weekStart) qs.set('weekStart', weekStart);
+      if (reqWeek) qs.set('weekStart', reqWeek);
       const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/margins?${qs.toString()}`);
       if (disposed || seq !== marginsReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      marginData = { ...res, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap };
+      // R8-P2-01 & R9-P2-01: Reject stale lower-settingsVersion `/margins` GET responses against ALL known sources
+      // (live `settingsData`, live `marginData`, AND monotonic cross-KB `confirmedSettingsByKb`!).
+      const kbKeyForMargin = getConfirmedKbSettingsKey(storeId, ccSnap, kbIdSnap);
+      const confirmedVerForMargin = Number(kbKeyForMargin ? (confirmedSettingsByKb.get(kbKeyForMargin)?.settingsVersion || 0) : 0);
+      const liveKnownVer = Math.max(
+        settingsData?._kbId === kbIdSnap && Number.isInteger(settingsData.settingsVersion) ? settingsData.settingsVersion : 0,
+        marginData?._kbId === kbIdSnap && Number.isInteger(marginData.settingsVersion) ? marginData.settingsVersion : 0,
+        Number.isInteger(confirmedVerForMargin) ? confirmedVerForMargin : 0,
+      );
+      if (Number.isInteger(res?.settingsVersion) && liveKnownVer > 0 && res.settingsVersion < liveKnownVer) {
+        if (!marginData) {
+          if (retryCount < 2) {
+            void loadMargins(reqWeek, { retryCount: retryCount + 1 });
+          } else {
+            el('margin-error').hidden = false;
+            el('margin-error').textContent = '毛利数据版本滞后于最新配置，请点击顶部「刷新状态」重试。';
+          }
+        }
+        return;
+      }
+      if (Number.isInteger(res?.settingsVersion) && res.settingsVersion > 0) {
+        recordConfirmedKbSettings(storeId, ccSnap, kbIdSnap, { settingsVersion: res.settingsVersion });
+      }
+      el('margin-error').hidden = true;
+      marginData = { ...res, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap, _requestedWeek: reqWeek };
       renderMargins();
     } catch (e) {
       if (!disposed && seq === marginsReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
@@ -1363,22 +2116,62 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   const SP_MATCH_CN = Object.freeze({ EXACT: 'SP精准', PHRASE: 'SP词组', BROAD: 'SP广泛' });
 
+  let activeUsageKw = null;
+
   function evalBattleUsage(kw, usageMeta) {
     const u = kw?.usage || null;
     const sp = u?.sp || { exact: 'none', phrase: 'none', broad: 'none', liveCount: 0, pausedCount: 0, hasShared: false, totalCount: 0, configs: [] };
     const hasProfile = Boolean(usageMeta?.hasProfile);
-    const titleHit = Boolean(hasProfile && (u?.titleExact || u?.titleBag));
-    const titleBagOnly = Boolean(hasProfile && !u?.titleExact && u?.titleBag);
-    const bulletExact = Array.isArray(u?.bulletExact) ? u.bulletExact : [];
-    const bulletBag = Array.isArray(u?.bulletBag) ? u.bulletBag : [];
-    const bulletHit = Boolean(hasProfile && (bulletExact.length > 0 || bulletBag.length > 0));
-    const bulletBagOnly = Boolean(hasProfile && bulletExact.length === 0 && bulletBag.length > 0);
+    const listingPendingSync = Boolean(hasProfile && u?.listingPendingSync);
+    const evalListing = hasProfile && !listingPendingSync;
+    const titleHit = Boolean(evalListing && (u?.titleExact || u?.titleBag));
+    const titleBagOnly = Boolean(evalListing && !u?.titleExact && u?.titleBag);
+    const titleHighlightsExact = Boolean(evalListing && u?.titleHighlightsExact);
+    const titleHighlightsBag = Boolean(evalListing && !titleHighlightsExact && u?.titleHighlightsBag);
+    const highlightAttrExact = evalListing && Array.isArray(u?.highlightAttrExact) ? u.highlightAttrExact : [];
+    const highlightAttrBag = evalListing && Array.isArray(u?.highlightAttrBag) ? u.highlightAttrBag : [];
+    const highlightAttrExactIdx = evalListing && Array.isArray(u?.highlightAttrExactIdx) ? u.highlightAttrExactIdx : null;
+    const highlightAttrBagIdx = evalListing && Array.isArray(u?.highlightAttrBagIdx) ? u.highlightAttrBagIdx : null;
+    const highlightExact = Boolean(evalListing && (u?.highlightExact || titleHighlightsExact || highlightAttrExact.length > 0 || (highlightAttrExactIdx && highlightAttrExactIdx.length > 0)));
+    const highlightBagOnly = Boolean(evalListing && !highlightExact && (u?.highlightBag || titleHighlightsBag || highlightAttrBag.length > 0 || (highlightAttrBagIdx && highlightAttrBagIdx.length > 0)));
+    const highlightHit = Boolean(highlightExact || highlightBagOnly);
+    const bulletExact = evalListing && Array.isArray(u?.bulletExact) ? u.bulletExact : [];
+    const bulletBag = evalListing && Array.isArray(u?.bulletBag) ? u.bulletBag : [];
+    const bulletHit = Boolean(evalListing && (bulletExact.length > 0 || bulletBag.length > 0));
+    const bulletBagOnly = Boolean(evalListing && bulletExact.length === 0 && bulletBag.length > 0);
+    const descriptionExact = Boolean(evalListing && u?.descriptionExact);
+    const descriptionBagOnly = Boolean(evalListing && !descriptionExact && u?.descriptionBag);
+    const descriptionHit = Boolean(descriptionExact || descriptionBagOnly);
     const isHigh = (kw?.tags || []).some(t => t === '核心词' || t === '核心词（手动）' || t === '出单词');
     const gaps = [];
-    if (isHigh && hasProfile && !titleHit) gaps.push('缺标题');
+    if (isHigh && evalListing && !titleHit) gaps.push('缺标题');
     if (isHigh && sp.exact !== 'live' && sp.exact !== 'shared') gaps.push('缺SP精准');
-    const isEmpty = hasProfile && !titleHit && !bulletHit && sp.liveCount === 0 && sp.pausedCount === 0;
-    return { u, sp, hasProfile, titleHit, titleBagOnly, bulletExact, bulletBag, bulletHit, bulletBagOnly, isHigh, gaps, isEmpty };
+    const isEmpty = evalListing && !titleHit && !highlightHit && !bulletHit && !descriptionHit && sp.liveCount === 0 && sp.pausedCount === 0;
+    return {
+      u,
+      sp,
+      hasProfile,
+      listingPendingSync,
+      titleHit,
+      titleBagOnly,
+      titleHighlightsExact,
+      titleHighlightsBag,
+      highlightAttrExact,
+      highlightAttrBag,
+      highlightAttrExactIdx,
+      highlightAttrBagIdx,
+      highlightHit,
+      highlightBagOnly,
+      bulletExact,
+      bulletBag,
+      bulletHit,
+      bulletBagOnly,
+      descriptionHit,
+      descriptionBagOnly,
+      isHigh,
+      gaps,
+      isEmpty,
+    };
   }
 
   function filterBattleKeywords(list, filterKey, usageKey = 'all', usageMeta = null) {
@@ -1396,7 +2189,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         if (usageKey === 'sp_live') return ev.sp.liveCount > 0;
         if (usageKey === 'sp_paused_only') return ev.sp.liveCount === 0 && ev.sp.pausedCount > 0;
         if (usageKey === 'sp_shared') return ev.sp.hasShared;
-        if (usageKey === 'listing_hit') return ev.titleHit || ev.bulletHit;
+        if (usageKey === 'listing_hit') return ev.titleHit || ev.highlightHit || ev.bulletHit || ev.descriptionHit;
+        if (usageKey === 'highlight_hit') return ev.highlightHit;
         if (usageKey === 'none') return ev.isEmpty;
         return true;
       });
@@ -1404,43 +2198,983 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     return out;
   }
 
-  function appendHighlightedSnippet(container, text, keyword, isBagOnly = false) {
+  // R4-P2-04 & R4-P1-03 & R4-P1-08: Exact 1:1 tokenizer & unified USB/Network entity parser parity with backend `usage-position.mjs`!
+  const HL_ALNUM_CHAR_RE = /^[\p{L}\p{N}]$/u;
+  const HL_ALNUM_OR_DASH_RE = /^[\p{L}\p{N}-]$/u;
+  const HL_ALNUM_OR_PLUS_RE = /^[\p{L}\p{N}+]$/u;
+  const HL_DIGIT_CHAR_RE = /^\d$/;
+  // R4-P1-03: Exact 1:1 mirror of backend deterministic clause splitter (`usage-position.mjs`)!
+  const HL_UNCONDITIONAL_CLAUSE_DELIM_RE = /^[,，;；·|()（）[\]【】「」『』{}《》\r\n]/;
+  const HL_PRESERVED_SLASH_LEFT_RE = /(?:^|[^a-zA-Z0-9])(n|w|i|24)$|(?:^|[^a-zA-Z])(gb|mb|kb|tb|mm|km)$/i;
+  const HL_PRESERVED_SLASH_PAIRS = {
+    n: /^a(?![a-zA-Z0-9])/i,
+    w: /^o(?![a-zA-Z0-9])/i,
+    i: /^o(?![a-zA-Z0-9])/i,
+    24: /^7(?![a-zA-Z0-9.])/i,
+    gb: /^s(?![a-zA-Z0-9])/i,
+    mb: /^s(?![a-zA-Z0-9])/i,
+    kb: /^s(?![a-zA-Z0-9])/i,
+    tb: /^s(?![a-zA-Z0-9])/i,
+    mm: /^s(?![a-zA-Z0-9])/i,
+    km: /^h(?![a-zA-Z0-9])/i,
+  };
+  function isFrontendPreservedSlashAt(raw, idx) {
+    const m = raw.slice(0, idx).match(HL_PRESERVED_SLASH_LEFT_RE);
+    if (!m) return false;
+    const lhs = (m[1] || m[2] || '').toLowerCase();
+    const rhsRe = HL_PRESERVED_SLASH_PAIRS[lhs];
+    return Boolean(rhsRe && rhsRe.test(raw.slice(idx + 1)));
+  }
+  function isFrontendPreservedPlusAt(raw, idx) {
+    const left = raw.slice(0, idx);
+    const right = raw.slice(idx + 1);
+    if (raw[idx] === '+') {
+      if (/(?:^|[^a-zA-Z0-9-])c$/i.test(left) && /^\+(?![a-zA-Z0-9+])/.test(right)) return true;
+      if (/(?:^|[^a-zA-Z0-9-])c\+$/i.test(left) && /^(?![a-zA-Z0-9+])/.test(right)) return true;
+    }
+    if (/(?:^|[^a-zA-Z0-9-])a$/i.test(left) && /^(?![a-zA-Z0-9+＋])/.test(right)) return true;
+    if (/(?:^|[^a-zA-Z0-9.])\d+$/.test(left) && /^\d+(?![a-zA-Z0-9.])/.test(right)) return true;
+    return false;
+  }
+  function splitFrontendClausesWithDelims(raw) {
+    const s = String(raw ?? '');
+    const parts = [];
+    let start = 0;
+    let i = 0;
+    while (i < s.length) {
+      const ch = s[i];
+      const isDelim = (
+        HL_UNCONDITIONAL_CLAUSE_DELIM_RE.test(ch)
+        || ((ch === '/' || ch === '／') && !isFrontendPreservedSlashAt(s, i))
+        || ((ch === '+' || ch === '＋') && !isFrontendPreservedPlusAt(s, i))
+      );
+      if (!isDelim) { i += 1; continue; }
+      parts.push(s.slice(start, i));
+      let dEnd = i + 1;
+      while (dEnd < s.length) {
+        const nxt = s[dEnd];
+        const nxtIsDelim = (
+          HL_UNCONDITIONAL_CLAUSE_DELIM_RE.test(nxt)
+          || ((nxt === '/' || nxt === '／') && !isFrontendPreservedSlashAt(s, dEnd))
+          || ((nxt === '+' || nxt === '＋') && !isFrontendPreservedPlusAt(s, dEnd))
+        );
+        if (!nxtIsDelim) break;
+        dEnd += 1;
+      }
+      parts.push(s.slice(i, dEnd));
+      start = dEnd;
+      i = dEnd;
+    }
+    parts.push(s.slice(start));
+    return parts;
+  }
+  const HL_NUMERIC_PHYSICAL_UNITS = new Set([
+    'tb', 'gb', 'mb', 'kb', 'ghz', 'mhz', 'hz', 'w', 'watt', 'watts', 'v', 'mah', 'wh',
+    'k', 'p', 'mm', 'cm', 'in', 'inch', 'inches', 'ft', 'lb', 'lbs', 'oz', 'kg', 'g',
+    'gbps', 'mbps', 'gbe', 'fps', 'db',
+  ]);
+  const HL_NUMERIC_COUNT_UNITS = new Set([
+    'year', 'years', 'yr', 'yrs', 'month', 'months',
+    'pack', 'pcs', 'display', 'displays', 'screen', 'screens', 'monitor', 'monitors',
+    'port', 'ports', 'slot', 'slots', 'core', 'cores', 'thread', 'threads', 'fan', 'fans',
+  ]);
+  const HL_NUMERIC_RIGHT_UNITS = new Set([...HL_NUMERIC_PHYSICAL_UNITS, ...HL_NUMERIC_COUNT_UNITS]);
+  const HL_NUMERIC_LEFT_PREFIXES = new Set([
+    'usb', 'hdmi', 'bluetooth', 'bt', 'wifi', 'thunderbolt', 'dp', 'displayport',
+    'pcie', 'pci', 'ddr', 'lpddr', 'sata', 'nvme', 'gen', 'ultra', 'core', 'ryzen',
+    'intel', 'amd', 'windows', 'win', 'macos', 'os', 'sd', 'microsd', 'cat', 'rj',
+    'v', 'ver', 'version', 'series', 'model', 'mark', 'mk', 'type', 'class',
+    'grade', 'tier', 'level', 'm', 'i', 'u', 'r', 'n', 'x',
+  ]);
+  const HL_CONNECTOR_LETTERS = new Set(['a', 'b', 'c']);
+  const HL_COMPACT_USB_VER_CONN_RE = /^usb(\d+(?:\.\d+)*)([abc])?$/;
+  const HL_COMPACT_USB_CONN_RE = /^usb([abc])$/;
+  const HL_COMPACT_TYPE_CONN_RE = /^type([abc])$/;
+  const HL_COMPACT_VER_CONN_RE = /^([1-9](?:\.\d)?)([abc])$/;
+  const HL_COMPACT_GEN_CONN_RE = /^gen(\d+(?:\.\d+)*(?:x\d+)?)([abc])$/;
+  const HL_USB_VERSION_NUM_RE = /^[1-9](?:\.\d)?$/;
+  const HL_SPEED_PHYSICAL_UNITS = new Set(['gbe', 'gbps', 'mbps']);
+  const HL_NETWORK_INTERFACE_PREFIXES = new Set(['lan', 'wan', 'ethernet', 'rj45', 'nic']);
+  const HL_PRIOR_NETWORK_SPEED_WORDS = new Set(['gigabit', 'fast', '1000m', '100m', '10g', '2.5g', '5g']);
+  const HL_COMPOUND_CHAIN_STARTERS = new Set(['gen', 'type', 'rev', 'ver', 'version', 'v', 'x']);
+  const HL_NUM_RE = /^\d+(?:\.\d+)*$/;
+  const HL_LANE_NUM_RE = /^\d+(?:\.\d+)*x\d+$/;
+  const HL_COMPACT_X_LANE_RE = /^x(\d+)$/;
+  const HL_COMPACT_PREF_RE = /^([a-z]{2,}|x)(\d+(?:\.\d+)*(?:x\d+)?)$/;
+  const HL_COMPACT_UNIT_RE = /^(\d+(?:\.\d+)*)([a-z]{1,6})$/;
+  const HL_COMPACT_GEN_RE = /^gen(\d+(?:\.\d+)*(?:x\d+)?)$/;
+  const HL_COMPACT_GEN_TRAIL_X_RE = /^gen(\d+(?:\.\d+)*)x$/;
+  const HL_NUM_TRAIL_X_RE = /^(\d+(?:\.\d+)*)x$/;
+
+  /**
+   * R4-P2-04: Lowercases the ENTIRE `raw` string in ONE call (`raw.toLowerCase()`), building a 1:1 UTF-16 code-unit array
+   * (so `units.length === units.map(u => u.ch).join('').length` ALWAYS holds even with supplementary-plane Emoji like `📶`!),
+   * where EVERY UTF-16 unit points to its unsplit original code-point `[start, end]`, THEN applies `\bwi[-\s]+fi\b -> wifi`
+   * and `× -> x` in the EXACT SAME ORDER as backend `normalizeMatchText`!
+   */
+  function replaceUnitMatches(units, regex, replacementStr) {
+    const str = units.map(u => u.ch).join('');
+    regex.lastIndex = 0;
+    const out = [];
+    let last = 0;
+    let m;
+    while ((m = regex.exec(str)) !== null) {
+      if (m[0].length === 0) { regex.lastIndex += 1; continue; }
+      for (let k = last; k < m.index; k += 1) out.push(units[k]);
+      const spanStart = units[m.index].start;
+      const spanEnd = units[m.index + m[0].length - 1].end;
+      for (let r = 0; r < replacementStr.length; r += 1) {
+        out.push({ ch: replacementStr[r], start: spanStart, end: spanEnd });
+      }
+      last = m.index + m[0].length;
+    }
+    if (last === 0) return units;
+    for (let k = last; k < units.length; k += 1) out.push(units[k]);
+    return out;
+  }
+
+  function buildLowerWithOrigMap(raw) {
+    const baseUnits = [];
+    const fullLower = raw.toLowerCase();
+    const cpEntries = [];
+    let pos = 0;
+    let cpLowerSumLen = 0;
+    while (pos < raw.length) {
+      const cp = String.fromCodePoint(raw.codePointAt(pos));
+      const nextPos = pos + cp.length;
+      const singleLen = cp.toLowerCase().length;
+      cpEntries.push({ start: pos, end: nextPos, lowerLen: singleLen });
+      cpLowerSumLen += singleLen;
+      pos = nextPos;
+    }
+    if (cpLowerSumLen === fullLower.length) {
+      let lOff = 0;
+      for (const entry of cpEntries) {
+        const piece = fullLower.slice(lOff, lOff + entry.lowerLen);
+        lOff += entry.lowerLen;
+        // Emit ONE entry per UTF-16 code unit so regex `.index` ALWAYS aligns 1:1 with `baseUnits`!
+        for (let k = 0; k < piece.length; k += 1) {
+          baseUnits.push({ ch: piece[k], start: entry.start, end: entry.end });
+        }
+      }
+    } else {
+      for (let k = 0; k < fullLower.length; k += 1) {
+        baseUnits.push({ ch: fullLower[k], start: 0, end: raw.length });
+      }
+    }
+    const afterWifi = replaceUnitMatches(baseUnits, /\bwi[-\s]+fi\b/g, 'wifi');
+    return replaceUnitMatches(afterWifi, /×(?=\s*\d)|(?<=\d\s*)×/g, 'x');
+  }
+
+  /**
+   * Exact 1:1 token boundary rule matching backend `normalizeMatchText` (including standalone `c++`, `a+`,
+   * and supplementary-plane surrogate pairs like `📶` and `𝟐5GbE` without ever splitting a surrogate pair!).
+   */
+  function tokenizeForHighlight(raw) {
+    const units = buildLowerWithOrigMap(raw);
+    const out = [];
+    const readCpAt = (idx) => {
+      const u = units[idx];
+      if (!u) return null;
+      const code = u.ch.charCodeAt(0);
+      if (code >= 0xD800 && code <= 0xDBFF && idx + 1 < units.length) {
+        const lo = units[idx + 1].ch.charCodeAt(0);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          return { cp: u.ch + units[idx + 1].ch, len: 2, start: u.start, end: units[idx + 1].end };
+        }
+      }
+      return { cp: u.ch, len: 1, start: u.start, end: u.end };
+    };
+    const isTokenCpAt = (idx, info) => {
+      if (!info) return false;
+      if (HL_ALNUM_CHAR_RE.test(info.cp)) return true;
+      if (info.cp === '.' && idx > 0 && idx + 1 < units.length) {
+        return HL_DIGIT_CHAR_RE.test(units[idx - 1].ch) && HL_DIGIT_CHAR_RE.test(units[idx + 1].ch);
+      }
+      if (info.cp === '+') {
+        const prev1 = idx > 0 ? units[idx - 1].ch : '';
+        const prev2 = idx > 1 ? units[idx - 2].ch : '';
+        const prev3 = idx > 2 ? units[idx - 3].ch : '';
+        const next1 = idx + 1 < units.length ? units[idx + 1].ch : '';
+        const next2 = idx + 2 < units.length ? units[idx + 2].ch : '';
+        if (prev1 === 'c' && !HL_ALNUM_OR_DASH_RE.test(prev2) && next1 === '+' && !HL_ALNUM_OR_PLUS_RE.test(next2)) return true;
+        if (prev1 === '+' && prev2 === 'c' && !HL_ALNUM_OR_DASH_RE.test(prev3) && !HL_ALNUM_OR_PLUS_RE.test(next1)) return true;
+        if (prev1 === 'a' && !HL_ALNUM_OR_DASH_RE.test(prev2) && !HL_ALNUM_OR_PLUS_RE.test(next1)) return true;
+      }
+      return false;
+    };
+    let i = 0;
+    while (i < units.length) {
+      const info = readCpAt(i);
+      if (!isTokenCpAt(i, info)) { i += info ? info.len : 1; continue; }
+      const tokStart = info.start;
+      let tokEnd = info.end;
+      let text = '';
+      while (i < units.length) {
+        const cur = readCpAt(i);
+        if (!isTokenCpAt(i, cur)) break;
+        text += cur.cp;
+        tokEnd = cur.end;
+        i += cur.len;
+      }
+      out.push({ text, start: tokStart, end: tokEnd });
+    }
+    return out;
+  }
+
+  function isFrontendUsbAnchorToken(tok) {
+    return Boolean(tok && (tok === 'usb' || HL_COMPACT_USB_VER_CONN_RE.test(tok) || HL_COMPACT_USB_CONN_RE.test(tok)));
+  }
+
+  function nextFrontendUsbAnchorHasRightMod(tokens, anchorIdx, kind) {
+    // R4-P1-08: Mirror backend `nextUsbAnchorHasRightModifier` 1:1 (includes embedded `USB2.0A`/`USB4C` and stops at non-USB tokens like `with`/`pcie`!).
+    const t0 = tokens[anchorIdx];
+    if (!t0) return false;
+    let version = null;
+    let gen = null;
+    let connector = null;
+    if (t0 !== 'usb') {
+      const mVc = t0.match(HL_COMPACT_USB_VER_CONN_RE);
+      if (mVc) {
+        version = mVc[1];
+        if (mVc[2]) connector = mVc[2];
+      } else {
+        const mC = t0.match(HL_COMPACT_USB_CONN_RE);
+        if (mC) connector = mC[1];
+      }
+    }
+    let pos = anchorIdx + 1;
+    while (pos < tokens.length) {
+      const cur = tokens[pos];
+      const nxt = pos + 1 < tokens.length ? tokens[pos + 1] : '';
+      if (!version && !connector) {
+        const mVerConn = cur.match(HL_COMPACT_VER_CONN_RE);
+        if (mVerConn) {
+          version = mVerConn[1];
+          connector = mVerConn[2];
+          pos += 1;
+          continue;
+        }
+      }
+      if (!gen && !connector) {
+        const mGenConn = cur.match(HL_COMPACT_GEN_CONN_RE);
+        if (mGenConn) {
+          gen = mGenConn[1];
+          connector = mGenConn[2];
+          pos += 1;
+          continue;
+        }
+      }
+      if (!version && HL_USB_VERSION_NUM_RE.test(cur) && !HL_NUMERIC_PHYSICAL_UNITS.has(nxt)) {
+        version = cur;
+        pos += 1;
+        continue;
+      }
+      if (!gen) {
+        const rg = readFrontendRightGenAt(tokens, pos);
+        if (rg) {
+          gen = rg.gen;
+          pos = rg.nextPos;
+          continue;
+        }
+      }
+      if (!connector) {
+        const mType = cur.match(HL_COMPACT_TYPE_CONN_RE);
+        if (mType) {
+          connector = mType[1];
+          pos += 1;
+          continue;
+        }
+        if (cur === 'type' && HL_CONNECTOR_LETTERS.has(nxt)) {
+          connector = nxt;
+          pos += 2;
+          continue;
+        }
+        if (HL_CONNECTOR_LETTERS.has(cur)) {
+          connector = cur;
+          pos += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    return kind === 'gen' ? Boolean(gen) : Boolean(connector);
+  }
+
+  function readFrontendRightGenAt(tokens, pos) {
+    const cur = tokens[pos];
+    if (!cur) return null;
+    const nxt = pos + 1 < tokens.length ? tokens[pos + 1] : '';
+    let gVal = null;
+    let gNext = pos;
+    const mGen = cur.match(HL_COMPACT_GEN_RE);
+    if (mGen) {
+      gVal = mGen[1];
+      gNext = pos + 1;
+    } else {
+      const mTrailX = cur.match(HL_COMPACT_GEN_TRAIL_X_RE);
+      if (mTrailX && /^\d+$/.test(nxt)) {
+        return { gen: `${mTrailX[1]}x${nxt}`, nextPos: pos + 2 };
+      }
+      if (cur === 'gen' && nxt) {
+        if (HL_NUM_RE.test(nxt) || HL_LANE_NUM_RE.test(nxt)) {
+          gVal = nxt;
+          gNext = pos + 2;
+        } else {
+          const mNumX = nxt.match(HL_NUM_TRAIL_X_RE);
+          const nxt2 = pos + 2 < tokens.length ? tokens[pos + 2] : '';
+          if (mNumX && /^\d+$/.test(nxt2)) {
+            return { gen: `${mNumX[1]}x${nxt2}`, nextPos: pos + 3 };
+          }
+        }
+      }
+    }
+    if (!gVal) return null;
+    if (!gVal.includes('x') && gNext < tokens.length) {
+      const laneTok = tokens[gNext];
+      const mCompactX = laneTok.match(HL_COMPACT_X_LANE_RE);
+      if (mCompactX) {
+        gVal = `${gVal}x${mCompactX[1]}`;
+        gNext += 1;
+      } else if (laneTok === 'x' && gNext + 1 < tokens.length && /^\d+$/.test(tokens[gNext + 1])) {
+        gVal = `${gVal}x${tokens[gNext + 1]}`;
+        gNext += 2;
+      }
+    }
+    return { gen: gVal, nextPos: gNext };
+  }
+
+  /**
+   * Unified frontend USB mention parser mirroring backend `parseUsbMentions` 1:1
+   * (LEFT-FIRST Pass A + lookahead-guarded RIGHT Pass B + ALL 16 spacing forms of `Gen 2 × 2` / `Gen2× 2`)!
+   */
+  function parseFrontendUsbMentions(tokens) {
+    if (!Array.isArray(tokens) || tokens.length === 0) return [];
+    const mentions = [];
+    let prevEnd = -1;
+
+    for (let u = 0; u < tokens.length; u += 1) {
+      if (u <= prevEnd) continue;
+      const t0 = tokens[u];
+      if (!t0) continue;
+
+      let version = null;
+      let gen = null;
+      let connector = null;
+      let verSpan = null;
+      let genSpan = null;
+      let connSpan = null;
+      let pos = u;
+
+      if (t0 === 'usb') {
+        pos = u + 1;
+      } else {
+        const mVc = t0.match(HL_COMPACT_USB_VER_CONN_RE);
+        if (mVc) {
+          version = mVc[1];
+          verSpan = [u, u];
+          if (mVc[2]) {
+            connector = mVc[2];
+            connSpan = [u, u];
+          }
+          pos = u + 1;
+        } else {
+          const mC = t0.match(HL_COMPACT_USB_CONN_RE);
+          if (mC) {
+            connector = mC[1];
+            connSpan = [u, u];
+            pos = u + 1;
+          } else {
+            continue;
+          }
+        }
+      }
+
+      // Pass A (LEFT FIRST!)
+      let startIdx = u;
+      let leftPos = u - 1;
+      while (leftPos > prevEnd) {
+        const cur = tokens[leftPos];
+        if (!connector) {
+          const mType = cur.match(HL_COMPACT_TYPE_CONN_RE);
+          if (mType) {
+            connector = mType[1];
+            connSpan = [leftPos, leftPos];
+            startIdx = leftPos;
+            leftPos -= 1;
+            continue;
+          }
+          if (HL_CONNECTOR_LETTERS.has(cur) && leftPos - 1 > prevEnd && tokens[leftPos - 1] === 'type') {
+            connector = cur;
+            connSpan = [leftPos - 1, leftPos];
+            startIdx = leftPos - 1;
+            leftPos -= 2;
+            continue;
+          }
+        }
+        if (!gen) {
+          const mGen = cur.match(HL_COMPACT_GEN_RE);
+          if (mGen) {
+            gen = mGen[1];
+            genSpan = [leftPos, leftPos];
+            startIdx = leftPos;
+            leftPos -= 1;
+            continue;
+          }
+          if ((HL_NUM_RE.test(cur) || HL_LANE_NUM_RE.test(cur)) && leftPos - 1 > prevEnd && tokens[leftPos - 1] === 'gen') {
+            gen = cur;
+            genSpan = [leftPos - 1, leftPos];
+            startIdx = leftPos - 1;
+            leftPos -= 2;
+            continue;
+          }
+          if (/^\d+$/.test(cur) && leftPos - 1 > prevEnd) {
+            const p1 = tokens[leftPos - 1];
+            const mPrevGenX = p1.match(HL_COMPACT_GEN_TRAIL_X_RE);
+            if (mPrevGenX) {
+              gen = `${mPrevGenX[1]}x${cur}`;
+              genSpan = [leftPos - 1, leftPos];
+              startIdx = leftPos - 1;
+              leftPos -= 2;
+              continue;
+            }
+            const mPrevNumX = p1.match(HL_NUM_TRAIL_X_RE);
+            if (mPrevNumX && leftPos - 2 > prevEnd && tokens[leftPos - 2] === 'gen') {
+              gen = `${mPrevNumX[1]}x${cur}`;
+              genSpan = [leftPos - 2, leftPos];
+              startIdx = leftPos - 2;
+              leftPos -= 3;
+              continue;
+            }
+          }
+          const mCompactX = cur.match(HL_COMPACT_X_LANE_RE);
+          if (mCompactX && leftPos - 1 > prevEnd) {
+            const p1 = tokens[leftPos - 1];
+            const mPrevGen = p1.match(HL_COMPACT_GEN_RE);
+            if (mPrevGen && !mPrevGen[1].includes('x')) {
+              gen = `${mPrevGen[1]}x${mCompactX[1]}`;
+              genSpan = [leftPos - 1, leftPos];
+              startIdx = leftPos - 1;
+              leftPos -= 2;
+              continue;
+            }
+            if (HL_NUM_RE.test(p1) && leftPos - 2 > prevEnd && tokens[leftPos - 2] === 'gen') {
+              gen = `${p1}x${mCompactX[1]}`;
+              genSpan = [leftPos - 2, leftPos];
+              startIdx = leftPos - 2;
+              leftPos -= 3;
+              continue;
+            }
+          }
+          if (/^\d+$/.test(cur) && leftPos - 2 > prevEnd && tokens[leftPos - 1] === 'x') {
+            const p2 = tokens[leftPos - 2];
+            const mPrevGen = p2.match(HL_COMPACT_GEN_RE);
+            if (mPrevGen && !mPrevGen[1].includes('x')) {
+              gen = `${mPrevGen[1]}x${cur}`;
+              genSpan = [leftPos - 2, leftPos];
+              startIdx = leftPos - 2;
+              leftPos -= 3;
+              continue;
+            }
+            if (HL_NUM_RE.test(p2) && leftPos - 3 > prevEnd && tokens[leftPos - 3] === 'gen') {
+              gen = `${p2}x${cur}`;
+              genSpan = [leftPos - 3, leftPos];
+              startIdx = leftPos - 3;
+              leftPos -= 4;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+
+      // Pass B (RIGHT, lookahead-guarded)
+      while (pos < tokens.length) {
+        const cur = tokens[pos];
+        const nxt = pos + 1 < tokens.length ? tokens[pos + 1] : '';
+        if (!version) {
+          const mVerConn = cur.match(HL_COMPACT_VER_CONN_RE);
+          if (mVerConn) {
+            version = mVerConn[1];
+            connector = !connector || connector === mVerConn[2] ? mVerConn[2] : `${connector}+${mVerConn[2]}`;
+            verSpan = [pos, pos];
+            connSpan = connSpan ? [Math.min(connSpan[0], pos), Math.max(connSpan[1], pos)] : [pos, pos];
+            pos += 1;
+            continue;
+          }
+        }
+        if (!gen) {
+          const mGenConn = cur.match(HL_COMPACT_GEN_CONN_RE);
+          if (mGenConn) {
+            gen = mGenConn[1];
+            connector = !connector || connector === mGenConn[2] ? mGenConn[2] : `${connector}+${mGenConn[2]}`;
+            genSpan = [pos, pos];
+            connSpan = connSpan ? [Math.min(connSpan[0], pos), Math.max(connSpan[1], pos)] : [pos, pos];
+            pos += 1;
+            continue;
+          }
+        }
+        if (!version && HL_USB_VERSION_NUM_RE.test(cur) && !HL_NUMERIC_PHYSICAL_UNITS.has(nxt)) {
+          version = cur;
+          verSpan = [pos, pos];
+          pos += 1;
+          continue;
+        }
+        if (!gen) {
+          const rg = readFrontendRightGenAt(tokens, pos);
+          if (rg) {
+            if (isFrontendUsbAnchorToken(tokens[rg.nextPos]) && !nextFrontendUsbAnchorHasRightMod(tokens, rg.nextPos, 'gen')) {
+              break;
+            }
+            gen = rg.gen;
+            genSpan = [pos, rg.nextPos - 1];
+            pos = rg.nextPos;
+            continue;
+          }
+        }
+        if (!connector) {
+          const mType = cur.match(HL_COMPACT_TYPE_CONN_RE);
+          if (mType) {
+            if (isFrontendUsbAnchorToken(tokens[pos + 1]) && !nextFrontendUsbAnchorHasRightMod(tokens, pos + 1, 'connector')) {
+              break;
+            }
+            connector = mType[1];
+            connSpan = [pos, pos];
+            pos += 1;
+            continue;
+          }
+          if (cur === 'type' && HL_CONNECTOR_LETTERS.has(nxt)) {
+            if (isFrontendUsbAnchorToken(tokens[pos + 2]) && !nextFrontendUsbAnchorHasRightMod(tokens, pos + 2, 'connector')) {
+              break;
+            }
+            connector = nxt;
+            connSpan = [pos, pos + 1];
+            pos += 2;
+            continue;
+          }
+          if (HL_CONNECTOR_LETTERS.has(cur)) {
+            connector = cur;
+            connSpan = [pos, pos];
+            pos += 1;
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (!version && !gen && !connector) continue;
+      const endIdx = pos - 1;
+      mentions.push({ version, gen, connector, anchorIdx: u, startIdx, endIdx, verSpan, genSpan, connSpan });
+      prevEnd = endIdx;
+    }
+    return mentions;
+  }
+
+  function readFrontendSpeedSpanAt(tokens, i) {
+    const t = tokens[i];
+    if (!t) return null;
+    const mu = t.match(HL_COMPACT_UNIT_RE);
+    if (mu && HL_SPEED_PHYSICAL_UNITS.has(mu[2])) {
+      return { num: mu[1], unit: mu[2], startIdx: i, endIdx: i };
+    }
+    if (HL_NUM_RE.test(t) && i + 1 < tokens.length && HL_SPEED_PHYSICAL_UNITS.has(tokens[i + 1])) {
+      return { num: t, unit: tokens[i + 1], startIdx: i, endIdx: i + 1 };
+    }
+    return null;
+  }
+
+  /**
+   * Unified frontend Network Interface <-> Speed entity parser mirroring backend `parseNetworkSpeedMentions` 1:1!
+   */
+  function parseFrontendNetworkSpeedMentions(tokens, skipIndices = null) {
+    if (!Array.isArray(tokens) || tokens.length === 0) return [];
+    const mentions = [];
+    let i = 0;
+    while (i < tokens.length) {
+      if (skipIndices?.has(i)) { i += 1; continue; }
+      const tok = tokens[i];
+      if (HL_NETWORK_INTERFACE_PREFIXES.has(tok)) {
+        const prevTok = i > 0 ? tokens[i - 1] : '';
+        const spd = (!HL_PRIOR_NETWORK_SPEED_WORDS.has(prevTok) && !skipIndices?.has(i + 1)) ? readFrontendSpeedSpanAt(tokens, i + 1) : null;
+        if (spd && (!skipIndices || !skipIndices.has(spd.endIdx))) {
+          mentions.push({ iface: tok, num: spd.num, unit: spd.unit, startIdx: i, endIdx: spd.endIdx });
+          i = spd.endIdx + 1;
+          continue;
+        }
+      }
+      const spd = readFrontendSpeedSpanAt(tokens, i);
+      if (spd && (!skipIndices || !skipIndices.has(spd.endIdx))) {
+        const afterIdx = spd.endIdx + 1;
+        if (afterIdx < tokens.length && !skipIndices?.has(afterIdx) && HL_NETWORK_INTERFACE_PREFIXES.has(tokens[afterIdx])) {
+          mentions.push({ iface: tokens[afterIdx], num: spd.num, unit: spd.unit, startIdx: i, endIdx: afterIdx });
+          i = afterIdx + 1;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    return mentions;
+  }
+
+  function frontendUsbSatisfiesSpec(m, usbSpec) {
+    if (!m || !usbSpec) return false;
+    if (usbSpec.version && m.version !== usbSpec.version) return false;
+    if (usbSpec.gen && m.gen !== usbSpec.gen) return false;
+    if (usbSpec.connector && m.connector !== usbSpec.connector) return false;
+    return true;
+  }
+
+  function frontendNetSatisfiesSpec(m, netSpec) {
+    return Boolean(m && netSpec && m.iface === netSpec.iface && m.num === netSpec.num && m.unit === netSpec.unit);
+  }
+
+  function extractFrontendSpecPairs(kwTokens) {
+    const rawPairs = [];
+    const usbMentions = parseFrontendUsbMentions(kwTokens);
+    const usbByStart = new Map();
+    const consumed = new Set();
+    for (const m of usbMentions) {
+      usbByStart.set(m.startIdx, m);
+      for (let k = m.startIdx; k <= m.endIdx; k += 1) consumed.add(k);
+    }
+    const netMentions = parseFrontendNetworkSpeedMentions(kwTokens, consumed);
+    const netByStart = new Map();
+    for (const m of netMentions) {
+      netByStart.set(m.startIdx, m);
+      for (let k = m.startIdx; k <= m.endIdx; k += 1) consumed.add(k);
+    }
+
+    for (let i = 0; i < kwTokens.length; i += 1) {
+      const usbM = usbByStart.get(i);
+      if (usbM) {
+        rawPairs.push({
+          usbSpec: { version: usbM.version, gen: usbM.gen, connector: usbM.connector },
+          variantSeqs: [],
+          bound: kwTokens.slice(usbM.startIdx, usbM.endIdx + 1),
+          startIdx: usbM.startIdx,
+          endIdx: usbM.endIdx,
+          headToken: 'usb',
+        });
+        i = usbM.endIdx;
+        continue;
+      }
+      const netM = netByStart.get(i);
+      if (netM) {
+        rawPairs.push({
+          networkSpeed: { iface: netM.iface, num: netM.num, unit: netM.unit },
+          variantSeqs: [],
+          bound: kwTokens.slice(netM.startIdx, netM.endIdx + 1),
+          startIdx: netM.startIdx,
+          endIdx: netM.endIdx,
+          headToken: netM.iface,
+        });
+        i = netM.endIdx;
+        continue;
+      }
+      if (consumed.has(i)) continue;
+
+      const tok = kwTokens[i];
+      const prev = i > 0 && !consumed.has(i - 1) ? kwTokens[i - 1] : '';
+      const next = i + 1 < kwTokens.length && !consumed.has(i + 1) ? kwTokens[i + 1] : '';
+
+      if (tok === 'type' && HL_CONNECTOR_LETTERS.has(next)) {
+        rawPairs.push({ variantSeqs: [['type', next], [`type${next}`]], bound: ['type', next], startIdx: i, endIdx: i + 1, headToken: 'type' });
+        i += 1;
+        continue;
+      }
+      const mType = tok.match(HL_COMPACT_TYPE_CONN_RE);
+      if (mType) {
+        rawPairs.push({ variantSeqs: [['type', mType[1]], [tok]], bound: [tok], startIdx: i, endIdx: i, headToken: 'type' });
+        continue;
+      }
+
+      if (HL_NUM_RE.test(tok) || HL_LANE_NUM_RE.test(tok)) {
+        const isPlainNum = HL_NUM_RE.test(tok);
+        const prevIsWord = Boolean(prev && !HL_NUM_RE.test(prev) && !HL_LANE_NUM_RE.test(prev));
+        const nextIsWord = Boolean(next && !HL_NUM_RE.test(next) && !HL_LANE_NUM_RE.test(next));
+        if (isPlainNum && nextIsWord && HL_NUMERIC_PHYSICAL_UNITS.has(next)) {
+          rawPairs.push({ variantSeqs: [[tok, next], [`${tok}${next}`]], bound: [tok, next], startIdx: i, endIdx: i + 1, headToken: tok });
+        } else if (prevIsWord && HL_NUMERIC_LEFT_PREFIXES.has(prev)) {
+          rawPairs.push({ variantSeqs: [[prev, tok], [`${prev}${tok}`]], bound: [prev, tok], startIdx: i - 1, endIdx: i, headToken: prev });
+        } else if (isPlainNum && nextIsWord && HL_NUMERIC_COUNT_UNITS.has(next)) {
+          rawPairs.push({ variantSeqs: [[tok, next], [`${tok}${next}`]], bound: [tok, next], startIdx: i, endIdx: i + 1, headToken: tok });
+        } else if (prevIsWord) {
+          rawPairs.push({ variantSeqs: [[prev, tok], [`${prev}${tok}`]], bound: [prev, tok], startIdx: i - 1, endIdx: i, headToken: prev });
+        } else if (isPlainNum && nextIsWord && (tok.length <= 2 || tok.includes('.'))) {
+          rawPairs.push({ variantSeqs: [[tok, next], [`${tok}${next}`]], bound: [tok, next], startIdx: i, endIdx: i + 1, headToken: tok });
+        }
+        continue;
+      }
+      const mp = tok.match(HL_COMPACT_PREF_RE);
+      if (mp) {
+        rawPairs.push({ variantSeqs: [[mp[1], mp[2]], [tok]], bound: [tok], startIdx: i, endIdx: i, headToken: mp[1] });
+        continue;
+      }
+      const mu = tok.match(HL_COMPACT_UNIT_RE);
+      if (mu && HL_NUMERIC_RIGHT_UNITS.has(mu[2])) {
+        rawPairs.push({ variantSeqs: [[mu[1], mu[2]], [tok]], bound: [tok], startIdx: i, endIdx: i, headToken: mu[1] });
+      }
+    }
+    const merged = [];
+    for (const p of rawPairs) {
+      const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+      if (
+        prev
+        && !prev.usbSpec && !prev.networkSpeed
+        && !p.usbSpec && !p.networkSpeed
+        && p.startIdx === prev.endIdx + 1
+        && HL_COMPOUND_CHAIN_STARTERS.has(p.headToken)
+      ) {
+        const combined = [];
+        for (const lv of prev.variantSeqs) {
+          for (const rv of p.variantSeqs) combined.push([...lv, ...rv]);
+        }
+        prev.variantSeqs = combined;
+        prev.bound = [...new Set([...prev.bound, ...p.bound])];
+        prev.endIdx = p.endIdx;
+      } else {
+        merged.push({ ...p });
+      }
+    }
+    return merged;
+  }
+
+  function appendHighlightedSingleSpan(container, raw, cleanKw, isBagOnly = false) {
+    const kwTokens = tokenizeForHighlight(cleanKw).map(t => t.text);
+    if (!kwTokens.length) {
+      container.append(document.createTextNode(raw));
+      return;
+    }
+    const rawTokens = tokenizeForHighlight(raw);
+    if (!rawTokens.length) {
+      container.append(document.createTextNode(raw));
+      return;
+    }
+    const rawTokenTexts = rawTokens.map(t => t.text);
+    const specPairs = extractFrontendSpecPairs(kwTokens);
+    const rawUsbMentions = parseFrontendUsbMentions(rawTokenTexts);
+    const rawNetMentions = parseFrontendNetworkSpeedMentions(rawTokenTexts);
+
+    const spans = [];
+    if (!isBagOnly) {
+      const kLen = kwTokens.length;
+      const strictPairs = specPairs.filter(p => p.networkSpeed || p.usbSpec);
+      for (let i = 0; i <= rawTokens.length - kLen; i += 1) {
+        let matched = true;
+        for (let j = 0; j < kLen; j += 1) {
+          if (rawTokens[i + j].text !== kwTokens[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched && strictPairs.length > 0) {
+          // Exact 1:1 mirror of backend `segmentHasPositionAnchoredExactMatch`!
+          matched = strictPairs.every(p => {
+            const subStart = i + p.startIdx;
+            const subEnd = i + p.endIdx;
+            if (p.usbSpec) {
+              return rawUsbMentions.some(m => m.startIdx <= subStart && m.endIdx >= subEnd && frontendUsbSatisfiesSpec(m, p.usbSpec));
+            }
+            if (p.networkSpeed) {
+              return rawNetMentions.some(m => m.startIdx <= subStart && m.endIdx >= subEnd && frontendNetSatisfiesSpec(m, p.networkSpeed));
+            }
+            return true;
+          });
+        }
+        if (matched) {
+          spans.push([rawTokens[i].start, rawTokens[i + kLen - 1].end]);
+          i += kLen - 1;
+        }
+      }
+    } else {
+      // R3/R4/R5 P2-04 & P1-03 & P1-08: 1:1 entity parity with backend `usage-position.mjs`!
+      const boundSet = new Set();
+      for (const p of specPairs) {
+        for (const b of p.bound) boundSet.add(b);
+      }
+      const unboundSet = new Set(kwTokens.filter(t => !boundSet.has(t) && (t.length >= 2 || HL_NUM_RE.test(t) || HL_LANE_NUM_RE.test(t))));
+
+      for (const p of specPairs) {
+        if (p.usbSpec) {
+          for (const m of rawUsbMentions) {
+            if (!frontendUsbSatisfiesSpec(m, p.usbSpec)) continue;
+            let hiStart = m.anchorIdx;
+            let hiEnd = m.anchorIdx;
+            if (p.usbSpec.version && m.verSpan) {
+              hiStart = Math.min(hiStart, m.verSpan[0]);
+              hiEnd = Math.max(hiEnd, m.verSpan[1]);
+            }
+            if (p.usbSpec.gen && m.genSpan) {
+              hiStart = Math.min(hiStart, m.genSpan[0]);
+              hiEnd = Math.max(hiEnd, m.genSpan[1]);
+            }
+            if (p.usbSpec.connector && m.connSpan) {
+              hiStart = Math.min(hiStart, m.connSpan[0]);
+              hiEnd = Math.max(hiEnd, m.connSpan[1]);
+            }
+            spans.push([rawTokens[hiStart].start, rawTokens[hiEnd].end]);
+          }
+          continue;
+        }
+        if (p.networkSpeed) {
+          for (const m of rawNetMentions) {
+            if (frontendNetSatisfiesSpec(m, p.networkSpeed)) {
+              spans.push([rawTokens[m.startIdx].start, rawTokens[m.endIdx].end]);
+            }
+          }
+          continue;
+        }
+        for (let i = 0; i < rawTokens.length; i += 1) {
+          for (const seq of p.variantSeqs) {
+            if (i + seq.length > rawTokens.length) continue;
+            let ok = true;
+            for (let j = 0; j < seq.length; j += 1) {
+              if (rawTokens[i + j].text !== seq[j]) { ok = false; break; }
+            }
+            if (ok) {
+              spans.push([rawTokens[i].start, rawTokens[i + seq.length - 1].end]);
+            }
+          }
+        }
+      }
+      for (const cur of rawTokens) {
+        if (unboundSet.has(cur.text)) {
+          spans.push([cur.start, cur.end]);
+        }
+      }
+    }
+
+    if (!spans.length) {
+      container.append(document.createTextNode(raw));
+      return;
+    }
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const merged = [];
+    for (const [s, e] of spans) {
+      if (merged.length && s <= merged[merged.length - 1][1]) {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+      } else {
+        merged.push([s, e]);
+      }
+    }
+    let last = 0;
+    for (const [s, e] of merged) {
+      if (s > last) container.append(document.createTextNode(raw.slice(last, s)));
+      const mk = document.createElement('mark');
+      mk.className = 'kb-usage-mark';
+      mk.textContent = raw.slice(s, e);
+      container.append(mk);
+      last = e;
+    }
+    if (last < raw.length) container.append(document.createTextNode(raw.slice(last)));
+  }
+
+  function appendHighlightedSnippet(container, text, keyword, isBagOnly = false, { multiValueSegments = false } = {}) {
     const raw = String(text ?? '');
     const cleanKw = String(keyword ?? '').trim();
     if (!raw || !cleanKw) {
       container.textContent = raw || '—';
       return;
     }
-    const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    let re = null;
-    if (!isBagOnly) {
-      const pat = cleanKw.split(/[\s\-]+/).filter(Boolean).map(escRe).join('[\\s\\-]+');
-      if (pat) re = new RegExp(`(${pat})`, 'gi');
-    } else {
-      const toks = [...new Set(cleanKw.toLowerCase().split(/[\s\-]+/).filter(t => t.length >= 2))];
-      if (toks.length) re = new RegExp(`(${toks.map(escRe).join('|')})`, 'gi');
-    }
-    if (!re) {
-      container.textContent = raw;
+    // R2/R3 P2-07: For multi-value attributes (both exact & bag spec-pairs), highlight each comma/semicolon segment
+    // independently so separate attribute values NEVER stitch across delimiters!
+    if (multiValueSegments) {
+      const parts = splitFrontendClausesWithDelims(raw);
+      for (let i = 0; i < parts.length; i += 1) {
+        if (!parts[i]) continue;
+        if (i % 2 === 1) container.append(document.createTextNode(parts[i]));
+        else appendHighlightedSingleSpan(container, parts[i], cleanKw, isBagOnly);
+      }
       return;
     }
-    let last = 0;
-    let m;
-    while ((m = re.exec(raw)) !== null) {
-      if (m.index > last) container.append(document.createTextNode(raw.slice(last, m.index)));
-      const mk = document.createElement('mark');
-      mk.className = 'kb-usage-mark';
-      mk.textContent = m[0];
-      container.append(mk);
-      last = m.index + m[0].length;
-      if (m[0].length === 0) re.lastIndex += 1;
-    }
-    if (last < raw.length) container.append(document.createTextNode(raw.slice(last)));
+    appendHighlightedSingleSpan(container, raw, cleanKw, isBagOnly);
   }
 
   function closeUsageModal() {
+    usageDrawerSeq += 1;
+    activeUsageKw = null;
+    usageDrawerFeedback = null;
+    // R3 P2-03: Do NOT clear `battleRefreshStaleError` on drawer close — persists across reopen until battle GET succeeds!
     const modal = el('usage-modal');
     if (modal) modal.hidden = true;
+  }
+
+  function syncUsageDrawerRefreshControls() {
+    const modal = el('usage-modal');
+    if (!modal || modal.hidden) return;
+    const btn = modal.querySelector('[data-kb-usage-refresh-listing]');
+    if (btn) {
+      btn.disabled = isRegenBusy();
+      btn.textContent = isRegenBusy() ? '正在拉取…' : '刷新完整 Listing';
+    }
+    const fb = modal.querySelector('[data-kb-usage-refresh-feedback]');
+    if (fb) {
+      const listingAsin = battleData?.usageMeta?.listingAsin || '';
+      const curWeek = battleData?.weekStart || selectedWeek || '';
+      const activeStaleErr = (
+        battleRefreshStaleError
+        && battleRefreshStaleError.kbId === selectedId
+        && (!battleRefreshStaleError.weekStart || battleRefreshStaleError.weekStart === curWeek)
+        && (!battleRefreshStaleError.asin || !listingAsin || battleRefreshStaleError.asin === listingAsin)
+      ) ? battleRefreshStaleError : null;
+      const activeInlineFb = (
+        usageDrawerFeedback
+        && (!usageDrawerFeedback.asin || !listingAsin || usageDrawerFeedback.asin === listingAsin)
+      ) ? usageDrawerFeedback : null;
+
+      if (activeInlineFb || activeStaleErr) {
+        const msgs = [];
+        if (activeInlineFb?.text) msgs.push(activeInlineFb.text);
+        if (activeStaleErr?.text && !msgs.includes(activeStaleErr.text)) msgs.push(activeStaleErr.text);
+        const fbType = activeStaleErr ? 'error' : (activeInlineFb?.type || 'warn');
+        fb.hidden = false;
+        fb.className = `kb-usage-refresh-feedback is-${fbType}`;
+        fb.replaceChildren();
+        const span = document.createElement('span');
+        span.textContent = msgs.join(' ｜ ');
+        fb.append(span);
+        if (activeStaleErr) {
+          const rBtn = document.createElement('button');
+          rBtn.type = 'button';
+          rBtn.className = 'ads-button kb-btn-xs';
+          rBtn.style.marginLeft = '8px';
+          rBtn.dataset.kbUsageRetryBattle = '1';
+          rBtn.textContent = '重试加载总表';
+          rBtn.addEventListener('click', () => {
+            rBtn.disabled = true;
+            loadBattle(selectedWeek, { refreshOpenDrawer: true });
+          });
+          fb.append(rBtn);
+        }
+      } else {
+        fb.hidden = true;
+        fb.replaceChildren();
+      }
+    }
+  }
+
+  function appendExpandableText(container, fullText, { previewLen = 180 } = {}) {
+    const text = String(fullText ?? '');
+    if (!text || text.length <= previewLen) {
+      container.textContent = text || '—';
+      return;
+    }
+    const previewText = `${safeSliceChars(text, previewLen)}…`;
+    let expanded = false;
+    const span = document.createElement('span');
+    span.textContent = previewText;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'kb-usage-expand-btn';
+    btn.setAttribute('aria-expanded', 'false');
+    btn.textContent = '展开全文 ▾';
+    btn.addEventListener('click', () => {
+      expanded = !expanded;
+      span.textContent = expanded ? text : previewText;
+      btn.setAttribute('aria-expanded', String(expanded));
+      btn.textContent = expanded ? '收起 ▴' : '展开全文 ▾';
+    });
+    container.append(span, ' ', btn);
   }
 
   function openUsageModal(kw) {
@@ -1450,6 +3184,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const bodyEl = el('usage-body');
     if (!modal || !battleData) return;
 
+    usageDrawerSeq += 1;
+    activeUsageKw = kw.keyword;
     const usageMeta = battleData.usageMeta || {};
     const ev = evalBattleUsage(kw, usageMeta);
     titleEl.textContent = `使用位置核验：「${kw.keyword}」`;
@@ -1460,27 +3196,69 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     subEl.textContent = metaParts.join(' · ');
     bodyEl.replaceChildren();
 
-    // Section 1: Listing Title & Bullets
+    // Section 1: Listing Title, Highlights & All Bullets (+ Description)
     const sec1 = document.createElement('section');
     sec1.className = 'kb-usage-sec';
     const h1 = document.createElement('div');
     h1.className = 'kb-usage-sec-head';
     const h1Title = document.createElement('strong');
-    h1Title.textContent = '1. 自家 Listing 文本匹配（标题 / 五点）';
+    h1Title.textContent = '1. 自家 Listing 文本匹配（标题 / 亮点 / 全部要点）';
     const h1Pill = document.createElement('span');
-    h1Pill.className = `kb-upill ${ev.hasProfile ? (usageMeta.profileStale ? 'kb-upill-shared' : 'kb-upill-listing') : 'kb-upill-missing'}`;
+    h1Pill.className = `kb-upill ${ev.hasProfile ? (usageMeta.profileStale || usageMeta.needsRefreshForFullListing ? 'kb-upill-shared' : 'kb-upill-listing') : 'kb-upill-missing'}`;
     h1Pill.textContent = !ev.hasProfile
       ? '待建档'
-      : (usageMeta.profileStale ? `档案超30天（${fmtDateTime(usageMeta.profileUpdatedAt)}）` : `档案更新于 ${fmtDateTime(usageMeta.profileUpdatedAt)}`);
+      : (usageMeta.needsRefreshForFullListing
+        ? `旧版采集（${fmtDateTime(usageMeta.profileUpdatedAt)}）`
+        : (usageMeta.profileStale ? `档案超30天（${fmtDateTime(usageMeta.profileUpdatedAt)}）` : `档案更新于 ${fmtDateTime(usageMeta.profileUpdatedAt)}`));
     h1.append(h1Title, h1Pill);
     sec1.append(h1);
+
+    const fbBar = document.createElement('div');
+    fbBar.className = 'kb-usage-refresh-feedback';
+    fbBar.dataset.kbUsageRefreshFeedback = '1';
+    fbBar.hidden = true;
+    sec1.append(fbBar);
 
     if (!ev.hasProfile) {
       const p = document.createElement('p');
       p.className = 'ads-subtle';
-      p.textContent = '当前主推 ASIN 尚未生成 SP-API 产品理解档案，暂不判断标题和五点是否埋词；可在上方「🧠 产品理解」点击「重新生成」后自动比对。';
+      p.textContent = '当前主推 ASIN 尚未生成 SP-API 产品理解档案，暂不判断标题、亮点和要点是否埋词；可在上方「🧠 产品理解」点击「重新生成」后自动比对。';
       sec1.append(p);
     } else {
+      if (ev.listingPendingSync) {
+        const pendingBar = document.createElement('div');
+        pendingBar.className = 'kb-usage-legacy-bar';
+        pendingBar.dataset.kbUsagePendingSync = '1';
+        pendingBar.textContent = '产品档案已更新至最新版，正在后台同步该词的最新埋词核验（同步完成前暂不展示旧版命中结果）。';
+        sec1.append(pendingBar);
+      }
+      if (usageMeta.needsRefreshForFullListing && usageMeta.listingAsin) {
+        const legacyBar = document.createElement('div');
+        legacyBar.className = 'kb-usage-legacy-bar';
+        legacyBar.dataset.kbUsageLegacyBar = '1';
+        const lMsg = document.createElement('span');
+        lMsg.textContent = '当前档案为旧版采集（仅保留前 5 条要点、未含标题亮点与完整属性），点击「刷新完整 Listing」可补齐完整档案。';
+        const lBtn = document.createElement('button');
+        lBtn.type = 'button';
+        lBtn.className = 'ads-button kb-btn-xs';
+        lBtn.dataset.kbUsageRefreshListing = usageMeta.listingAsin;
+        lBtn.disabled = isRegenBusy();
+        lBtn.textContent = isRegenBusy() ? '正在拉取…' : '刷新完整 Listing';
+        lBtn.addEventListener('click', () => {
+          regenerateListingProfileForAsin(usageMeta.listingAsin, { fromDrawer: true });
+        });
+        legacyBar.append(lMsg, lBtn);
+        sec1.append(legacyBar);
+      } else if (usageMeta.truncation?.isTruncated) {
+        const truncBar = document.createElement('div');
+        truncBar.className = 'kb-usage-legacy-bar';
+        truncBar.dataset.kbUsageTruncBar = '1';
+        const tNote = formatTruncationLabel(usageMeta.truncation);
+        truncBar.textContent = `已采集并展示核心全文；部分超长/超限字段已按上限截断（${tNote || '详见产品理解原文'}）。`;
+        sec1.append(truncBar);
+      }
+
+      // 1a. Title
       const titleBox = document.createElement('div');
       titleBox.className = 'kb-usage-snippet';
       const titleHead = document.createElement('div');
@@ -1494,22 +3272,127 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tBadge.textContent = ev.titleHit ? (ev.titleBagOnly ? '拆词全在' : '短语命中') : '未命中';
       titleHead.append(tLbl, tBadge);
       const tBody = document.createElement('div');
-      if (ev.titleHit) appendHighlightedSnippet(tBody, usageMeta.title || '', kw.keyword, ev.titleBagOnly);
+      if (ev.titleHit) appendHighlightedSnippet(tBody, usageMeta.title || '', kw.keyword, ev.titleBagOnly, { multiValueSegments: true });
       else tBody.textContent = usageMeta.title || '—';
       titleBox.append(titleHead, tBody);
       sec1.append(titleBox);
 
+      // 1b. Title Highlights (title_differentiation)
+      const hasTitleHighlights = typeof usageMeta.titleHighlights === 'string' && usageMeta.titleHighlights.trim().length > 0;
+      if (hasTitleHighlights || !usageMeta.needsRefreshForFullListing) {
+        const thBox = document.createElement('div');
+        thBox.className = 'kb-usage-snippet';
+        thBox.dataset.kbUsageTitleHighlights = '1';
+        const thHead = document.createElement('div');
+        thHead.className = 'kb-usage-snippet-head';
+        const thLbl = document.createElement('strong');
+        thLbl.textContent = '标题亮点（Title Highlights）';
+        const thBadge = document.createElement('span');
+        thBadge.className = ev.titleHighlightsExact
+          ? 'kb-upill kb-upill-highlight'
+          : (ev.titleHighlightsBag ? 'kb-upill kb-upill-highlight-bag' : 'ads-subtle');
+        thBadge.textContent = ev.titleHighlightsExact ? '短语命中' : (ev.titleHighlightsBag ? '拆词全在' : (hasTitleHighlights ? '未命中' : '未填写'));
+        thHead.append(thLbl, thBadge);
+        const thBody = document.createElement('div');
+        if (ev.titleHighlightsExact || ev.titleHighlightsBag) {
+          appendHighlightedSnippet(thBody, usageMeta.titleHighlights || '', kw.keyword, ev.titleHighlightsBag, { multiValueSegments: true });
+        } else {
+          thBody.textContent = hasTitleHighlights ? usageMeta.titleHighlights : '亚马逊目录中该 ASIN 暂未填写双段标题亮点。';
+          if (!hasTitleHighlights) thBody.className = 'ads-subtle';
+        }
+        thBox.append(thHead, thBody);
+        sec1.append(thBox);
+      }
+
+      // 1c. Highlight Attributes (Top Highlights & Specs)
+      // R4-P2-05: Match attribute rows strictly by row index when backend provides `*Idx`, so duplicate truncated keys never inflate hits!
+      const attrs = parseRawListingAttributes(usageMeta.attributes).map((a, idx) => ({ ...a, _idx: idx }));
+      if (attrs.length > 0) {
+        const useIdx = Array.isArray(ev.highlightAttrExactIdx) || Array.isArray(ev.highlightAttrBagIdx);
+        const exactIdxSet = new Set(ev.highlightAttrExactIdx || []);
+        const bagIdxSet = new Set(ev.highlightAttrBagIdx || []);
+        const exactKeySet = new Set(ev.highlightAttrExact);
+        const bagKeySet = new Set(ev.highlightAttrBag);
+        const isRowExact = a => (useIdx ? exactIdxSet.has(a._idx) : exactKeySet.has(a.key));
+        const isRowBag = a => !isRowExact(a) && (useIdx ? bagIdxSet.has(a._idx) : bagKeySet.has(a.key));
+        const matchedAttrs = attrs.filter(a => isRowExact(a) || isRowBag(a));
+        const otherAttrs = attrs.filter(a => !isRowExact(a) && !isRowBag(a));
+
+        const attrBox = document.createElement('div');
+        attrBox.className = 'kb-usage-snippet';
+        attrBox.dataset.kbUsageAttrs = '1';
+        const attrHead = document.createElement('div');
+        attrHead.className = 'kb-usage-snippet-head';
+        const aLbl = document.createElement('strong');
+        aLbl.textContent = `商品亮点与规格参数（共 ${attrs.length} 项）`;
+        const aBadge = document.createElement('span');
+        aBadge.className = matchedAttrs.some(isRowExact)
+          ? 'kb-upill kb-upill-highlight'
+          : (matchedAttrs.length > 0 ? 'kb-upill kb-upill-highlight-bag' : 'ads-subtle');
+        aBadge.textContent = matchedAttrs.length > 0
+          ? `命中 ${matchedAttrs.length} 项`
+          : '未命中';
+        attrHead.append(aLbl, aBadge);
+        attrBox.append(attrHead);
+
+        const renderAttrRow = (a) => {
+          const isEx = isRowExact(a);
+          const isBg = isRowBag(a);
+          const row = document.createElement('div');
+          row.className = `kb-usage-attr-row${isEx || isBg ? ' is-hit' : ''}`;
+          const kEl = document.createElement('span');
+          kEl.className = 'kb-usage-attr-key';
+          kEl.textContent = formatAttrLabel(a.key);
+          kEl.title = a.key;
+          const vEl = document.createElement('span');
+          vEl.className = 'kb-usage-attr-val';
+          if (isEx || isBg) appendHighlightedSnippet(vEl, a.value, kw.keyword, isBg, { multiValueSegments: true });
+          else vEl.textContent = a.value;
+          row.append(kEl, vEl);
+          return row;
+        };
+
+        if (matchedAttrs.length > 0) {
+          const hitList = document.createElement('div');
+          hitList.className = 'kb-usage-attr-list';
+          for (const a of matchedAttrs) hitList.append(renderAttrRow(a));
+          attrBox.append(hitList);
+        }
+        if (otherAttrs.length > 0) {
+          const more = document.createElement('details');
+          more.className = 'kb-usage-attr-more';
+          const sum = document.createElement('summary');
+          sum.textContent = matchedAttrs.length > 0
+            ? `展开其余 ${otherAttrs.length} 项参数 ▾`
+            : `展开查看全部 ${otherAttrs.length} 项亮点与规格参数 ▾`;
+          const restList = document.createElement('div');
+          restList.className = 'kb-usage-attr-list';
+          for (const a of otherAttrs) restList.append(renderAttrRow(a));
+          more.append(sum, restList);
+          attrBox.append(more);
+        }
+        sec1.append(attrBox);
+      }
+
+      // 1d. All About-this-item Bullets (no longer capped at 5)
       const bullets = Array.isArray(usageMeta.bullets) ? usageMeta.bullets : [];
+      if (bullets.length > 0) {
+        const bGroupHead = document.createElement('div');
+        bGroupHead.className = 'kb-usage-subhead';
+        bGroupHead.textContent = `产品要点（About this item，共 ${bullets.length} 条）`;
+        sec1.append(bGroupHead);
+      }
       bullets.forEach((bText, idx) => {
         const num = idx + 1;
         const isExact = ev.bulletExact.includes(num);
         const isBag = !isExact && ev.bulletBag.includes(num);
         const bBox = document.createElement('div');
         bBox.className = 'kb-usage-snippet';
+        bBox.dataset.kbUsageBullet = String(num);
         const bHead = document.createElement('div');
         bHead.className = 'kb-usage-snippet-head';
         const bLbl = document.createElement('strong');
-        bLbl.textContent = `五点 #${num}`;
+        bLbl.textContent = `要点 #${num}`;
         const bBadge = document.createElement('span');
         bBadge.className = isExact
           ? 'kb-upill kb-upill-listing'
@@ -1517,11 +3400,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         bBadge.textContent = isExact ? '短语命中' : (isBag ? '拆词全在' : '未命中');
         bHead.append(bLbl, bBadge);
         const bBody = document.createElement('div');
-        if (isExact || isBag) appendHighlightedSnippet(bBody, bText, kw.keyword, isBag);
-        else bBody.textContent = bText.length > 180 ? `${bText.slice(0, 180)}…` : bText;
+        if (isExact || isBag) appendHighlightedSnippet(bBody, bText, kw.keyword, isBag, { multiValueSegments: true });
+        else appendExpandableText(bBody, bText, { previewLen: 180 });
         bBox.append(bHead, bBody);
         sec1.append(bBox);
       });
+
+      // 1e. Product Description
+      const descText = typeof usageMeta.description === 'string' ? usageMeta.description.trim() : '';
+      if (descText) {
+        const dBox = document.createElement('div');
+        dBox.className = 'kb-usage-snippet';
+        dBox.dataset.kbUsageDescription = '1';
+        const dHead = document.createElement('div');
+        dHead.className = 'kb-usage-snippet-head';
+        const dLbl = document.createElement('strong');
+        dLbl.textContent = '商品描述（Product Description）';
+        const dBadge = document.createElement('span');
+        dBadge.className = ev.descriptionHit
+          ? (ev.descriptionBagOnly ? 'kb-upill kb-upill-listing-bag' : 'kb-upill kb-upill-listing')
+          : 'ads-subtle';
+        dBadge.textContent = ev.descriptionHit ? (ev.descriptionBagOnly ? '拆词全在' : '短语命中') : '未命中';
+        dHead.append(dLbl, dBadge);
+        const dBody = document.createElement('div');
+        if (ev.descriptionHit) appendHighlightedSnippet(dBody, descText, kw.keyword, ev.descriptionBagOnly, { multiValueSegments: true });
+        else appendExpandableText(dBody, descText, { previewLen: 180 });
+        dBox.append(dHead, dBody);
+        sec1.append(dBox);
+      }
     }
     bodyEl.append(sec1);
 
@@ -1598,11 +3504,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     h3.append(h3Title, h3Pill);
     const p3 = document.createElement('p');
     p3.className = 'ads-subtle kb-usage-phase2-note';
-    p3.textContent = 'A+ 页面文案、SB 品牌广告及 SBV 视频广告关键词投放明细当前尚未接入数据源，暂标为「暂未接入」而非「未使用」。';
+    p3.textContent = 'A+ 图文页面文案、卖家后台隐形 Search Terms（ST）、SB 品牌广告及 SBV 视频广告关键词投放明细当前尚未接入数据源，暂标为「暂未接入」而非「未使用」。';
     sec3.append(h3, p3);
     bodyEl.append(sec3);
 
     modal.hidden = false;
+    syncUsageDrawerRefreshControls();
   }
 
   function fmtMonthDayTime(iso) {
@@ -1613,10 +3520,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  let editingAdviceKw = null;
-  let editingAdviceDraft = '';
+  const adviceDraftsByKey = new Map(); // advKey -> { text, rev } (R4-P1-06: isolated per store/site/kb/week/kw)
+  let activeEditingAdviceKey = null;
+  let editingAdviceRev = 0;
+  const adviceSaveSeqByKey = new Map(); // `${storeId}\0${cc}\0${kbId}\0${weekStart}\0${kw}` -> seq (R3 P1-08)
+  const activeAdviceSaveKeys = new Set();
+  const confirmedAdviceByKey = new Map(); // advKey -> { aiAdvice, aiAdviceEdited, saveEpoch }
   let selectedWeek = null;
+  let weekNavSeq = 0; // R4-P1-06 & R5-P2-02: monotonically bumped on every explicit week/KB switch
+  let userPinnedHistoricalWeek = false; // R4-P1-06: distinguishes explicit historical week pick from default fallback!
+  const staleListingSyncAttempts = new Map(); // `${kbId}\0${week}\0${refKey}` -> retry count (R5-P1-01)
+  let activeDetailContextKey = null; // `${storeId}\0${countryCode}\0${kbId}` for soft reload preservation
   const expandedKwCampaigns = new Map(); // keyword -> { open, loading, campaigns, error }
+
+  function getEffectiveCurrentWeek() {
+    return battleData?.currentWeekStart || currentWeek || '';
+  }
+
+  function isSelectedWeekHistorical() {
+    if (userPinnedHistoricalWeek) return true;
+    if (battleData?.isHistoricalWeek) return true;
+    const curWk = getEffectiveCurrentWeek();
+    return Boolean(selectedWeek && curWk && selectedWeek !== curWk);
+  }
+
+  function getAdviceKey(kwText, week = battleData?.weekStart, kbIdSnap = battleData?._kbId || selectedId, ccSnap = battleData?._countryCode || countryCode, storeIdSnap = battleData?._storeId || getStoreId()) {
+    if (!storeIdSnap || !ccSnap || !kbIdSnap || !kwText) return null;
+    return `${storeIdSnap}\0${ccSnap}\0${kbIdSnap}\0${week || ''}\0${kwText}`;
+  }
 
   function fmtWeekCn(iso) {
     if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || '—';
@@ -1655,6 +3586,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       backBtn.textContent = '切回本周';
       backBtn.addEventListener('click', () => {
         selectedWeek = battleData.availableWeeks?.[0] || battleData.currentWeekStart || null;
+        weekNavSeq += 1;
+        userPinnedHistoricalWeek = false;
         expandedKwCampaigns.clear();
         loadMargins(selectedWeek);
         loadBattle(selectedWeek);
@@ -1855,8 +3788,37 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (usageMeta?.entitySyncWarning) {
         notes.push(`⚠️ ${usageMeta.entitySyncWarning}`);
       }
+      const curStaleErr = (
+        battleRefreshStaleError
+        && battleRefreshStaleError.kbId === selectedId
+        && (!battleRefreshStaleError.weekStart || battleRefreshStaleError.weekStart === (battleData.weekStart || selectedWeek || ''))
+      ) ? battleRefreshStaleError : null;
+      if (curStaleErr?.text) {
+        notes.push(`⚠️ ${curStaleErr.text}`);
+      } else if (usageMeta?.listingUsageSyncPending) {
+        notes.push('🔄 产品档案已更新至最新版，正在后台同步最新埋词核验…');
+      }
       usageBanner.hidden = notes.length === 0;
-      usageBanner.textContent = notes.join(' ');
+      usageBanner.replaceChildren();
+      if (notes.length > 0) {
+        const msgSpan = document.createElement('span');
+        msgSpan.textContent = notes.join(' ');
+        usageBanner.append(msgSpan);
+        if (curStaleErr) {
+          const rBtn = document.createElement('button');
+          rBtn.type = 'button';
+          rBtn.className = 'ads-button kb-btn-xs';
+          rBtn.style.marginLeft = '8px';
+          rBtn.dataset.kbBannerRetryBattle = '1';
+          rBtn.textContent = '重试同步总表';
+          rBtn.addEventListener('click', () => {
+            rBtn.disabled = true;
+            staleListingSyncAttempts.clear();
+            loadBattle(battleData?.weekStart || selectedWeek, { preserveAdviceDraft: true, isStaleListingSync: true });
+          });
+          usageBanner.append(rBtn);
+        }
+      }
     }
     if (el('usage-filter')) el('usage-filter').value = battleUsageFilter;
 
@@ -1916,7 +3878,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const baseCols = [
       { label: '关键词', w: 196, num: false },
       { label: '标签', w: 112, num: false },
-      { label: '使用位置（自家）', w: 184, num: false, title: '一期覆盖自家标题、五点、SP精准、SP词组、SP广泛；点击单元格可核验原文与四层状态' },
+      { label: '使用位置（自家）', w: 196, num: false, title: '覆盖自家标题、商品亮点、全部要点、商品描述及 SP 精准/词组/广泛；点击单元格可核验完整原文与四层状态' },
       { label: '词流量(估)', w: 86, num: true },
       {
         label: ownCurrLabel,
@@ -2044,7 +4006,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         usageBtn.type = 'button';
         usageBtn.className = 'kb-usage-btn';
         usageBtn.dataset.usageKw = kw.keyword;
-        usageBtn.title = '点击查看标题/五点命中原文与 SP 四层投放核验明细';
+        usageBtn.title = '点击查看标题 / 亮点 / 全部要点原文与 SP 四层投放核验明细';
         usageBtn.addEventListener('click', () => openUsageModal(kw));
 
         const ev = evalBattleUsage(kw, usageMeta);
@@ -2058,9 +4020,13 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         };
         if (!ev.hasProfile) {
           addUpill('Listing待建档', 'kb-upill-missing');
+        } else if (ev.listingPendingSync) {
+          addUpill('待核验', 'kb-upill-shared');
         } else {
           if (ev.titleHit) addUpill(ev.titleBagOnly ? '标题·拆词' : '标题', ev.titleBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
-          if (ev.bulletHit) addUpill(ev.bulletBagOnly ? '五点·拆词' : '五点', ev.bulletBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
+          if (ev.highlightHit) addUpill(ev.highlightBagOnly ? '亮点·拆词' : '亮点', ev.highlightBagOnly ? 'kb-upill-highlight-bag' : 'kb-upill-highlight');
+          if (ev.bulletHit) addUpill(ev.bulletBagOnly ? '要点·拆词' : '要点', ev.bulletBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
+          if (ev.descriptionHit) addUpill(ev.descriptionBagOnly ? '描述·拆词' : '描述', ev.descriptionBagOnly ? 'kb-upill-listing-bag' : 'kb-upill-listing');
         }
         for (const [mKey, stKey, shKey] of [['EXACT', 'exact', 'exactShared'], ['PHRASE', 'phrase', 'phraseShared'], ['BROAD', 'broad', 'broadShared']]) {
           const st = ev.sp[stKey];
@@ -2148,16 +4114,21 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
         const tdAdvice = document.createElement('td');
         tdAdvice.className = 'kb-advice-cell';
-        if (editingAdviceKw === kw.keyword) {
+        const rowWeek = battleData?.weekStart || '';
+        const advKey = getAdviceKey(kw.keyword, rowWeek);
+        const isAdvSaving = Boolean(advKey && activeAdviceSaveKeys.has(advKey));
+        const liveAdvDraft = advKey ? adviceDraftsByKey.get(advKey) : null;
+        if (advKey && activeEditingAdviceKey === advKey) {
           const inp = document.createElement('input');
           inp.type = 'text';
           inp.className = 'kb-input kb-advice-input';
           inp.maxLength = 200;
-          inp.value = editingAdviceDraft;
+          inp.value = liveAdvDraft ? liveAdvDraft.text : (kw.aiAdvice || '');
           inp.placeholder = '输入不超过 40 字的执行建议…';
           inp.dataset.adviceInput = kw.keyword;
           inp.addEventListener('input', () => {
-            editingAdviceDraft = inp.value;
+            editingAdviceRev += 1;
+            adviceDraftsByKey.set(advKey, { text: inp.value, rev: editingAdviceRev });
           });
 
           const actRow = document.createElement('div');
@@ -2166,18 +4137,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           saveBtn.type = 'button';
           saveBtn.className = 'ads-button ads-primary kb-btn-xs';
           saveBtn.dataset.saveAdviceKw = kw.keyword;
-          saveBtn.textContent = '保存';
+          saveBtn.disabled = isAdvSaving;
+          saveBtn.textContent = isAdvSaving ? '保存中…' : '保存';
           saveBtn.addEventListener('click', async () => {
             const targetStoreId = battleData?._storeId || getStoreId();
             const targetKbId = battleData?._kbId || selectedId;
             const targetCc = battleData?._countryCode || countryCode;
-            const targetWeek = battleData?.weekStart;
-            const epochSnap = contextEpoch;
-            // R3-P0-07: Strictly verify rendered battle table still belongs to current store/country/KB before posting advice!
-            if (!targetStoreId || !targetKbId || detailReadyKbId !== targetKbId || getStoreId() !== targetStoreId || selectedId !== targetKbId || countryCode !== targetCc) {
+            const targetWeek = battleData?.weekStart || '';
+            const kwText = kw.keyword;
+            const keySnap = getAdviceKey(kwText, targetWeek, targetKbId, targetCc, targetStoreId);
+            // R3-P0-07 & R3 P1-08: Verify context AND block duplicate submits across background battle re-renders!
+            if (
+              !targetStoreId || !targetKbId || !keySnap
+              || activeAdviceSaveKeys.has(keySnap)
+              || detailReadyKbId !== targetKbId
+              || getStoreId() !== targetStoreId
+              || selectedId !== targetKbId
+              || countryCode !== targetCc
+            ) {
               return;
             }
+            const curEntry = adviceDraftsByKey.get(keySnap);
+            const sentRev = curEntry ? curEntry.rev : editingAdviceRev;
+            const sentAdvice = inp.value;
+            const mySaveSeq = (adviceSaveSeqByKey.get(keySnap) || 0) + 1;
+            adviceSaveSeqByKey.set(keySnap, mySaveSeq);
+            activeAdviceSaveKeys.add(keySnap);
             saveBtn.disabled = true;
+            saveBtn.textContent = '保存中…';
             try {
               const saved = await call(`/ads-auth/kb/${encodeURIComponent(targetKbId)}/advice`, {
                 method: 'POST',
@@ -2185,22 +4172,62 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
                   storeId: targetStoreId,
                   countryCode: targetCc,
                   weekStart: targetWeek,
-                  keyword: kw.keyword,
-                  aiAdvice: inp.value,
+                  keyword: kwText,
+                  aiAdvice: sentAdvice,
                 },
               });
-              if (disposed || epochSnap !== contextEpoch || getStoreId() !== targetStoreId || selectedId !== targetKbId || countryCode !== targetCc) return;
-              kw.aiAdvice = saved.aiAdvice;
-              kw.aiAdviceEdited = saved.aiAdviceEdited;
-              editingAdviceKw = null;
-              editingAdviceDraft = '';
-              renderBattle();
+              if (disposed || adviceSaveSeqByKey.get(keySnap) !== mySaveSeq) return;
+              activeAdviceSaveKeys.delete(keySnap);
+              const nextEpoch = (confirmedAdviceByKey.get(keySnap)?.saveEpoch || 0) + 1;
+              confirmedAdviceByKey.set(keySnap, {
+                aiAdvice: saved.aiAdvice,
+                aiAdviceEdited: saved.aiAdviceEdited,
+                saveEpoch: nextEpoch,
+              });
+              const latestDraft = adviceDraftsByKey.get(keySnap);
+              if (!latestDraft || latestDraft.rev === sentRev) {
+                adviceDraftsByKey.delete(keySnap);
+                if (activeEditingAdviceKey === keySnap) activeEditingAdviceKey = null;
+              }
+              const sameLiveTable = (
+                getStoreId() === targetStoreId
+                && selectedId === targetKbId
+                && countryCode === targetCc
+                && battleData?._kbId === targetKbId
+                && (battleData?.weekStart || '') === targetWeek
+              );
+              if (sameLiveTable) {
+                // R3 P1-08: Mutate the LIVE row in `battleData.keywords` (not stale closure `kw`!)
+                const liveRow = (battleData.keywords || []).find(item => item.keyword === kwText);
+                if (liveRow) {
+                  liveRow.aiAdvice = saved.aiAdvice;
+                  liveRow.aiAdviceEdited = saved.aiAdviceEdited;
+                }
+                renderBattle();
+              }
             } catch (e) {
-              if (!disposed && epochSnap === contextEpoch && selectedId === targetKbId && countryCode === targetCc) {
+              if (adviceSaveSeqByKey.get(keySnap) === mySaveSeq) {
+                activeAdviceSaveKeys.delete(keySnap);
+              }
+              if (
+                !disposed
+                && adviceSaveSeqByKey.get(keySnap) === mySaveSeq
+                && getStoreId() === targetStoreId
+                && selectedId === targetKbId
+                && countryCode === targetCc
+                && (battleData?.weekStart || '') === targetWeek
+              ) {
                 el('battle-error').hidden = false;
                 el('battle-error').textContent = formatKbError(e);
+                renderBattle();
               }
-              saveBtn.disabled = false;
+            } finally {
+              if (adviceSaveSeqByKey.get(keySnap) === mySaveSeq && activeAdviceSaveKeys.has(keySnap)) {
+                activeAdviceSaveKeys.delete(keySnap);
+                if (!disposed && getStoreId() === targetStoreId && selectedId === targetKbId && countryCode === targetCc) {
+                  renderBattle();
+                }
+              }
             }
           });
           const cancelBtn = document.createElement('button');
@@ -2208,8 +4235,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           cancelBtn.className = 'ads-button kb-btn-xs';
           cancelBtn.textContent = '取消';
           cancelBtn.addEventListener('click', () => {
-            editingAdviceKw = null;
-            editingAdviceDraft = '';
+            adviceDraftsByKey.delete(advKey);
+            if (activeEditingAdviceKey === advKey) activeEditingAdviceKey = null;
+            editingAdviceRev += 1;
             renderBattle();
           });
           actRow.append(saveBtn, cancelBtn);
@@ -2233,8 +4261,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           editBtn.dataset.editAdviceKw = kw.keyword;
           editBtn.textContent = kw.aiAdvice ? '改建议' : '写建议';
           editBtn.addEventListener('click', () => {
-            editingAdviceKw = kw.keyword;
-            editingAdviceDraft = kw.aiAdvice || '';
+            if (!advKey) return;
+            activeEditingAdviceKey = advKey;
+            editingAdviceRev += 1;
+            if (!adviceDraftsByKey.has(advKey)) {
+              adviceDraftsByKey.set(advKey, { text: kw.aiAdvice || '', rev: editingAdviceRev });
+            }
             renderBattle();
           });
           metaRow.append(editBtn);
@@ -2408,30 +4440,367 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   }
 
-  async function loadBattle(weekStart = selectedWeek) {
+  function snapshotAdviceEpochs() {
+    const snap = new Map();
+    for (const [k, v] of confirmedAdviceByKey.entries()) {
+      snap.set(k, v.saveEpoch || 0);
+    }
+    return snap;
+  }
+
+  function isUsageMetaStrictlyOlder(incomingMeta, referenceMeta) {
+    return compareListingVersionRefs(incomingMeta, referenceMeta) < 0;
+  }
+
+  function stripStaleListingUsage(u) {
+    return {
+      titleExact: false,
+      titleBag: false,
+      titleHighlightsExact: false,
+      titleHighlightsBag: false,
+      highlightExact: false,
+      highlightBag: false,
+      highlightAttrExact: [],
+      highlightAttrBag: [],
+      highlightAttrExactIdx: [],
+      highlightAttrBagIdx: [],
+      bulletExact: [],
+      bulletBag: [],
+      descriptionExact: false,
+      descriptionBag: false,
+      listingPendingSync: true,
+      sp: u?.sp || { exact: 'none', phrase: 'none', broad: 'none', liveCount: 0, pausedCount: 0, hasShared: false, totalCount: 0, configs: [] },
+    };
+  }
+
+  function overlayLiveProfileOntoUsageMeta(incomingUsageMeta, liveProfile) {
+    const raw = liveProfile?.listingRaw && typeof liveProfile.listingRaw === 'object' ? liveProfile.listingRaw : {};
+    const base = incomingUsageMeta && typeof incomingUsageMeta === 'object' ? incomingUsageMeta : {};
+    return {
+      ...base,
+      hasProfile: true,
+      listingAsin: liveProfile.asin || base.listingAsin || null,
+      profileUpdatedAt: liveProfile.listingFetchedAt || raw.fetchedAt || liveProfile.generatedAt || base.profileUpdatedAt || null,
+      schemaVersion: Number(liveProfile.schemaVersion ?? raw.schemaVersion ?? base.schemaVersion ?? 0),
+      listingFetchOrderId: liveProfile.listingFetchOrderId ?? raw.fetchOrderId ?? base.listingFetchOrderId ?? null,
+      listingFetchOrderScope: liveProfile.listingFetchOrderScope ?? raw.fetchOrderScope ?? base.listingFetchOrderScope ?? null,
+      needsRefreshForFullListing: Boolean(liveProfile.needsRefreshForFullListing ?? (Number(liveProfile.schemaVersion ?? raw.schemaVersion ?? 0) < 2)),
+      truncation: liveProfile.truncation ?? raw.truncation ?? base.truncation ?? null,
+      title: typeof raw.title === 'string' ? raw.title : (base.title || ''),
+      titleHighlights: typeof raw.titleHighlights === 'string' ? raw.titleHighlights : (base.titleHighlights || ''),
+      attributes: Array.isArray(raw.attributes) ? raw.attributes : (base.attributes || []),
+      bullets: Array.isArray(raw.bullets) ? raw.bullets : (base.bullets || []),
+      description: typeof raw.description === 'string' ? raw.description : (base.description || ''),
+      listingUsageSyncPending: true,
+    };
+  }
+
+  /**
+   * Unified battle response applier used by ALL battle refresh entry points (R4-P1-06 & R5-P1-01):
+   * - Enforces `startWeekNavSeq` + monotonic week progression (allows default fallback -> new current week,
+   *   strictly rejects backward week regressions like late `lists-save` 12-21 reverting 12-28!).
+   * - Protects `usageMeta` & keyword `usage` using unified `(schemaVersion, updatedMs, fetchOrderId)` across BOTH
+   *   `prevBattle` AND live `profileMap`: NEVER copies stale V1 hits onto new keywords or V2 Listing text!
+   * - Preserves confirmed `aiAdvice` & per-context advice drafts cleanly!
+   */
+  function applyBattleResponseSafely(res, {
+    storeId,
+    kbIdSnap,
+    ccSnap,
+    requestedWeek = null,
+    adviceEpochSnapshot = null,
+    bumpBattleSeq = false,
+    rejectWeekMismatch = false,
+    startWeekNavSeq = null,
+    isStaleListingSync = false,
+  } = {}) {
+    if (!res || disposed || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return false;
+    if (startWeekNavSeq !== null && startWeekNavSeq !== weekNavSeq) return false;
+    const resolvedWeek = res.weekStart || requestedWeek || '';
+    const prevBattleWeek = battleData && battleData._kbId === kbIdSnap ? (battleData.weekStart || '') : '';
+    const liveWeek = prevBattleWeek || selectedWeek || '';
+    if (rejectWeekMismatch && liveWeek && resolvedWeek && liveWeek !== resolvedWeek) {
+      const isAllowedForwardAdvance = !userPinnedHistoricalWeek && resolvedWeek > liveWeek;
+      if (!isAllowedForwardAdvance) {
+        return false;
+      }
+    }
+    if (bumpBattleSeq) battleReqSeq += 1;
+
+    // R5-P1-01: Guard against stale battle response (including same-ms older fetchOrderId AND initial V1 GET when profileMap is already V2!)
+    const incomingUsageMeta = res.usageMeta || null;
+    const prevBattleSameKb = Boolean(
+      battleData
+      && battleData._storeId === storeId
+      && battleData._countryCode === ccSnap
+      && battleData._kbId === kbIdSnap,
+    );
+    const prevUsageMeta = prevBattleSameKb ? (battleData.usageMeta || null) : null;
+    const sameListingAsin = Boolean(
+      prevUsageMeta?.listingAsin
+      && (!incomingUsageMeta?.listingAsin || prevUsageMeta.listingAsin === incomingUsageMeta.listingAsin),
+    );
+    const olderThanPrevBattle = Boolean(sameListingAsin && isUsageMetaStrictlyOlder(incomingUsageMeta, prevUsageMeta));
+    const listingAsin = incomingUsageMeta?.listingAsin || prevUsageMeta?.listingAsin || null;
+    const genFloorKey = listingAsin ? `${storeId}\0${ccSnap}\0${listingAsin}` : null;
+    const genGuard = genFloorKey ? (pendingGeneratedAfterRefByAsin.get(genFloorKey) || null) : null;
+    const olderOrEqualGenFloor = Boolean(genGuard && !isListingRefSatisfyingGenGuard(incomingUsageMeta, genGuard));
+    if (genGuard && !olderOrEqualGenFloor) {
+      // Confirmed post-generate Listing version satisfied generation guard -> release guard!
+      pendingGeneratedAfterRefByAsin.delete(genFloorKey);
+    }
+    const liveProfile = listingAsin ? (profileMap.get(listingAsin) || null) : null;
+    const olderThanLiveProfile = Boolean(liveProfile && isUsageMetaStrictlyOlder(incomingUsageMeta, liveProfile));
+    const prevMatchesLiveProfile = Boolean(
+      olderThanPrevBattle
+      && !olderOrEqualGenFloor
+      && (!liveProfile || compareListingVersionRefs(prevUsageMeta, liveProfile) >= 0),
+    );
+    const staleListingPayload = olderThanPrevBattle || olderThanLiveProfile || olderOrEqualGenFloor;
+
+    const prevUsageByKw = new Map();
+    if (prevMatchesLiveProfile && Array.isArray(battleData?.keywords)) {
+      for (const item of battleData.keywords) {
+        if (item?.keyword && item?.usage && !item.usage.listingPendingSync) {
+          prevUsageByKw.set(item.keyword, item.usage);
+        }
+      }
+    }
+
+    let missingFreshUsageForAnyKw = false;
+    const mergedKeywords = Array.isArray(res.keywords)
+      ? res.keywords.map(item => {
+          let nextItem = item;
+          const ak = getAdviceKey(item.keyword, resolvedWeek, kbIdSnap, ccSnap, storeId);
+          const conf = ak ? confirmedAdviceByKey.get(ak) : null;
+          const snapEpoch = ak && adviceEpochSnapshot ? (adviceEpochSnapshot.get(ak) || 0) : 0;
+          if (conf && conf.saveEpoch > snapEpoch) {
+            nextItem = { ...nextItem, aiAdvice: conf.aiAdvice, aiAdviceEdited: conf.aiAdviceEdited };
+          }
+          if (staleListingPayload) {
+            if (prevMatchesLiveProfile && prevUsageByKw.has(item.keyword)) {
+              nextItem = { ...nextItem, usage: prevUsageByKw.get(item.keyword) };
+            } else {
+              // NEVER copy stale V1 Listing hits onto V2 Listing text — mark pending sync instead!
+              missingFreshUsageForAnyKw = true;
+              nextItem = { ...nextItem, usage: stripStaleListingUsage(item.usage) };
+            }
+          }
+          return nextItem;
+        })
+      : [];
+
+    let effectiveUsageMeta = incomingUsageMeta;
+    if (staleListingPayload) {
+      if (prevMatchesLiveProfile) {
+        effectiveUsageMeta = missingFreshUsageForAnyKw
+          ? { ...prevUsageMeta, listingUsageSyncPending: true }
+          : { ...prevUsageMeta, listingUsageSyncPending: false };
+      } else if (liveProfile && (!genGuard || isListingRefSatisfyingGenGuard(liveProfile, genGuard))) {
+        effectiveUsageMeta = overlayLiveProfileOntoUsageMeta(incomingUsageMeta, liveProfile);
+      } else {
+        effectiveUsageMeta = { ...(incomingUsageMeta || prevUsageMeta || {}), listingUsageSyncPending: true };
+      }
+    }
+
+    const refMetaForSync = effectiveUsageMeta || liveProfile || prevUsageMeta;
+    const refVer = normalizeListingVersionRef(refMetaForSync);
+    const syncAttemptKey = `${kbIdSnap}\0${resolvedWeek}\0${refVer.schemaVersion}\0${refVer.updatedMs}\0${refVer.fetchOrderId || ''}`;
+    let shouldTriggerStaleRefetch = false;
+    if (staleListingPayload && (olderThanLiveProfile || olderOrEqualGenFloor || missingFreshUsageForAnyKw)) {
+      const prevAttempts = staleListingSyncAttempts.get(syncAttemptKey) || 0;
+      if (prevAttempts < 2) {
+        staleListingSyncAttempts.set(syncAttemptKey, prevAttempts + 1);
+        shouldTriggerStaleRefetch = true;
+        battleRefreshStaleError = null;
+      } else {
+        battleRefreshStaleError = {
+          text: '作战总表返回的埋词版本落后于最新产品档案，后台重试后仍未同步一致，请点击「重试同步总表」。',
+          asin: listingAsin || '',
+          kbId: kbIdSnap,
+          weekStart: resolvedWeek,
+        };
+      }
+    } else if (!staleListingPayload) {
+      staleListingSyncAttempts.delete(syncAttemptKey);
+      battleRefreshStaleError = null;
+    }
+
+    battleData = {
+      ...res,
+      usageMeta: effectiveUsageMeta,
+      keywords: mergedKeywords,
+      _kbId: kbIdSnap,
+      _storeId: storeId,
+      _countryCode: ccSnap,
+    };
+    selectedWeek = resolvedWeek || null;
+    if (activeEditingAdviceKey && resolvedWeek) {
+      const expectedPrefix = `${storeId}\0${ccSnap}\0${kbIdSnap}\0${resolvedWeek}\0`;
+      if (!activeEditingAdviceKey.startsWith(expectedPrefix)) {
+        activeEditingAdviceKey = null;
+      }
+    }
+    el('battle-error').hidden = true;
+    renderBattle();
+
+    // R5-P1-01: ALWAYS synchronize any currently open usage drawer whenever `battleData` refreshes
+    // (including topbar soft refresh / reverse-run / threshold save while user opened the drawer in flight)!
+    if (!el('usage-modal')?.hidden && activeUsageKw) {
+      const liveKw = activeUsageKw;
+      const refreshedKw = (battleData.keywords || []).find(k => k.keyword === liveKw);
+      if (refreshedKw) {
+        openUsageModal(refreshedKw);
+      } else {
+        const bodyEl = el('usage-body');
+        if (bodyEl) {
+          bodyEl.replaceChildren();
+          const expiredBox = document.createElement('div');
+          expiredBox.className = 'kb-usage-refresh-feedback is-warn';
+          expiredBox.dataset.kbUsageExpired = '1';
+          expiredBox.textContent = `关键词「${liveKw}」在最新作战总表中已不存在或已移出当前周期，原核验结果已过期，请关闭抽屉重新选择。`;
+          bodyEl.append(expiredBox);
+        }
+      }
+    }
+
+    // R5-P2-02: Compare resolved battle week against `marginRequestedWeek` (covers BOTH initial default fallback
+    // to last week when `prevBattleWeek === ''` AND advancing to a newly generated current week)!
+    const curWkForMargin = res.currentWeekStart || currentWeek || '';
+    const marginMatchesResolvedWeek = Boolean(
+      resolvedWeek && (
+        marginRequestedWeek === resolvedWeek
+        || (marginRequestedWeek === null && (!curWkForMargin || resolvedWeek === curWkForMargin))
+      ),
+    );
+    if (resolvedWeek && !marginMatchesResolvedWeek) {
+      void loadMargins(resolvedWeek);
+    }
+
+    // R5-P1-01: Unconditionally re-fetch battle whenever a stale Listing payload was intercepted (even on initial GET)!
+    if (shouldTriggerStaleRefetch) {
+      const keepDrawerOpen = Boolean(!el('usage-modal')?.hidden && activeUsageKw);
+      void loadBattle(resolvedWeek || selectedWeek, {
+        preserveAdviceDraft: true,
+        refreshOpenDrawer: keepDrawerOpen,
+        isStaleListingSync: true,
+      });
+    } else if (isStaleListingSync) {
+      syncUsageDrawerRefreshControls();
+    }
+    return true;
+  }
+
+  /**
+   * R5-P1-01: Unified immediate battle reconciliation whenever ANY path (profile GET, manual-notes 200,
+   * manual-notes 409, or regen) upgrades `profileMap` past `battleData.usageMeta`.
+   * Immediately switches Listing text to the newer version, strips stale Listing hits so they exit UI & filters
+   * (`listing_hit` / `high_gap`) even if background refetch fails, preserves SP targeting, and triggers bounded refetch!
+   */
+  function reconcileBattleWithLiveProfile(asin, { kbIdSnap = selectedId, storeIdSnap = getStoreId(), ccSnap = countryCode } = {}) {
+    if (
+      disposed
+      || !asin
+      || !battleData
+      || battleData._storeId !== storeIdSnap
+      || battleData._countryCode !== ccSnap
+      || battleData._kbId !== kbIdSnap
+      || getStoreId() !== storeIdSnap
+      || selectedId !== kbIdSnap
+      || countryCode !== ccSnap
+    ) {
+      return false;
+    }
+    const liveProf = profileMap.get(asin) || null;
+    if (!liveProf || !battleData.usageMeta?.listingAsin || battleData.usageMeta.listingAsin !== asin) return false;
+    if (compareListingVersionRefs(battleData.usageMeta, liveProf) >= 0) return false;
+
+    const updatedUsageMeta = overlayLiveProfileOntoUsageMeta(battleData.usageMeta, liveProf);
+    battleData = {
+      ...battleData,
+      usageMeta: updatedUsageMeta,
+      keywords: (battleData.keywords || []).map(item => ({
+        ...item,
+        usage: stripStaleListingUsage(item.usage),
+      })),
+    };
+    const keepDrawerOpen = Boolean(!el('usage-modal')?.hidden && activeUsageKw);
+    renderBattle();
+    if (keepDrawerOpen) {
+      const liveKwObj = (battleData.keywords || []).find(k => k.keyword === activeUsageKw);
+      if (liveKwObj) openUsageModal(liveKwObj);
+    }
+    const refVer = normalizeListingVersionRef(updatedUsageMeta);
+    const resolvedWeek = battleData.weekStart || selectedWeek || '';
+    const syncAttemptKey = `${kbIdSnap}\0${resolvedWeek}\0${refVer.schemaVersion}\0${refVer.updatedMs}\0${refVer.fetchOrderId || ''}`;
+    const prevAttempts = staleListingSyncAttempts.get(syncAttemptKey) || 0;
+    if (prevAttempts < 2) {
+      staleListingSyncAttempts.set(syncAttemptKey, prevAttempts + 1);
+      void loadBattle(resolvedWeek || selectedWeek, {
+        preserveAdviceDraft: true,
+        refreshOpenDrawer: keepDrawerOpen,
+        isStaleListingSync: true,
+      });
+    }
+    return true;
+  }
+
+  async function loadBattle(weekStart = selectedWeek, { refreshOpenDrawer = false, preserveAdviceDraft = false, isStaleListingSync = false } = {}) {
     const storeId = getStoreId();
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
+    const startWeekNavSeq = weekNavSeq;
     const seq = ++battleReqSeq;
-    battleData = null;
-    editingAdviceKw = null;
-    editingAdviceDraft = '';
-    closeUsageModal();
-    renderBattle();
+    const startDrawerSeq = usageDrawerSeq;
+    const adviceEpochSnapshot = snapshotAdviceEpochs();
+    const curShownWeek = battleData?.weekStart || selectedWeek || null;
+    const targetWeekNorm = weekStart || curShownWeek || null;
+    const isSameWeekRefresh = Boolean(
+      battleData
+      && battleData._kbId === kbIdSnap
+      && (!weekStart || !curShownWeek || weekStart === curShownWeek),
+    );
+    // R1-08 / R2 P2-03 / R4-P1-06: Preserve active editing draft on background or same-week soft refreshes!
+    if (!refreshOpenDrawer && !isStaleListingSync && !(preserveAdviceDraft && isSameWeekRefresh)) {
+      battleData = null;
+      battleRefreshStaleError = null;
+      activeEditingAdviceKey = null;
+      closeUsageModal();
+      renderBattle();
+    }
     if (!storeId || !kbIdSnap || disposed) return;
     try {
       const qs = new URLSearchParams({ storeId, countryCode: ccSnap });
       if (weekStart) qs.set('weekStart', weekStart);
       const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/battle?${qs.toString()}`);
-      if (disposed || seq !== battleReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      battleData = { ...res, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap };
-      selectedWeek = res.weekStart || weekStart || null;
-      el('battle-error').hidden = true;
-      renderBattle();
+      if (disposed || seq !== battleReqSeq || startWeekNavSeq !== weekNavSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      const applied = applyBattleResponseSafely(res, {
+        storeId,
+        kbIdSnap,
+        ccSnap,
+        requestedWeek: targetWeekNorm,
+        adviceEpochSnapshot,
+        startWeekNavSeq,
+        isStaleListingSync,
+      });
+      if (!applied && usageDrawerSeq === startDrawerSeq) {
+        syncUsageDrawerRefreshControls();
+      }
     } catch (e) {
-      if (!disposed && seq === battleReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
+      if (!disposed && seq === battleReqSeq && startWeekNavSeq === weekNavSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('battle-error').hidden = false;
         el('battle-error').textContent = formatKbError(e);
+        if (refreshOpenDrawer || isStaleListingSync) {
+          // R3 P2-03 & R5-P1-01: Persist stale-battle warning across drawer close & on battle banner until consistent GET succeeds!
+          battleRefreshStaleError = {
+            text: `作战总表回读失败（${formatKbError(e)}），当前埋词结果可能滞后于最新产品档案。`,
+            asin: battleData?.usageMeta?.listingAsin || '',
+            kbId: kbIdSnap,
+            weekStart: battleData?.weekStart || weekStart || '',
+          };
+          if (battleData) renderBattle();
+          syncUsageDrawerRefreshControls();
+        }
       }
     }
   }
@@ -2664,20 +5033,40 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     fromMutation = false,
     preserveDrafts = false,
     clearListDrafts = false,
+    clearListDraftFields = null,
     changedThresholdKeys = [],
     addedRoots = [],
     removedRoots = [],
   } = {}) {
     if (!nextSettings || disposed || selectedId !== kbIdSnap || countryCode !== ccSnap) return false;
+    const storeIdNow = getStoreId();
     const nextVer = Number(nextSettings.settingsVersion || 0);
     const curVer = (settingsData && settingsData._kbId === kbIdSnap) ? Number(settingsData.settingsVersion || 0) : 0;
-    if (curVer > 0 && nextVer > 0 && nextVer < curVer) return false;
+    const confirmedPrev = confirmedSettingsByKb.get(getConfirmedKbSettingsKey(storeIdNow, ccSnap, kbIdSnap)) || null;
+    const minVer = Math.max(curVer, confirmedPrev?.settingsVersion || 0);
+    if (minVer > 0 && nextVer > 0 && nextVer < minVer) return false;
+    recordConfirmedKbSettings(storeIdNow, ccSnap, kbIdSnap, nextSettings);
     if (fromMutation) settingsReqSeq += 1;
 
     const tagged = { ...nextSettings, _kbId: kbIdSnap };
-    if (!preserveDrafts) {
+    const syncStaleMarginsIfNeeded = () => {
+      // R8-P2-01 defense-in-depth: if currently displayed marginData is on an older settingsVersion, trigger refetch!
+      if (
+        marginData
+        && marginData._kbId === kbIdSnap
+        && Number.isInteger(marginData.settingsVersion)
+        && nextVer > marginData.settingsVersion
+      ) {
+        void loadMargins(selectedWeek || battleData?.weekStart || null);
+      }
+    };
+    // R9-P2-02: Even on initial `loadSettings()` (`preserveDrafts === false`), NEVER wipe list fields that the user
+    // already typed into before the first `GET /settings` resolved!
+    const hasAnyDirtyList = listDirtyByField.manualCore || listDirtyByField.allowlist || listDirtyByField.blocklist;
+    if (!preserveDrafts && !hasAnyDirtyList) {
       settingsData = tagged;
       renderSettings();
+      syncStaleMarginsIfNeeded();
       return true;
     }
 
@@ -2686,13 +5075,29 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const prevManualDraft = el('manual-core')?.value ?? '';
     const prevAllowDraft = el('allowlist')?.value ?? '';
     const prevBlockDraft = el('blocklist')?.value ?? '';
-    const keepManual = !clearListDrafts && Boolean(prevSettings && prevManualDraft !== (prevSettings.manualCoreKeywords || []).join('\n'));
-    const keepAllow = !clearListDrafts && Boolean(prevSettings && prevAllowDraft !== (prevSettings.allowlistKeywords || []).join('\n'));
+    const clearManual = clearListDraftFields ? Boolean(clearListDraftFields.manualCore) : Boolean(clearListDrafts);
+    const clearAllow = clearListDraftFields ? Boolean(clearListDraftFields.allowlist) : Boolean(clearListDrafts);
+    const clearBlock = clearListDraftFields ? Boolean(clearListDraftFields.blocklist) : Boolean(clearListDrafts);
+    if (clearManual) listDirtyByField.manualCore = false;
+    if (clearAllow) listDirtyByField.allowlist = false;
+    if (clearBlock) listDirtyByField.blocklist = false;
+    // R9-P2-02: Protect per-field unsaved edits (including intentional clear-to-empty matching old server "")
+    // across BOTH `GET /settings` refreshes AND `POST /keyword-lists` responses!
+    const keepManual = clearListDraftFields
+      ? !clearManual
+      : (!clearManual && (listDirtyByField.manualCore || Boolean(prevSettings && prevManualDraft !== (prevSettings.manualCoreKeywords || []).join('\n'))));
+    const keepAllow = clearListDraftFields
+      ? !clearAllow
+      : (!clearAllow && (listDirtyByField.allowlist || Boolean(prevSettings && prevAllowDraft !== (prevSettings.allowlistKeywords || []).join('\n'))));
 
     let mergedBlockDraft = null;
-    if (!clearListDrafts && prevSettings && prevBlockDraft !== (prevSettings.blocklistKeywords || []).join('\n')) {
+    if (clearListDraftFields && !clearBlock) {
+      mergedBlockDraft = prevBlockDraft;
+    } else if (!clearBlock && listDirtyByField.blocklist && addedRoots.length === 0 && removedRoots.length === 0) {
+      mergedBlockDraft = prevBlockDraft;
+    } else if (!clearBlock && (listDirtyByField.blocklist || (prevSettings && prevBlockDraft !== (prevSettings.blocklistKeywords || []).join('\n')))) {
       const parseLines = v => String(v || '').split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
-      const oldServerSet = new Set((prevSettings.blocklistKeywords || []).map(s => s.toLowerCase()));
+      const oldServerSet = new Set((prevSettings?.blocklistKeywords || []).map(s => s.toLowerCase()));
       const draftLines = parseLines(prevBlockDraft);
       const draftSet = new Set(draftLines);
       const userAdded = draftLines.filter(x => !oldServerSet.has(x));
@@ -2736,28 +5141,45 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const inp = root.querySelector(`[data-kb-threshold-input="${key}"]`);
       if (inp) inp.value = val;
     }
+    syncStaleMarginsIfNeeded();
     return true;
   }
 
   function resetDetailForms({ hideContent = false } = {}) {
     contextEpoch += 1;
+    weekNavSeq += 1;
     marginsReqSeq += 1;
     profileReqSeq += 1;
     settingsReqSeq += 1;
     battleReqSeq += 1;
     detailReadyKbId = null;
+    activeDetailContextKey = null;
+    userPinnedHistoricalWeek = false;
+    marginRequestedWeek = undefined;
+    listDirtyByField.manualCore = false;
+    listDirtyByField.allowlist = false;
+    listDirtyByField.blocklist = false;
+    if (el('neg-refresh-status')) el('neg-refresh-status').textContent = '';
     marginData = null;
     settingsData = null;
     battleData = null;
-    editingAdviceKw = null;
-    editingAdviceDraft = '';
+    battleRefreshStaleError = null;
+    staleListingSyncAttempts.clear();
+    activeEditingAdviceKey = null;
     battleUsageFilter = 'all';
     showBattleComps = false;
     closeUsageModal();
     profileMap = new Map();
     selectedProfileAsin = '';
     profileLoaded = false;
-    profileBusy = false;
+    profileLoading = false;
+    profileLoadFailed = false;
+    profileGenNotice = null;
+    profileLoadErrorMsg = null;
+    activeRegenOpId = 0;
+    usageDrawerFeedback = null;
+    if (el('profile-retry-load')) el('profile-retry-load').hidden = true;
+    renderProfileAlerts();
     closeDeleteModal();
     closeMarginModal();
     if (hideContent) {
@@ -2774,9 +5196,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (el('targets-status')) el('targets-status').textContent = '';
     if (el('profile-manual')) el('profile-manual').value = '';
     if (el('profile-manual-status')) el('profile-manual-status').textContent = '';
+    if (el('profile-raw-details')) {
+      el('profile-raw-details').hidden = true;
+      el('profile-raw-details').open = false;
+    }
+    if (el('profile-raw-meta')) el('profile-raw-meta').textContent = '';
+    if (el('profile-raw-body')) el('profile-raw-body').replaceChildren();
     if (el('profile-regen')) el('profile-regen').disabled = true;
     if (el('profile-manual-save')) el('profile-manual-save').disabled = true;
-    if (el('blocklist-sync')) el('blocklist-sync').hidden = true;
+    if (el('blocklist-sync')) {
+      el('blocklist-sync').classList.remove('is-done');
+      el('blocklist-sync').dataset.syncDraftKey = '';
+      el('blocklist-sync').hidden = true;
+    }
     if (el('thresholds-tbody')) el('thresholds-tbody').replaceChildren();
     if (el('manual-core')) el('manual-core').value = '';
     if (el('allowlist')) el('allowlist').value = '';
@@ -2818,17 +5250,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     },
   });
 
-  async function loadSettings({ preserveDrafts = false } = {}) {
+  async function loadSettings({ preserveDrafts = false, staleRetryCount = 0 } = {}) {
     const storeId = getStoreId();
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const seq = ++settingsReqSeq;
-    if (!preserveDrafts) {
+    // R9-P2-02: Only clear inputs on clean non-retry initial load when user has not already started typing!
+    if (!preserveDrafts && staleRetryCount === 0) {
       settingsData = null;
       el('thresholds-tbody').replaceChildren();
-      if (el('manual-core')) el('manual-core').value = '';
-      if (el('allowlist')) el('allowlist').value = '';
-      if (el('blocklist')) el('blocklist').value = '';
+      if (!listDirtyByField.manualCore && el('manual-core')) el('manual-core').value = '';
+      if (!listDirtyByField.allowlist && el('allowlist')) el('allowlist').value = '';
+      if (!listDirtyByField.blocklist && el('blocklist')) el('blocklist').value = '';
       if (el('thresholds-save')) el('thresholds-save').disabled = true;
       if (el('lists-save')) el('lists-save').disabled = true;
       if (el('settings-status')) el('settings-status').textContent = '';
@@ -2839,7 +5272,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/settings?storeId=${encodeURIComponent(storeId)}&countryCode=${encodeURIComponent(ccSnap)}`);
       if (disposed || seq !== settingsReqSeq || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       el('settings-error').hidden = true;
-      applySettingsSafely(res, kbIdSnap, ccSnap, { fromMutation: false, preserveDrafts });
+      const applied = applySettingsSafely(res, kbIdSnap, ccSnap, { fromMutation: false, preserveDrafts });
+      if (!applied && !settingsData && !disposed && seq === settingsReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
+        if (staleRetryCount < 2) {
+          void loadSettings({ preserveDrafts, staleRetryCount: staleRetryCount + 1 });
+        } else {
+          el('settings-error').hidden = false;
+          el('settings-error').textContent = '配置数据版本落后于最新写入，请点击「刷新」重试加载。';
+        }
+      }
     } catch (e) {
       if (!disposed && seq === settingsReqSeq && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap) {
         el('settings-error').hidden = false;
@@ -2853,7 +5294,16 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const epochSnap = contextEpoch;
-    if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !settingsData.settingsVersion) return;
+    const startWeekNavSeq = weekNavSeq;
+    const startMarginsReqSeq = marginsReqSeq;
+    const startMarginWeek = selectedWeek || battleData?.weekStart || '';
+    const adviceEpochSnapshot = snapshotAdviceEpochs();
+    const kbKeyForTh = getConfirmedKbSettingsKey(storeId, ccSnap, kbIdSnap);
+    const liveThSv = Math.max(
+      settingsData && settingsData._kbId === kbIdSnap && Number.isInteger(settingsData.settingsVersion) ? settingsData.settingsVersion : 0,
+      Number.isInteger(kbKeyForTh ? confirmedSettingsByKb.get(kbKeyForTh)?.settingsVersion : null) ? confirmedSettingsByKb.get(kbKeyForTh).settingsVersion : 0,
+    );
+    if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !liveThSv) return;
     el('thresholds-save').disabled = true;
     el('settings-error').hidden = true;
     el('settings-status').textContent = '正在保存阈值并重算…';
@@ -2864,17 +5314,48 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           storeId,
           countryCode: ccSnap,
           overrides,
-          settingsVersion: settingsData.settingsVersion,
+          settingsVersion: liveThSv,
         },
       });
-      if (disposed || epochSnap !== contextEpoch || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      if (disposed) return;
+      if (getStoreId() === storeId && countryCode === ccSnap && res?.settings) {
+        recordConfirmedKbSettings(storeId, ccSnap, kbIdSnap, res.settings);
+      }
+      if (epochSnap !== contextEpoch || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       applySettingsSafely(res.settings, kbIdSnap, ccSnap, {
         fromMutation: true,
         preserveDrafts: true,
         changedThresholdKeys: Object.keys(overrides || {}),
       });
-      if (res.margins) { marginData = { ...res.margins, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderMargins(); }
-      if (res.battle) { battleReqSeq += 1; battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderBattle(); }
+      const weekChangedInFlight = (
+        startWeekNavSeq !== weekNavSeq
+        || startMarginsReqSeq !== marginsReqSeq
+        || Boolean(selectedWeek && startMarginWeek && selectedWeek !== startMarginWeek)
+      );
+      if (weekChangedInFlight || isSelectedWeekHistorical()) {
+        // R5-P2-02: Never overwrite an in-flight or active historical week margin window with current-window margins!
+        void loadMargins(selectedWeek || battleData?.weekStart || null);
+      } else if (res.margins) {
+        // R8-P2-01: Invalidate any older in-flight `/margins` GET request when adopting newer threshold-save margins!
+        marginsReqSeq += 1;
+        marginRequestedWeek = selectedWeek || null;
+        marginData = { ...res.margins, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap, _requestedWeek: marginRequestedWeek };
+        renderMargins();
+      }
+      if (res.battle) {
+        const applied = applyBattleResponseSafely(res.battle, {
+          storeId,
+          kbIdSnap,
+          ccSnap,
+          adviceEpochSnapshot,
+          bumpBattleSeq: true,
+          rejectWeekMismatch: true,
+          startWeekNavSeq,
+        });
+        if (!applied && (battleData || selectedWeek)) {
+          void loadBattle(selectedWeek || battleData?.weekStart || null, { preserveAdviceDraft: true });
+        }
+      }
       el('settings-status').textContent = res.rebuiltBattle ? `${okMsg}，并已立即重算本周作战总表与毛利线` : okMsg;
     } catch (e) {
       if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
@@ -2889,13 +5370,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   }
 
-  function renderDetail() {
-    resetDetailForms({ hideContent: true });
-    const kb = kbs.find(x => x.id === selectedId) || null;
-    el('empty').hidden = Boolean(kb);
-    el('content').hidden = !kb;
+  function updateDetailHeader(kb) {
     if (!kb) return;
-    detailReadyKbId = kb.id;
     if (el('reverse-run')) el('reverse-run').disabled = reversing;
 
     const sInfo = siteInfo(countryCode);
@@ -2955,10 +5431,22 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       });
       tags.append(chip);
     }
+  }
+
+  function renderDetail() {
+    resetDetailForms({ hideContent: true });
+    const kb = kbs.find(x => x.id === selectedId) || null;
+    el('empty').hidden = Boolean(kb);
+    el('content').hidden = !kb;
+    if (!kb) return;
+    detailReadyKbId = kb.id;
+    activeDetailContextKey = `${getStoreId() || ''}\0${countryCode}\0${kb.id}`;
+    updateDetailHeader(kb);
     battleFilter = 'all';
     battleUsageFilter = 'all';
     showBattleComps = false;
     selectedWeek = null;
+    userPinnedHistoricalWeek = false;
     closeUsageModal();
     expandedKwCampaigns.clear();
     loadProductProfiles();
@@ -3007,6 +5495,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
       btn.append(makeThumb(kb.heroThumbnail, kb.heroAsins?.[0] || kb.ownAsins?.[0], true), body);
       btn.addEventListener('click', () => {
+        // R4-P1-06: Re-clicking the already active KB MUST NOT wipe active same-week advice drafts or locks!
+        if (selectedId === kb.id && detailReadyKbId === kb.id && activeDetailContextKey === `${getStoreId() || ''}\0${countryCode}\0${kb.id}`) {
+          return;
+        }
         selectedId = kb.id;
         renderSidebar();
         renderDetail();
@@ -3039,7 +5531,19 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         selectedId = kbs[0]?.id ?? null;
       }
       renderSidebar();
-      renderDetail();
+      const nextCtxKey = selectedId ? `${storeIdSnap}\0${ccSnap}\0${selectedId}` : null;
+      const liveKb = kbs.find(x => x.id === selectedId) || null;
+      // R4-P1-06: Soft-refresh when topbar "刷新状态" stays on the exact same store/country/KB so active advice/settings drafts survive!
+      if (liveKb && nextCtxKey && nextCtxKey === activeDetailContextKey && detailReadyKbId === selectedId) {
+        updateDetailHeader(liveKb);
+        loadProductProfiles({ preserveSelection: true });
+        loadMargins(selectedWeek);
+        loadBattle(selectedWeek, { preserveAdviceDraft: true });
+        loadSettings({ preserveDrafts: true });
+        negLearningCard.load();
+      } else {
+        renderDetail();
+      }
     } catch (e) {
       if (!disposed && seq === listReqSeq && getStoreId() === storeIdSnap && countryCode === ccSnap) {
         onError?.(e);
@@ -3055,6 +5559,32 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     kbs = [];
     selectedId = null;
     products = [];
+    manualDrafts.clear();
+    manualSaveStatusByKey.clear();
+    manualSaveErrorByKey.clear();
+    manualConflictByKey.clear();
+    confirmedManualByKey.clear();
+    blocklistSyncByKey.clear();
+    blocklistSyncDoneByKey.clear();
+    blocklistSyncOpSeqByKey.clear();
+    activeBlocklistAddByKey.clear();
+    kbKeywordListsQueue.clear();
+    confirmedSettingsByKb.clear();
+    negRefreshSeqByScope.clear();
+    activeNegRefreshByKey.clear();
+    pendingGeneratedAfterRefByAsin.clear();
+    if (el('neg-refresh')) el('neg-refresh').disabled = false;
+    if (el('neg-refresh-status')) el('neg-refresh-status').textContent = '';
+    marginRequestedWeek = undefined;
+    activeSaveKeys.clear();
+    saveSeqByDraftKey.clear();
+    adviceDraftsByKey.clear();
+    activeEditingAdviceKey = null;
+    activeAdviceSaveKeys.clear();
+    adviceSaveSeqByKey.clear();
+    confirmedAdviceByKey.clear();
+    staleListingSyncAttempts.clear();
+    battleRefreshStaleError = null;
     closeModal();
     closeDeleteModal();
     closeMarginModal();
@@ -3332,7 +5862,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         return;
       }
       await loadMargins();
-      if (battleData) await loadBattle();
+      if (battleData) await loadBattle(selectedWeek, { preserveAdviceDraft: true });
       closeMarginModal();
     } catch (e) {
       if (!disposed && editingMarginCtx?.asin === ctx.asin && getStoreId() === ctx.storeId && countryCode === ctx.countryCode && selectedId === ctx.kbId) {
@@ -3349,6 +5879,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const epochSnap = contextEpoch;
+    const startWeekNavSeq = weekNavSeq;
+    const startMarginsReqSeq = marginsReqSeq;
+    const startMarginWeek = selectedWeek || battleData?.weekStart || '';
     // R2-P0-10 & R3-P0-07: Require margins loaded specifically for this store/country/KB AND use marginData's OWN settingsVersion (NEVER borrow from newer settingsData)!
     if (!storeIdSnap || !kbIdSnap || detailReadyKbId !== kbIdSnap || !marginData || marginData._kbId !== kbIdSnap || marginData._storeId !== storeIdSnap || marginData._countryCode !== ccSnap) return;
     const sv = marginData.settingsVersion ?? null;
@@ -3371,10 +5904,29 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           settingsVersion: sv,
         },
       });
-      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      marginData = { ...res, _kbId: kbIdSnap, _storeId: storeIdSnap, _countryCode: ccSnap };
-      renderMargins();
-      if (battleData) loadBattle();
+      if (disposed) return;
+      // R4-P2-06 & R8-P2-01: ALWAYS monotonically record confirmed settingsVersion from margin-targets save
+      // (even before async `/settings` refetch resolves OR if user switched away from KB A)!
+      if (getStoreId() === storeIdSnap && countryCode === ccSnap && Number.isInteger(res?.settingsVersion)) {
+        recordConfirmedKbSettings(storeIdSnap, ccSnap, kbIdSnap, { settingsVersion: res.settingsVersion });
+      }
+      if (epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      const weekChangedInFlight = (
+        startWeekNavSeq !== weekNavSeq
+        || startMarginsReqSeq !== marginsReqSeq
+        || Boolean(selectedWeek && startMarginWeek && selectedWeek !== startMarginWeek)
+      );
+      if (weekChangedInFlight || isSelectedWeekHistorical()) {
+        // R5-P2-02: Preserve selected/concurrently-switched historical week's 30d margin window instead of overwriting with current-window margins!
+        await loadMargins(selectedWeek || battleData?.weekStart || null);
+      } else {
+        // R8-P2-01: Invalidate any older in-flight `/margins` GET request when adopting newer target-save margins!
+        marginsReqSeq += 1;
+        marginRequestedWeek = selectedWeek || null;
+        marginData = { ...res, _kbId: kbIdSnap, _storeId: storeIdSnap, _countryCode: ccSnap, _requestedWeek: marginRequestedWeek };
+        renderMargins();
+      }
+      if (battleData || weekChangedInFlight) loadBattle(selectedWeek, { preserveAdviceDraft: true });
       // Preserve unsaved keyword-list drafts when refreshing settings after margin target update!
       loadSettings({ preserveDrafts: true });
       el('targets-status').textContent = '已按新目标重算';
@@ -3415,9 +5967,15 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           overwriteManual,
         },
       });
-      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      if (disposed) return;
+      // R4-P2-06 & R8-P2-01: ALWAYS monotonically record confirmed settingsVersion from margin-targets save
+      // (even before async `/settings` refetch resolves OR if user switched away from KB A)!
+      if (getStoreId() === storeIdSnap && countryCode === ccSnap && Number.isInteger(res?.settingsVersion)) {
+        recordConfirmedKbSettings(storeIdSnap, ccSnap, kbIdSnap, { settingsVersion: res.settingsVersion });
+      }
+      if (epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       await loadMargins();
-      if (battleData) loadBattle();
+      if (battleData) loadBattle(selectedWeek, { preserveAdviceDraft: true });
       const verName = r.costVersionLabel || chosenVersionId;
       const missingNote = r.skippedMissingCost > 0
         ? `（⚠️ 该版本暂缺 ${(r.missingAsins || []).join('、')} 成本，未覆盖原值）`
@@ -3456,7 +6014,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
 
   el('week-select').addEventListener('change', () => {
     const nextWeek = el('week-select').value || null;
+    const curWk = getEffectiveCurrentWeek();
     selectedWeek = nextWeek;
+    weekNavSeq += 1;
+    userPinnedHistoricalWeek = Boolean(nextWeek && curWk && nextWeek !== curWk);
     expandedKwCampaigns.clear();
     loadMargins(nextWeek);
     loadBattle(nextWeek);
@@ -3467,6 +6028,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const epochSnap = contextEpoch;
+    const startWeekNavSeq = weekNavSeq;
+    const adviceEpochSnapshot = snapshotAdviceEpochs();
     if (!storeIdSnap || !kbIdSnap || detailReadyKbId !== kbIdSnap || reversing) return;
     reversing = true;
     el('reverse-run').disabled = true;
@@ -3478,13 +6041,27 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         body: { storeId: storeIdSnap, countryCode: ccSnap },
         timeoutMs: 120000,
       });
-      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      if (disposed) return;
+      // R4-P2-06 & R8-P2-01: ALWAYS monotonically record confirmed settingsVersion from margin-targets save
+      // (even before async `/settings` refetch resolves OR if user switched away from KB A)!
+      if (getStoreId() === storeIdSnap && countryCode === ccSnap && Number.isInteger(res?.settingsVersion)) {
+        recordConfirmedKbSettings(storeIdSnap, ccSnap, kbIdSnap, { settingsVersion: res.settingsVersion });
+      }
+      if (epochSnap !== contextEpoch || getStoreId() !== storeIdSnap || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
       if (res?.battle) {
-        battleReqSeq += 1;
-        battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeIdSnap, _countryCode: ccSnap };
-        renderBattle();
+        // R4-P1-06 & R5-P1-01: Accept newly generated current week on default fallback, reject if user switched/pinned historical week!
+        const applied = applyBattleResponseSafely(res.battle, {
+          storeId: storeIdSnap,
+          kbIdSnap,
+          ccSnap,
+          adviceEpochSnapshot,
+          bumpBattleSeq: true,
+          rejectWeekMismatch: true,
+          startWeekNavSeq,
+        });
+        if (!applied && battleData) renderBattle();
       } else {
-        await loadBattle();
+        await loadBattle(selectedWeek, { preserveAdviceDraft: true });
       }
       // Refresh sidebar badge ("本周已更新") with strict store/country guard
       const listSeqSnap = listReqSeq;
@@ -3530,49 +6107,267 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     saveKbThresholdOverrides(overrides);
   });
 
-  el('profile-regen').addEventListener('click', async () => {
-    const storeId = getStoreId();
-    if (!storeId || !selectedProfileAsin || profileBusy) return;
-    profileBusy = true;
-    el('profile-error').hidden = true;
-    el('profile-regen').disabled = true;
-    el('profile-manual-save').disabled = true;
-    el('profile-time').textContent = `${selectedProfileAsin} · 正在拉取官方 Listing 并提炼产品定位（约 5–15 秒）…`;
-    try {
-      const res = await call('/ads-auth/proposals/product-profiles/generate', {
-        method: 'POST',
-        body: { storeId, countryCode, asins: [selectedProfileAsin], force: true },
-        timeoutMs: 90000,
+  // R1-02 / R2 P1-02 / R3 P1-02 & P2-09 / R4-P1-05:
+  // Freeze `baseManualVersion` when a draft is FIRST created from clean state; NEVER silently adopt newer background GET versions!
+  el('profile-manual')?.addEventListener('input', () => {
+    const dKey = getManualDraftKey(selectedProfileAsin);
+    if (!dKey) return;
+    const val = el('profile-manual').value;
+    const prof = profileMap.get(selectedProfileAsin);
+    const conf = confirmedManualByKey.get(dKey) || null;
+    const savedVal = prof ? (prof.manualNotes || '') : (conf?.manualNotes || '');
+    const prevDraft = manualDrafts.get(dKey) || null;
+    const curServerVer = Number.isInteger(conf?.manualVersion)
+      ? conf.manualVersion
+      : (Number.isInteger(prof?.manualVersion) ? prof.manualVersion : null);
+    manualDraftRev += 1;
+    manualSaveStatusByKey.delete(dKey);
+    manualSaveErrorByKey.delete(dKey);
+    manualConflictByKey.delete(dKey);
+    renderProfileAlerts();
+    if (!isManualSaving(dKey) && profileLoaded && val === savedVal) {
+      manualDrafts.delete(dKey);
+      el('profile-manual-status').textContent = prof?.manualUpdatedAt
+        ? `人工说明保存于 ${formatProfileTime(prof.manualUpdatedAt).replace(/^生成于\s*/, '')}`
+        : '';
+    } else {
+      const frozenBaseVer = prevDraft !== null
+        ? prevDraft.baseManualVersion
+        : (profileLoaded ? (curServerVer ?? 0) : null);
+      const createdBeforeInitialLoad = prevDraft !== null ? Boolean(prevDraft.createdBeforeInitialLoad) : !profileLoaded;
+      manualDrafts.set(dKey, {
+        text: val,
+        rev: manualDraftRev,
+        baseManualVersion: frozenBaseVer,
+        createdBeforeInitialLoad,
       });
-      if (disposed) return;
-      const item = res?.items?.[0];
-      if (item && item.status === 'failed') {
-        el('profile-error').hidden = false;
-        el('profile-error').textContent = formatKbError({ code: item.errorCode || 'GENERATE_FAILED' });
-      }
-      await loadProductProfiles();
-    } catch (e) {
-      if (!disposed) {
-        el('profile-error').hidden = false;
-        el('profile-error').textContent = formatKbError(e);
-      }
-    } finally {
-      profileBusy = false;
-      if (!disposed) renderProductProfile();
+      el('profile-manual-status').textContent = isManualSaving(dKey)
+        ? '正在保存上一版；当前最新编辑已保留为草稿…'
+        : '有未保存草稿（点击下方「保存说明」生效）';
     }
   });
 
-  async function triggerNegativeRefresh(statusEl, triggerBtn = null) {
+  el('profile-retry-load')?.addEventListener('click', () => {
+    loadProductProfiles({ preserveSelection: true, preserveGenNotice: Boolean(profileGenNotice) });
+  });
+
+  async function regenerateListingProfileForAsin(targetAsin, { fromDrawer = false } = {}) {
     const storeId = getStoreId();
+    const kbIdSnap = selectedId;
+    const ccSnap = countryCode;
+    const epochSnap = contextEpoch;
+    const asinSnap = String(targetAsin || '').trim().toUpperCase();
+    if (!storeId || !asinSnap || isRegenBusy() || disposed) return;
+
+    const myOpId = ++profileRegenOpSeq;
+    activeRegenOpId = myOpId;
+    const isSameStoreSite = () => !disposed && getStoreId() === storeId && countryCode === ccSnap;
+    const isSameCtx = () => isSameStoreSite() && epochSnap === contextEpoch && selectedId === kbIdSnap;
+    const releaseOwnRegenLock = () => {
+      if (activeRegenOpId === myOpId) activeRegenOpId = 0;
+    };
+
+    // R5-P1-01 (Scene B): Snapshot pre-generate Listing version BEFORE sending `POST /generate`,
+    // so if a concurrent normal refresh delivers the NEW committed version BEFORE `POST /generate` returns,
+    // the pre-generate floor stays anchored at the OLD version (never mis-locking out the valid new version)!
+    const preGenBattleRef = (
+      battleData
+      && battleData._storeId === storeId
+      && battleData._countryCode === ccSnap
+      && battleData.usageMeta?.listingAsin === asinSnap
+    ) ? normalizeListingVersionRef(battleData.usageMeta) : null;
+    const preGenProf = profileMap.get(asinSnap) || null;
+    const preGenProfRef = preGenProf ? normalizeListingVersionRef(preGenProf) : null;
+    let preGenFloorRef = preGenBattleRef || preGenProfRef || { hasProfile: false, schemaVersion: 0, updatedMs: -1, fetchOrderId: null, fetchOrderScope: null };
+    if (preGenBattleRef && preGenProfRef && compareListingVersionRefs(preGenProfRef, preGenBattleRef) > 0) {
+      preGenFloorRef = preGenProfRef;
+    }
+
+    usageDrawerFeedback = null;
+    profileGenNotice = null;
+    renderProfileAlerts();
+    if (el('profile-regen')) el('profile-regen').disabled = true;
+    el('profile-time').textContent = `${asinSnap} · 正在拉取官方完整 Listing 并提炼产品定位（约 5–15 秒）…`;
+    syncUsageDrawerRefreshControls();
+
+    try {
+      const res = await call('/ads-auth/proposals/product-profiles/generate', {
+        method: 'POST',
+        body: { storeId, countryCode: ccSnap, asins: [asinSnap], force: true },
+        timeoutMs: 90000,
+      });
+      if (!isSameStoreSite()) return;
+
+      const items = Array.isArray(res?.items) ? res.items : [];
+      const targetItem = items.find(it => String(it?.asin || '').trim().toUpperCase() === asinSnap) || items[0] || null;
+      const isParseFailed = Boolean(
+        targetItem?.status === 'parse_failed_raw_saved'
+        || (!targetItem && Number(res?.parseFailedCount || 0) > 0),
+      );
+      const isSuperseded = targetItem?.status === 'stale_superseded';
+      const isFailed = Boolean(
+        !targetItem
+        || targetItem.status === 'failed'
+        || (!isParseFailed && !isSuperseded && targetItem.status !== 'generated' && targetItem.status !== 'cached')
+        || (Number(res?.failedCount || 0) > 0 && targetItem.status !== 'generated' && targetItem.status !== 'parse_failed_raw_saved' && !isSuperseded),
+      );
+
+      // R1-03 / R2 P1-06: Release ONLY this regen operation's own lock (never touches manual-save locks!).
+      releaseOwnRegenLock();
+
+      if (isFailed) {
+        if (isSameCtx()) {
+          const errMsg = formatKbErrorCode(targetItem?.errorCode || (res?.haltedByAuthCooldown ? 'AI_AUTH_COOLDOWN' : 'GENERATE_FAILED'));
+          profileGenNotice = { type: 'error', text: `拉取完整 Listing 失败：${errMsg}`, asin: asinSnap };
+          if (fromDrawer) {
+            usageDrawerFeedback = { type: 'error', text: `刷新失败：${errMsg}（原档案未改动，可直接重试）`, asin: asinSnap };
+          }
+          renderProductProfile();
+          syncUsageDrawerRefreshControls();
+        }
+        return;
+      }
+
+      const parseWarnMsg = isParseFailed
+        ? (targetItem?.preservedPreviousSummary
+          ? 'Listing 原文已更新，但 AI 提炼暂未成功（已保留原有产品摘要，系统将自动择机重试）。'
+          : 'Listing 原文已更新，但 AI 提炼暂未成功（暂无产品摘要，系统将自动择机重试）。')
+        : null;
+      if (isParseFailed && isSameCtx()) {
+        profileGenNotice = { type: 'warn', text: parseWarnMsg, asin: asinSnap };
+        usageDrawerFeedback = { type: 'warn', text: parseWarnMsg, asin: asinSnap };
+        renderProfileAlerts();
+      }
+
+      const activeKb = kbs.find(x => x.id === selectedId) || null;
+      const activeKbUsesAsin = Boolean(
+        isSameCtx()
+        || (activeKb && Array.isArray(activeKb.ownAsins) && activeKb.ownAsins.includes(asinSnap)),
+      );
+
+      // R5-P1-01 (Scenes A, B, C, D):
+      // 1) ALWAYS record store+country+asin scoped `genGuard` (so returning to KB A later still blocks stale 101!).
+      // 2) ONLY invalidate in-flight `profileReqSeq` / `battleReqSeq` when the currently active KB actually uses `asinSnap`
+      //    (Scene C: NEVER abort unrelated KB B's normal in-flight GETs!).
+      // 3) If current live `battleData` for `asinSnap` ALREADY satisfies `genGuard` (Scene B), keep it live!
+      let liveAlreadySatisfies = false;
+      if (targetItem?.status === 'generated' || targetItem?.status === 'parse_failed_raw_saved') {
+        const hasExactCommittedMeta = Boolean(targetItem.listingFetchOrderId || targetItem.listingFetchedAt);
+        const minRequiredRef = hasExactCommittedMeta ? normalizeListingVersionRef(targetItem) : null;
+        const genGuard = { minRequiredRef, strictlyAfterRef: preGenFloorRef };
+        const genKey = `${storeId}\0${ccSnap}\0${asinSnap}`;
+        const liveMatchesAsin = Boolean(
+          battleData
+          && battleData._storeId === storeId
+          && battleData._countryCode === ccSnap
+          && battleData.usageMeta?.listingAsin === asinSnap,
+        );
+        liveAlreadySatisfies = Boolean(
+          liveMatchesAsin
+          && !battleData.usageMeta?.listingUsageSyncPending
+          && isListingRefSatisfyingGenGuard(battleData.usageMeta, genGuard),
+        );
+        if (liveAlreadySatisfies) {
+          pendingGeneratedAfterRefByAsin.delete(genKey);
+        } else {
+          const prevGuard = pendingGeneratedAfterRefByAsin.get(genKey) || null;
+          const prevRefForCmp = prevGuard ? (prevGuard.minRequiredRef || prevGuard.strictlyAfterRef) : null;
+          const nextRefForCmp = genGuard.minRequiredRef || genGuard.strictlyAfterRef;
+          if (!prevRefForCmp || compareListingVersionRefs(nextRefForCmp, prevRefForCmp) >= 0) {
+            pendingGeneratedAfterRefByAsin.set(genKey, genGuard);
+          }
+          if (activeKbUsesAsin) {
+            profileReqSeq += 1;
+            if (!battleData?.usageMeta?.listingAsin || battleData.usageMeta.listingAsin === asinSnap) {
+              battleReqSeq += 1;
+            }
+          }
+          if (liveMatchesAsin) {
+            battleData = {
+              ...battleData,
+              usageMeta: { ...battleData.usageMeta, listingUsageSyncPending: true },
+              keywords: (battleData.keywords || []).map(item => ({
+                ...item,
+                usage: stripStaleListingUsage(item.usage),
+              })),
+            };
+            renderBattle();
+            if (!el('usage-modal')?.hidden && activeUsageKw) {
+              const liveKwObj = (battleData.keywords || []).find(k => k.keyword === activeUsageKw);
+              if (liveKwObj) openUsageModal(liveKwObj);
+            }
+          }
+        }
+      }
+
+      if (!activeKbUsesAsin) return;
+
+      const profileOk = await loadProductProfiles({ preserveSelection: true, preserveGenNotice: isParseFailed });
+      if (!isSameStoreSite()) return;
+      const activeKbAfter = kbs.find(x => x.id === selectedId) || null;
+      if (!isSameCtx() && !(activeKbAfter && Array.isArray(activeKbAfter.ownAsins) && activeKbAfter.ownAsins.includes(asinSnap))) return;
+      if (!profileOk) {
+        const getWarn = '重新读取产品档案失败，请点「重新读取档案」重试。';
+        usageDrawerFeedback = {
+          type: 'warn',
+          text: parseWarnMsg ? `${parseWarnMsg} ｜ ${getWarn}` : `Listing 已刷新，但${getWarn}`,
+          asin: asinSnap,
+        };
+      }
+      if (!liveAlreadySatisfies && (!battleData?.usageMeta?.listingAsin || battleData.usageMeta.listingAsin === asinSnap)) {
+        await loadBattle(selectedWeek, { refreshOpenDrawer: true, isStaleListingSync: true });
+      } else {
+        syncUsageDrawerRefreshControls();
+      }
+    } catch (e) {
+      releaseOwnRegenLock();
+      if (isSameCtx()) {
+        const errMsg = formatKbError(e);
+        profileGenNotice = { type: 'error', text: `拉取完整 Listing 失败：${errMsg}`, asin: asinSnap };
+        if (fromDrawer) {
+          usageDrawerFeedback = { type: 'error', text: `刷新失败：${errMsg}（原档案未改动，可直接重试）`, asin: asinSnap };
+        }
+        renderProductProfile();
+        syncUsageDrawerRefreshControls();
+      }
+    } finally {
+      if (activeRegenOpId === myOpId) {
+        releaseOwnRegenLock();
+        if (isSameCtx()) {
+          renderProductProfile();
+          syncUsageDrawerRefreshControls();
+        }
+      }
+    }
+  }
+
+  el('profile-regen').addEventListener('click', () => {
+    regenerateListingProfileForAsin(selectedProfileAsin, { fromDrawer: false });
+  });
+
+  async function triggerNegativeRefresh(statusEl, triggerBtn = null, { scopeKey = 'global', onFinally = null } = {}) {
+    const storeId = getStoreId();
+    const ccSnap = countryCode;
     if (!storeId) return;
+    // R4-P2-06: Per-scope sequence numbers scoped to store+country (since `/proposals/negatives/generate` is site-wide),
+    // so global vs ASIN sync-bar concurrency AND switching KB A -> KB B -> KB A all cleanly converge without stuck status text!
+    const myRefreshSeq = (negRefreshSeqByScope.get(scopeKey) || 0) + 1;
+    negRefreshSeqByScope.set(scopeKey, myRefreshSeq);
+    const inProgressText = '正在按最新知识库与必否词根重算本站否词建议…';
     if (triggerBtn) triggerBtn.disabled = true;
-    if (statusEl) statusEl.textContent = '正在按最新知识库与必否词根重算本站否词建议…';
+    if (statusEl) statusEl.textContent = inProgressText;
+    const isLatestForScope = () => (
+      !disposed
+      && getStoreId() === storeId
+      && countryCode === ccSnap
+      && negRefreshSeqByScope.get(scopeKey) === myRefreshSeq
+    );
     try {
       const res = await call('/ads-auth/proposals/negatives/generate', {
         method: 'POST',
-        body: { storeId, countryCode, force: true },
+        body: { storeId, countryCode: ccSnap, force: true },
       });
-      if (disposed) return;
+      if (!isLatestForScope()) return;
       if (res?.skipped) {
         if (statusEl) statusEl.textContent = '本站否词建议正在计算中，请稍候刷新「否词管理」查看。';
       } else {
@@ -3587,18 +6382,79 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         }
       }
     } catch (e) {
-      if (!disposed && statusEl) {
+      if (isLatestForScope() && statusEl) {
         statusEl.textContent = `刷新否词建议失败：${formatKbError(e)}`;
       }
     } finally {
-      if (!disposed && triggerBtn) triggerBtn.disabled = false;
+      if (!disposed && triggerBtn && negRefreshSeqByScope.get(scopeKey) === myRefreshSeq) {
+        triggerBtn.disabled = false;
+      }
+      onFinally?.(myRefreshSeq, inProgressText);
     }
   }
 
-  function renderBlocklistSyncBar(sync) {
+  function renderBlocklistSyncBar(sync, draftKeyForSync = null) {
     const bar = el('blocklist-sync');
     if (!bar) return;
+    const key = draftKeyForSync || '';
+    const doneState = key ? blocklistSyncDoneByKey.get(key) : null;
+    if (!sync && doneState) {
+      bar.classList.add('is-done');
+      bar.dataset.syncDraftKey = key;
+      bar.replaceChildren();
+      const doneMsg = document.createElement('span');
+      doneMsg.textContent = doneState.refreshStatus || doneState.text;
+      const btnNow = document.createElement('button');
+      btnNow.type = 'button';
+      btnNow.className = 'ads-button';
+      btnNow.disabled = activeNegRefreshByKey.has(key);
+      btnNow.textContent = activeNegRefreshByKey.has(key) ? '正在刷新否词建议…' : '立即刷新否词建议（可能消耗 AI 额度）';
+      btnNow.title = '走站点原有生成流重算否词建议，可能消耗 AI 额度';
+      const myDoneOpSeq = blocklistSyncOpSeqByKey.get(key) || 0;
+      btnNow.addEventListener('click', () => {
+        if (activeNegRefreshByKey.has(key)) return;
+        const syncScopeKey = `sync:${key}`;
+        const nextSeq = (negRefreshSeqByScope.get(syncScopeKey) || 0) + 1;
+        activeNegRefreshByKey.set(key, nextSeq);
+        const isStillSameDone = () => (
+          !disposed
+          && blocklistSyncOpSeqByKey.get(key) === myDoneOpSeq
+          && blocklistSyncDoneByKey.get(key) === doneState
+        );
+        triggerNegativeRefresh(
+          {
+            set textContent(v) {
+              if (!isStillSameDone()) return;
+              doneState.refreshStatus = v;
+              // R4-P2-06: Always update live currently-mounted DOM (even after ASIN or KB switch & return)!
+              if (getManualDraftKey(selectedProfileAsin) === key) {
+                renderBlocklistSyncBar(null, key);
+              }
+            },
+          },
+          null,
+          {
+            scopeKey: syncScopeKey,
+            onFinally(doneSeq, inProgressText) {
+              if (activeNegRefreshByKey.get(key) === doneSeq) {
+                activeNegRefreshByKey.delete(key);
+                if (isStillSameDone() && doneState.refreshStatus === inProgressText) {
+                  doneState.refreshStatus = null;
+                }
+              }
+              if (isStillSameDone() && getManualDraftKey(selectedProfileAsin) === key) {
+                renderBlocklistSyncBar(null, key);
+              }
+            },
+          },
+        );
+      });
+      bar.append(doneMsg, btnNow);
+      bar.hidden = false;
+      return;
+    }
     bar.classList.remove('is-done');
+    bar.dataset.syncDraftKey = key;
     bar.replaceChildren();
     const newKws = Array.isArray(sync?.newKeywords) ? sync.newKeywords : [];
     const kbId = sync?.kbId || selectedId;
@@ -3628,65 +6484,104 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const btnAdd = document.createElement('button');
     btnAdd.type = 'button';
     btnAdd.className = 'ads-button ads-primary';
-    btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
-    btnAdd.addEventListener('click', async () => {
+    const isAddBusy = Boolean(key && activeBlocklistAddByKey.get(key) === (blocklistSyncOpSeqByKey.get(key) || 0) && activeBlocklistAddByKey.has(key));
+    btnAdd.disabled = isAddBusy;
+    btnAdd.textContent = isAddBusy ? '正在写入必否词根名单…' : `一键加入必否词根名单（+${newKws.length}）`;
+    btnAdd.addEventListener('click', () => {
       const storeId = getStoreId();
-      if (!storeId) return;
-      btnAdd.disabled = true;
-      btnAdd.textContent = '正在写入必否词根名单…';
-      try {
-        const currentList = (kbId === selectedId && settingsData?._kbId === kbId && settingsData?.blocklistKeywords)
-          ? settingsData.blocklistKeywords
-          : (sync?.existingBlocklist || []);
-        const merged = [...new Set([...currentList, ...newKws])];
-        const ccSnap = countryCode;
-        const sv = (kbId === selectedId && settingsData?._kbId === kbId) ? settingsData?.settingsVersion : null;
-        if (!sv) {
-          el('profile-error').hidden = false;
-          el('profile-error').textContent = '知识库配置版本尚未加载完成，请稍候再试。';
-          btnAdd.disabled = false;
-          btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
-          return;
+      const ccSnap = countryCode;
+      const syncKeySnap = key;
+      const curOpSeq = blocklistSyncOpSeqByKey.get(syncKeySnap) || 0;
+      if (!storeId || !syncKeySnap || (activeBlocklistAddByKey.has(syncKeySnap) && activeBlocklistAddByKey.get(syncKeySnap) === curOpSeq)) return;
+      const myOpSeq = curOpSeq + 1;
+      blocklistSyncOpSeqByKey.set(syncKeySnap, myOpSeq);
+      activeBlocklistAddByKey.set(syncKeySnap, myOpSeq);
+      const isStillSameKey = () => !disposed && getManualDraftKey(selectedProfileAsin) === syncKeySnap && blocklistSyncOpSeqByKey.get(syncKeySnap) === myOpSeq;
+      if (isStillSameKey()) renderBlocklistSyncBar(sync, syncKeySnap);
+
+      // R4-P2-06: Serialize per-KB keyword-lists writes AND read monotonic per-KB confirmed version
+      // so cross-KB round-trips (`A -> B -> A`) NEVER submit a stale `settingsVersion`!
+      void enqueueKbKeywordListsOp(kbId, async () => {
+        try {
+          if (disposed || blocklistSyncOpSeqByKey.get(syncKeySnap) !== myOpSeq) return;
+          const kbKey = getConfirmedKbSettingsKey(storeId, ccSnap, kbId);
+          const confirmed = kbKey ? confirmedSettingsByKb.get(kbKey) : null;
+          const liveVer = (kbId === selectedId && settingsData?._kbId === kbId && Number.isInteger(settingsData.settingsVersion))
+            ? settingsData.settingsVersion
+            : 0;
+          const confVer = Number.isInteger(confirmed?.settingsVersion) ? confirmed.settingsVersion : 0;
+          const sv = Math.max(liveVer, confVer) || null;
+          const currentList = (confVer >= liveVer && confirmed?.blocklistKeywords)
+            ? confirmed.blocklistKeywords
+            : ((kbId === selectedId && settingsData?._kbId === kbId && settingsData?.blocklistKeywords)
+              ? settingsData.blocklistKeywords
+              : (sync?.existingBlocklist || []));
+          const merged = [...new Set([...currentList, ...newKws])];
+          if (!sv) {
+            manualSaveErrorByKey.set(syncKeySnap, '知识库配置版本尚未加载完成，请稍候再试。');
+            if (activeBlocklistAddByKey.get(syncKeySnap) === myOpSeq) activeBlocklistAddByKey.delete(syncKeySnap);
+            if (isStillSameKey()) {
+              renderProfileAlerts();
+              renderBlocklistSyncBar(sync, syncKeySnap);
+            }
+            return;
+          }
+          const saveRes = await call(`/ads-auth/kb/${encodeURIComponent(kbId)}/keyword-lists`, {
+            method: 'POST',
+            body: {
+              storeId,
+              countryCode: ccSnap,
+              blocklistKeywords: merged,
+              settingsVersion: sv,
+            },
+          });
+          if (disposed) return;
+          // ALWAYS monotonically record confirmed KB settings (even if user switched KB away)!
+          if (getStoreId() === storeId && ccSnap === countryCode && saveRes?.settings) {
+            recordConfirmedKbSettings(storeId, ccSnap, kbId, saveRes.settings);
+            if (kbId === selectedId) {
+              applySettingsSafely(saveRes.settings, kbId, ccSnap, { fromMutation: true, preserveDrafts: true, addedRoots: newKws });
+            }
+          }
+          if (activeBlocklistAddByKey.get(syncKeySnap) === myOpSeq) activeBlocklistAddByKey.delete(syncKeySnap);
+          if (blocklistSyncOpSeqByKey.get(syncKeySnap) !== myOpSeq) return;
+          blocklistSyncByKey.delete(syncKeySnap);
+          manualSaveErrorByKey.delete(syncKeySnap);
+          blocklistSyncDoneByKey.set(syncKeySnap, {
+            text: `✅ 已加入必否词根名单：${newKws.join('、')}（当前共 ${merged.length} 个词根）`,
+            kbId,
+            refreshStatus: null,
+          });
+          if (isStillSameKey()) {
+            renderProfileAlerts();
+            renderBlocklistSyncBar(null, syncKeySnap);
+          }
+        } catch (e) {
+          if (activeBlocklistAddByKey.get(syncKeySnap) === myOpSeq) {
+            activeBlocklistAddByKey.delete(syncKeySnap);
+          }
+          if (blocklistSyncOpSeqByKey.get(syncKeySnap) === myOpSeq && !disposed) {
+            manualSaveErrorByKey.set(syncKeySnap, formatKbError(e));
+            if (isStillSameKey()) {
+              renderProfileAlerts();
+              renderBlocklistSyncBar(sync, syncKeySnap);
+            }
+          }
         }
-        const saveRes = await call(`/ads-auth/kb/${encodeURIComponent(kbId)}/keyword-lists`, {
-          method: 'POST',
-          body: {
-            storeId,
-            countryCode: ccSnap,
-            blocklistKeywords: merged,
-            settingsVersion: sv,
-          },
-        });
-        if (disposed) return;
-        if (kbId === selectedId && ccSnap === countryCode && saveRes?.settings) {
-          applySettingsSafely(saveRes.settings, kbId, ccSnap, { fromMutation: true, preserveDrafts: true });
-        }
-        bar.classList.add('is-done');
-        bar.replaceChildren();
-        const doneMsg = document.createElement('span');
-        doneMsg.textContent = `✅ 已加入必否词根名单：${newKws.join('、')}（当前共 ${merged.length} 个词根）`;
-        const btnNow = document.createElement('button');
-        btnNow.type = 'button';
-        btnNow.className = 'ads-button';
-        btnNow.textContent = '立即刷新否词建议（可能消耗 AI 额度）';
-        btnNow.title = '走站点原有生成流重算否词建议，可能消耗 AI 额度';
-        btnNow.addEventListener('click', () => triggerNegativeRefresh(doneMsg, btnNow));
-        bar.append(doneMsg, btnNow);
-      } catch (e) {
-        if (!disposed) {
-          btnAdd.disabled = false;
-          btnAdd.textContent = `一键加入必否词根名单（+${newKws.length}）`;
-          el('profile-error').hidden = false;
-          el('profile-error').textContent = formatKbError(e);
-        }
-      }
+      });
     });
 
     const btnDismiss = document.createElement('button');
     btnDismiss.type = 'button';
     btnDismiss.className = 'ads-button';
+    btnDismiss.disabled = isAddBusy;
     btnDismiss.textContent = '暂不加入';
-    btnDismiss.addEventListener('click', () => { bar.hidden = true; });
+    btnDismiss.addEventListener('click', () => {
+      if (key) {
+        invalidateBlocklistSyncForKey(key);
+      }
+      bar.hidden = true;
+    });
 
     actions.append(btnAdd, btnDismiss);
     bar.append(left, actions);
@@ -3698,87 +6593,350 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const asinSnap = selectedProfileAsin;
-    const epochSnap = contextEpoch;
-    if (!storeId || !kbIdSnap || detailReadyKbId !== kbIdSnap || !asinSnap || !profileLoaded || profileBusy) return;
-    profileBusy = true;
-    el('profile-error').hidden = true;
+    const draftKeySnap = getManualDraftKey(asinSnap, kbIdSnap, ccSnap, storeId);
+    if (!storeId || !kbIdSnap || detailReadyKbId !== kbIdSnap || !asinSnap || !draftKeySnap || !profileLoaded || isManualSaving(draftKeySnap)) return;
+
+    const sentText = el('profile-manual').value;
+    // R4-P1-02 & R4-P1-05: Capture pre-save baseline AND strictly use draft's frozen `baseManualVersion`
+    // (NEVER silently borrow a newer background GET's manualVersion onto an older local draft!).
+    const baseProfAtSend = profileMap.has(asinSnap) ? profileMap.get(asinSnap) : null;
+    const baseConfAtSend = confirmedManualByKey.get(draftKeySnap) || null;
+    const baseSavedAtSend = baseProfAtSend
+      ? (baseProfAtSend.manualNotes ?? '')
+      : (baseConfAtSend ? baseConfAtSend.manualNotes : null);
+    const liveServerVerAtSend = Number.isInteger(baseConfAtSend?.manualVersion)
+      ? baseConfAtSend.manualVersion
+      : (Number.isInteger(baseProfAtSend?.manualVersion) ? baseProfAtSend.manualVersion : null);
+    const existingDraft = manualDrafts.get(draftKeySnap);
+    // R4-P1-05: NEVER omit `expectedManualVersion` on normal UI save! If a draft was created before initial GET,
+    // its bound baseline is 0 (never null, never silently borrowing newer cloud versions).
+    const expectedVerAtSend = (existingDraft && Number.isInteger(existingDraft.baseManualVersion))
+      ? existingDraft.baseManualVersion
+      : (existingDraft?.createdBeforeInitialLoad ? 0 : (Number.isInteger(liveServerVerAtSend) ? liveServerVerAtSend : 0));
+    const getEpochAtSend = baseConfAtSend?.getEpoch || 0;
+    const sentRev = existingDraft ? existingDraft.rev : manualDraftRev;
+    if (!existingDraft) {
+      manualDrafts.set(draftKeySnap, { text: sentText, rev: sentRev, baseManualVersion: expectedVerAtSend, createdBeforeInitialLoad: false });
+    }
+    const mySaveSeq = (saveSeqByDraftKey.get(draftKeySnap) || 0) + 1;
+    saveSeqByDraftKey.set(draftKeySnap, mySaveSeq);
+    activeSaveKeys.add(draftKeySnap);
+    manualSaveStatusByKey.delete(draftKeySnap);
+    manualSaveErrorByKey.delete(draftKeySnap);
+    manualConflictByKey.delete(draftKeySnap);
+    // R4-P2-06: Invalidate any in-flight or prior-version blocklist sync bar immediately when a new manual-notes save begins!
+    invalidateBlocklistSyncForKey(draftKeySnap);
+    renderProfileAlerts();
     el('profile-manual-save').disabled = true;
     el('profile-manual-status').textContent = '正在保存人工补充说明并扫描排除词根…';
     el('blocklist-sync').hidden = true;
+    const isViewingTargetKb = () => !disposed && getStoreId() === storeId && selectedId === kbIdSnap && countryCode === ccSnap;
     try {
+      const reqBody = {
+        storeId,
+        countryCode: ccSnap,
+        kbId: kbIdSnap,
+        asin: asinSnap,
+        manualNotes: sentText,
+      };
+      if (expectedVerAtSend !== null) reqBody.expectedManualVersion = expectedVerAtSend;
       const res = await call('/ads-auth/proposals/product-profiles/manual-notes', {
         method: 'POST',
-        body: {
-          storeId,
-          countryCode: ccSnap,
-          kbId: kbIdSnap,
-          asin: asinSnap,
-          manualNotes: el('profile-manual').value,
-        },
+        body: reqBody,
       });
-      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      if (res?.profile) profileMap.set(res.profile.asin, res.profile);
-      renderProductProfile();
-      const newCount = res?.blocklistSync?.newKeywords?.length || 0;
-      el('profile-manual-status').textContent = newCount > 0
-        ? `已保存（最高优先级，自动建档永不覆盖），并识别出 ${newCount} 个可一键同步的必否词根`
-        : '已保存（最高优先级，自动建档永不覆盖）';
-      renderBlocklistSyncBar(res?.blocklistSync || null);
+      if (disposed || saveSeqByDraftKey.get(draftKeySnap) !== mySaveSeq) return;
+
+      // R3 P1-06 + R4-P1-05 + R4-P2-06:
+      // Distinguish strictly newer server version vs SAME confirmed version returned by a concurrent GET!
+      const incomingManual = {
+        manualNotes: res?.profile?.manualNotes ?? sentText.trim(),
+        manualUpdatedAt: res?.profile?.manualUpdatedAt ?? null,
+        manualVersion: Number.isInteger(res?.profile?.manualVersion) ? res.profile.manualVersion : null,
+      };
+      const curConfirmed = confirmedManualByKey.get(draftKeySnap) || null;
+      const curProf = isViewingTargetKb() ? (profileMap.get(asinSnap) || null) : null;
+      const knownManual = curConfirmed
+        ? curConfirmed
+        : (curProf ? {
+            manualNotes: curProf.manualNotes ?? '',
+            manualUpdatedAt: curProf.manualUpdatedAt ?? null,
+            manualVersion: Number.isInteger(curProf.manualVersion) ? curProf.manualVersion : null,
+          } : null);
+      const getArrivedAfterSend = Boolean(curConfirmed && (curConfirmed.getEpoch || 0) > getEpochAtSend);
+      const mRes = knownManual !== null
+        ? mergeManualFieldByVersion(knownManual, incomingManual, { incomingWinsTie: !getArrivedAfterSend })
+        : { ...incomingManual, picked: 'incoming' };
+      const isSameConfirmedManual = Boolean(
+        knownManual
+        && (
+          (knownManual.manualVersion !== null && incomingManual.manualVersion !== null && knownManual.manualVersion === incomingManual.manualVersion)
+          || (
+            knownManual.manualVersion === null && incomingManual.manualVersion === null
+            && (knownManual.manualUpdatedAt === incomingManual.manualUpdatedAt || !incomingManual.manualUpdatedAt)
+          )
+        )
+        && String(knownManual.manualNotes ?? '').trim() === String(incomingManual.manualNotes ?? '').trim(),
+      );
+      const supersededByNewerServer = mRes.picked === 'existing' && !isSameConfirmedManual;
+      const nextEpoch = (curConfirmed?.saveEpoch || 0) + 1;
+      confirmedManualByKey.set(draftKeySnap, {
+        manualNotes: mRes.manualNotes,
+        manualUpdatedAt: mRes.manualUpdatedAt,
+        manualVersion: mRes.manualVersion,
+        saveEpoch: nextEpoch,
+        getEpoch: curConfirmed?.getEpoch || 0,
+      });
+      manualSaveErrorByKey.delete(draftKeySnap);
+      manualConflictByKey.delete(draftKeySnap);
+
+      if (isViewingTargetKb()) {
+        const prev = profileMap.get(asinSnap) || null;
+        if (prev) {
+          const useIncomingAuto = Boolean(res?.profile && compareProfileAutoFreshness(res.profile, prev) > 0);
+          profileMap.set(asinSnap, {
+            ...(useIncomingAuto ? res.profile : prev),
+            manualNotes: mRes.manualNotes,
+            manualUpdatedAt: mRes.manualUpdatedAt,
+            ...(mRes.manualVersion !== null ? { manualVersion: mRes.manualVersion } : {}),
+            updatedAt: res?.profile?.updatedAt || prev.updatedAt,
+          });
+        } else if (res?.profile) {
+          profileMap.set(res.profile.asin, {
+            ...res.profile,
+            manualNotes: mRes.manualNotes,
+            manualUpdatedAt: mRes.manualUpdatedAt,
+            ...(mRes.manualVersion !== null ? { manualVersion: mRes.manualVersion } : {}),
+          });
+        }
+      }
+
+      const curDraft = manualDrafts.get(draftKeySnap);
+      if (!curDraft || (curDraft.rev === sentRev && (supersededByNewerServer || curDraft.text.trim() === String(mRes.manualNotes ?? '').trim()))) {
+        manualDrafts.delete(draftKeySnap);
+      } else if (!supersededByNewerServer && Number.isInteger(mRes.manualVersion)) {
+        // User kept typing on top of THIS client's own confirmed save -> advance draft base version to our own new version!
+        manualDrafts.set(draftKeySnap, { ...curDraft, baseManualVersion: mRes.manualVersion });
+      }
+      activeSaveKeys.delete(draftKeySnap);
+      const newCount = supersededByNewerServer ? 0 : (res?.blocklistSync?.newKeywords?.length || 0);
+      if (newCount > 0 && res?.blocklistSync) {
+        blocklistSyncByKey.set(draftKeySnap, res.blocklistSync);
+      } else {
+        invalidateBlocklistSyncForKey(draftKeySnap);
+      }
+      const stillDirty = manualDrafts.has(draftKeySnap);
+      manualSaveStatusByKey.set(
+        draftKeySnap,
+        stillDirty
+          ? '上一版已保存；你刚刚又修改了内容，请再次点击「保存说明」保存最新草稿'
+          : (supersededByNewerServer
+            ? '检测到云端已有更新版本，已自动保留最新人工说明'
+            : (newCount > 0
+              ? `已保存（最高优先级，自动建档永不覆盖），并识别出 ${newCount} 个可一键同步的必否词根`
+              : '已保存（最高优先级，自动建档永不覆盖）')),
+      );
+      if (isViewingTargetKb()) {
+        renderProductProfile();
+        syncUsageDrawerRefreshControls();
+        // R5-P1-01: If POST /manual-notes returned a newer Listing version, immediately reconcile battle usage!
+        reconcileBattleWithLiveProfile(asinSnap, { kbIdSnap, storeIdSnap: storeId, ccSnap });
+      }
     } catch (e) {
-      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
-        el('profile-error').hidden = false;
-        el('profile-error').textContent = formatKbError(e);
-        el('profile-manual-status').textContent = '';
+      if (saveSeqByDraftKey.get(draftKeySnap) === mySaveSeq) {
+        activeSaveKeys.delete(draftKeySnap);
+        // R4-P1-05: On 409 version conflict, monotonically merge `currentProfile` so a late 409 (v2/T2)
+        // NEVER rolls back a newer already-loaded cloud baseline (v3/T3), while keeping user's draft frozen & intact!
+        if (e?.code === 'MANUAL_NOTES_VERSION_CONFLICT' && e?.details?.currentProfile) {
+          const cp = e.details.currentProfile;
+          const prevConf = confirmedManualByKey.get(draftKeySnap) || null;
+          const cpManual = {
+            manualNotes: cp.manualNotes ?? '',
+            manualUpdatedAt: cp.manualUpdatedAt ?? null,
+            manualVersion: Number.isInteger(cp.manualVersion) ? cp.manualVersion : (Number.isInteger(e.details.currentManualVersion) ? e.details.currentManualVersion : null),
+          };
+          const mergedManual = prevConf
+            ? mergeManualFieldByVersion(prevConf, cpManual, { incomingWinsTie: false })
+            : { ...cpManual, picked: 'incoming' };
+          if (mergedManual.picked === 'incoming') {
+            invalidateBlocklistSyncForKey(draftKeySnap);
+            confirmedManualByKey.set(draftKeySnap, {
+              manualNotes: mergedManual.manualNotes,
+              manualUpdatedAt: mergedManual.manualUpdatedAt,
+              manualVersion: mergedManual.manualVersion,
+              saveEpoch: prevConf?.saveEpoch || 0,
+              getEpoch: (prevConf?.getEpoch || 0) + 1,
+            });
+          }
+          manualConflictByKey.set(draftKeySnap, {
+            cloudVersion: mergedManual.manualVersion,
+            cloudNotes: mergedManual.manualNotes,
+          });
+          if (isViewingTargetKb()) {
+            const prev = profileMap.get(asinSnap) || null;
+            const useIncomingAuto = !prev || compareProfileAutoFreshness(cp, prev) > 0;
+            profileMap.set(asinSnap, {
+              ...(useIncomingAuto ? cp : prev),
+              manualNotes: mergedManual.manualNotes,
+              manualUpdatedAt: mergedManual.manualUpdatedAt,
+              ...(mergedManual.manualVersion !== null ? { manualVersion: mergedManual.manualVersion } : {}),
+            });
+          }
+        }
+        const curDraft = manualDrafts.get(draftKeySnap);
+        // R4-P1-02: Only clear draft if it explicitly matches the REAL pre-save server baseline (NEVER treat absent confirmedManualByKey as '')!
+        if (e?.code !== 'MANUAL_NOTES_VERSION_CONFLICT' && curDraft && curDraft.rev === sentRev && baseSavedAtSend !== null && curDraft.text === baseSavedAtSend) {
+          manualDrafts.delete(draftKeySnap);
+        }
+        manualSaveErrorByKey.set(draftKeySnap, `保存人工说明失败：${formatKbError(e)}`);
+        if (isViewingTargetKb()) {
+          renderProductProfile();
+          syncUsageDrawerRefreshControls();
+          // R5-P1-01: If 409 conflict carried a newer Listing version, immediately reconcile battle usage & trigger refetch!
+          reconcileBattleWithLiveProfile(asinSnap, { kbIdSnap, storeIdSnap: storeId, ccSnap });
+        }
       }
     } finally {
-      if (epochSnap === contextEpoch) profileBusy = false;
-      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) renderProductProfile();
+      if (saveSeqByDraftKey.get(draftKeySnap) === mySaveSeq && activeSaveKeys.has(draftKeySnap)) {
+        activeSaveKeys.delete(draftKeySnap);
+        if (isViewingTargetKb()) {
+          renderProductProfile();
+          syncUsageDrawerRefreshControls();
+        }
+      }
     }
   });
 
-  el('neg-refresh').addEventListener('click', () => {
-    triggerNegativeRefresh(el('lists-status'), el('neg-refresh'));
+  // R9-P2-02: Track per-field user edits (including intentional clear-to-empty!) across BOTH GET /settings & POST /keyword-lists
+  el('manual-core').addEventListener('input', () => {
+    listDraftRev.manualCore += 1;
+    listDirtyByField.manualCore = true;
+  });
+  el('allowlist').addEventListener('input', () => {
+    listDraftRev.allowlist += 1;
+    listDirtyByField.allowlist = true;
+  });
+  el('blocklist').addEventListener('input', () => {
+    listDraftRev.blocklist += 1;
+    listDirtyByField.blocklist = true;
   });
 
-  el('lists-save').addEventListener('click', async () => {
+  // R4-P2-06: Use dedicated status slot `neg-refresh-status` so global refresh completion NEVER overwrites newer `lists-save` draft notices!
+  el('neg-refresh').addEventListener('click', () => {
+    triggerNegativeRefresh(el('neg-refresh-status') || el('lists-status'), el('neg-refresh'), { scopeKey: 'global' });
+  });
+
+  el('lists-save').addEventListener('click', () => {
     const storeId = getStoreId();
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
     const epochSnap = contextEpoch;
-    if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !settingsData.settingsVersion) return;
+    const startWeekNavSeq = weekNavSeq;
+    const adviceEpochSnapshot = snapshotAdviceEpochs();
+    const kbKey = getConfirmedKbSettingsKey(storeId, ccSnap, kbIdSnap);
+    const initialVer = Math.max(
+      settingsData && settingsData._kbId === kbIdSnap && Number.isInteger(settingsData.settingsVersion) ? settingsData.settingsVersion : 0,
+      Number.isInteger(confirmedSettingsByKb.get(kbKey)?.settingsVersion) ? confirmedSettingsByKb.get(kbKey).settingsVersion : 0,
+    );
+    if (!storeId || !kbIdSnap || !initialVer) return;
+    if (el('lists-save').disabled) return;
     el('lists-save').disabled = true;
     el('settings-error').hidden = true;
     el('lists-status').textContent = '正在保存三份名单并重算…';
-    try {
-      const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/keyword-lists`, {
-        method: 'POST',
-        body: {
-          storeId,
-          countryCode: ccSnap,
-          manualCoreKeywords: el('manual-core').value,
-          allowlistKeywords: el('allowlist').value,
-          blocklistKeywords: el('blocklist').value,
-          settingsVersion: settingsData.settingsVersion,
-        },
-      });
-      if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
-      applySettingsSafely(res.settings, kbIdSnap, ccSnap, { fromMutation: true, preserveDrafts: true, clearListDrafts: true });
-      if (res.battle) { battleReqSeq += 1; battleData = { ...res.battle, _kbId: kbIdSnap, _storeId: storeId, _countryCode: ccSnap }; renderBattle(); }
-      const mcCount = (res.settings?.manualCoreKeywords || []).length;
-      const alCount = (res.settings?.allowlistKeywords || []).length;
-      const blCount = (res.settings?.blocklistKeywords || []).length;
-      el('lists-status').textContent = `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个、必否词根 ${blCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}；可点「立即刷新否词建议」马上生效`;
-    } catch (e) {
-      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
-        el('settings-error').hidden = false;
-        el('settings-error').textContent = formatKbError(e);
-        el('lists-status').textContent = '';
+    // R11-P1-01: Freeze the user-confirmed form values & field revisions AT CLICK TIME (before entering the queue),
+    // so typing made AFTER clicking Save (while queued behind an earlier sync-bar write) is NEVER silently submitted!
+    const clickedRevs = { ...listDraftRev };
+    const clickedManualCore = el('manual-core').value;
+    const clickedAllowlist = el('allowlist').value;
+    const clickedBlocklist = el('blocklist').value;
+    const clickedServerBlocklist = [
+      ...(settingsData && settingsData._kbId === kbIdSnap && Array.isArray(settingsData.blocklistKeywords)
+        ? settingsData.blocklistKeywords
+        : (confirmedSettingsByKb.get(kbKey)?.blocklistKeywords || [])),
+    ];
+    // R4-P2-06 & R9-P2-02 & R11-P1-01: Share per-KB serialization queue, monotonically persist confirmed settingsVersion,
+    // send frozen click-time content (merging only intervening confirmed sync-bar additions), and preserve post-click edits!
+    void enqueueKbKeywordListsOp(kbIdSnap, async () => {
+      try {
+        if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+        const confirmedNow = kbKey ? confirmedSettingsByKb.get(kbKey) : null;
+        const liveSv = Math.max(
+          settingsData && settingsData._kbId === kbIdSnap && Number.isInteger(settingsData.settingsVersion) ? settingsData.settingsVersion : 0,
+          Number.isInteger(confirmedNow?.settingsVersion) ? confirmedNow.settingsVersion : 0,
+        );
+        if (!liveSv) return;
+        // Merge any blocklist roots newly committed by an intervening queued sync-bar add (e.g. `ipad`) onto frozen `clickedBlocklist`
+        const clickedBaseSet = new Set(clickedServerBlocklist.map(s => String(s).trim().toLowerCase()).filter(Boolean));
+        const clickedLines = String(clickedBlocklist || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const clickedLineSet = new Set(clickedLines.map(s => s.toLowerCase()));
+        const interveningAdded = (confirmedNow?.blocklistKeywords || []).filter(k => {
+          const lk = String(k).trim().toLowerCase();
+          return lk && !clickedBaseSet.has(lk) && !clickedLineSet.has(lk);
+        });
+        const sentBlocklist = interveningAdded.length > 0
+          ? [...clickedLines, ...interveningAdded].join('\n')
+          : clickedBlocklist;
+        const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/keyword-lists`, {
+          method: 'POST',
+          body: {
+            storeId,
+            countryCode: ccSnap,
+            manualCoreKeywords: clickedManualCore,
+            allowlistKeywords: clickedAllowlist,
+            blocklistKeywords: sentBlocklist,
+            settingsVersion: liveSv,
+          },
+        });
+        if (disposed || getStoreId() !== storeId || countryCode !== ccSnap) return;
+        // R4-P2-06: ALWAYS monotonically record confirmed KB settings even if user visited KB B and came back!
+        if (res?.settings) {
+          recordConfirmedKbSettings(storeId, ccSnap, kbIdSnap, res.settings);
+        }
+        if (selectedId !== kbIdSnap) return;
+        if (epochSnap !== contextEpoch) {
+          if (res?.settings) {
+            applySettingsSafely(res.settings, kbIdSnap, ccSnap, { fromMutation: true, preserveDrafts: true });
+          }
+          return;
+        }
+        const clearListDraftFields = {
+          manualCore: listDraftRev.manualCore === clickedRevs.manualCore && el('manual-core').value === clickedManualCore,
+          allowlist: listDraftRev.allowlist === clickedRevs.allowlist && el('allowlist').value === clickedAllowlist,
+          blocklist: listDraftRev.blocklist === clickedRevs.blocklist && (el('blocklist').value === clickedBlocklist || el('blocklist').value === sentBlocklist),
+        };
+        const hasInFlightDraftEdit = !(clearListDraftFields.manualCore && clearListDraftFields.allowlist && clearListDraftFields.blocklist);
+        applySettingsSafely(res.settings, kbIdSnap, ccSnap, { fromMutation: true, preserveDrafts: true, clearListDraftFields });
+        if (res.battle) {
+          const applied = applyBattleResponseSafely(res.battle, {
+            storeId,
+            kbIdSnap,
+            ccSnap,
+            adviceEpochSnapshot,
+            bumpBattleSeq: true,
+            rejectWeekMismatch: true,
+            startWeekNavSeq,
+          });
+          if (!applied && battleData) {
+            void loadBattle(battleData.weekStart || selectedWeek, { preserveAdviceDraft: true });
+          }
+        }
+        const mcCount = (res.settings?.manualCoreKeywords || []).length;
+        const alCount = (res.settings?.allowlistKeywords || []).length;
+        const blCount = (res.settings?.blocklistKeywords || []).length;
+        el('lists-status').textContent = hasInFlightDraftEdit
+          ? `已保存上次提交（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个、必否词根 ${blCount} 个）；检测到你在保存期间又修改了输入框，已为你保留最新草稿，可再次点击保存`
+          : `已保存（手动核心词 ${mcCount} 个、放行名单 ${alCount} 个、必否词根 ${blCount} 个）${res.rebuiltBattle ? '，已更新作战总表' : ''}；可点「立即刷新否词建议」马上生效`;
+      } catch (e) {
+        if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
+          el('settings-error').hidden = false;
+          el('settings-error').textContent = formatKbError(e);
+          el('lists-status').textContent = '';
+        }
+      } finally {
+        if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
+          el('lists-save').disabled = false;
+        }
       }
-    } finally {
-      if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
-        el('lists-save').disabled = false;
-      }
-    }
+    });
   });
 
   // ============================================================================
