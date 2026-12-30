@@ -244,32 +244,173 @@ function appendInlineSafe(parent, line) {
   if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)));
 }
 
+const MD_TABLE_SEP_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/;
+
+function splitTableRow(line) {
+  let s = String(line || '').trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map(cell => cell.trim());
+}
+
+function isTableRowLine(line) {
+  const s = String(line || '').trim();
+  return s.includes('|') && splitTableRow(s).length >= 2;
+}
+
+function parseTableAlignments(sepLine) {
+  return splitTableRow(sepLine).map(cell => {
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+/**
+ * Cleans flattened single-line Markdown previews (used in admin Team Logs) so headings
+ * and flattened pipe-tables read cleanly while keeping valid **bold** / `code` pairs
+ * for safe DOM rendering.
+ */
+export function cleanMarkdownPreview(raw) {
+  let s = String(raw || '').replace(/\r?\n/g, ' ').trim();
+  if (!s) return '';
+  // Remove flattened Markdown table divider runs like "|---|---|---:|"
+  s = s.replace(/\|\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?/g, ' ');
+  // Remove heading markers like "### "
+  s = s.replace(/(?:^|\s)#{1,4}\s+/g, ' ');
+  // Turn flattened table row boundaries "| |" into Chinese semicolons
+  s = s.replace(/\|\s+\|/g, '；');
+  // Clean remaining outer/inner table pipes into subtle middle dots
+  s = s.replace(/\s*\|\s*/g, ' · ');
+  // Tidy consecutive separators and whitespace
+  s = s
+    .replace(/\s*·\s*；\s*/g, '；')
+    .replace(/\s*；\s*·\s*/g, '；')
+    .replace(/([：:])\s*·\s*/g, '$1')
+    .replace(/([。！？；])\s*·\s*/g, '$1 ')
+    .replace(/；{2,}/g, '；')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[·；\s]+/, '')
+    .replace(/[·\s]+$/, '')
+    .trim();
+  // If preview was truncated mid-bold or mid-code, strip unmatched trailing marker
+  const boldCount = (s.match(/\*\*/g) || []).length;
+  if (boldCount % 2 === 1) {
+    const idx = s.lastIndexOf('**');
+    s = s.slice(0, idx) + s.slice(idx + 2);
+  }
+  const codeCount = (s.match(/`/g) || []).length;
+  if (codeCount % 2 === 1) {
+    const idx = s.lastIndexOf('`');
+    s = s.slice(0, idx) + s.slice(idx + 1);
+  }
+  return s;
+}
+
 function renderSafeMarkdown(container, text) {
   container.replaceChildren();
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   let curList = null;
-  const flushList = () => { curList = null; };
+  let curListTag = '';
+  const flushList = () => {
+    curList = null;
+    curListTag = '';
+  };
 
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line) { flushList(); continue; }
-    const bulletMatch = line.match(/^(?:[-•*]|\d+[.、)])\s+(.*)$/);
-    if (bulletMatch) {
-      if (!curList) {
-        curList = document.createElement('ul');
-        curList.className = 'amz-help-md-list';
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+
+    // Markdown table block: header row + separator row + 0..N body rows
+    if (i + 1 < lines.length && isTableRowLine(line) && MD_TABLE_SEP_RE.test(lines[i + 1].trim())) {
+      flushList();
+      const headers = splitTableRow(line);
+      const aligns = parseTableAlignments(lines[i + 1].trim());
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length) {
+        const nextLine = lines[i].trim();
+        if (!nextLine || !isTableRowLine(nextLine)) break;
+        if (MD_TABLE_SEP_RE.test(nextLine)) { i += 1; continue; }
+        bodyRows.push(splitTableRow(nextLine));
+        i += 1;
+      }
+      i -= 1; // outer loop increments
+
+      const wrap = document.createElement('div');
+      wrap.className = 'amz-help-md-table-wrap';
+      const table = document.createElement('table');
+      table.className = 'amz-help-md-table';
+      const thead = document.createElement('thead');
+      const headTr = document.createElement('tr');
+      headers.forEach((hText, colIdx) => {
+        const th = document.createElement('th');
+        th.scope = 'col';
+        if (aligns[colIdx] === 'right') th.className = 'is-num';
+        else if (aligns[colIdx] === 'center') th.className = 'is-center';
+        appendInlineSafe(th, hText);
+        headTr.appendChild(th);
+      });
+      thead.appendChild(headTr);
+      table.appendChild(thead);
+
+      if (bodyRows.length) {
+        const tbody = document.createElement('tbody');
+        for (const cells of bodyRows) {
+          const tr = document.createElement('tr');
+          for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+            const td = document.createElement('td');
+            if (aligns[colIdx] === 'right') td.className = 'is-num';
+            else if (aligns[colIdx] === 'center') td.className = 'is-center';
+            appendInlineSafe(td, cells[colIdx] ?? '');
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+      }
+      wrap.appendChild(table);
+      container.appendChild(wrap);
+      continue;
+    }
+
+    const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
+    if (headingMatch) {
+      flushList();
+      const h = document.createElement('div');
+      h.className = 'amz-help-md-h';
+      appendInlineSafe(h, headingMatch[1]);
+      container.appendChild(h);
+      continue;
+    }
+
+    const olMatch = line.match(/^\d+[.、)]\s+(.*)$/);
+    const ulMatch = !olMatch ? line.match(/^[-•*]\s+(.*)$/) : null;
+    if (olMatch || ulMatch) {
+      const wantTag = olMatch ? 'ol' : 'ul';
+      if (!curList || curListTag !== wantTag) {
+        curList = document.createElement(wantTag);
+        curList.className = wantTag === 'ol' ? 'amz-help-md-olist' : 'amz-help-md-list';
+        curListTag = wantTag;
         container.appendChild(curList);
       }
       const li = document.createElement('li');
-      appendInlineSafe(li, bulletMatch[1]);
+      appendInlineSafe(li, (olMatch || ulMatch)[1]);
       curList.appendChild(li);
-    } else {
-      flushList();
-      const p = document.createElement('p');
-      p.className = 'amz-help-md-p';
-      appendInlineSafe(p, line.replace(/^#{1,4}\s+/, ''));
-      container.appendChild(p);
+      continue;
     }
+
+    flushList();
+    const p = document.createElement('p');
+    p.className = 'amz-help-md-p';
+    appendInlineSafe(p, line);
+    container.appendChild(p);
   }
 }
 
@@ -477,10 +618,15 @@ export function mountHelpAssistant({ call, getContext }) {
       return;
     }
     if (sub) {
-      const modelLbl = formatModelLabel(statusData.activeModel);
-      sub.textContent = modelLbl
-        ? `用当前实盘数据大白话举例 · 只读答疑 · 模型：${modelLbl}`
-        : '用当前实盘数据大白话举例 · 只读答疑，绝不改设置';
+      const textLbl = formatModelLabel(statusData.activeModel);
+      const visionLbl = statusData.imageEnabled !== false ? formatModelLabel(statusData.activeVisionModel) : '';
+      if (textLbl && visionLbl && visionLbl !== textLbl) {
+        sub.textContent = `只读答疑 · 文字：${textLbl} · 识图：${visionLbl}`;
+      } else if (textLbl) {
+        sub.textContent = `用当前实盘数据大白话举例 · 只读答疑 · 模型：${textLbl}`;
+      } else {
+        sub.textContent = '用当前实盘数据大白话举例 · 只读答疑，绝不改设置';
+      }
     }
     if (attachBtn) {
       const imgOff = statusData.imageEnabled === false;
@@ -709,7 +855,12 @@ export function mountHelpAssistant({ call, getContext }) {
         qEl.textContent = `问：${row.question}`;
         const aEl = document.createElement('div');
         aEl.className = 'amz-help-log-a';
-        aEl.textContent = row.answerPreview ? `答：${row.answerPreview}${row.answerPreview.length >= 240 ? '…' : ''}` : '（无回答）';
+        if (row.answerPreview) {
+          const cleaned = cleanMarkdownPreview(row.answerPreview);
+          appendInlineSafe(aEl, `答：${cleaned}${row.answerPreview.length >= 240 ? '…' : ''}`);
+        } else {
+          aEl.textContent = '（无回答）';
+        }
         item.append(top, qEl, aEl);
         listEl.appendChild(item);
       }

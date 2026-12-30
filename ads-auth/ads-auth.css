@@ -3553,3 +3553,85 @@
   padding: 4px 9px !important;
   font-size: 12px !important;
 }
+
+/* Safe lightweight Markdown headings, tables & inline code in Help Assistant */
+.amz-help-md-h {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--amz-brand, #173a39);
+  line-height: 1.4;
+}
+.amz-help-md-h:first-child {
+  margin-top: 0;
+}
+.amz-help-md-olist {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+.amz-help-md-olist:last-child {
+  margin-bottom: 0;
+}
+.amz-help-md-olist li {
+  margin-bottom: 3px;
+}
+.amz-help-md-table-wrap {
+  margin: 6px 0;
+  overflow-x: auto;
+  border-radius: 7px;
+  border: 1px solid var(--amz-line, #e0e3de);
+  background: var(--amz-panel, #ffffff);
+}
+.amz-help-md-table-wrap:last-child {
+  margin-bottom: 0;
+}
+.amz-help-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--amz-ink, #17201e);
+}
+.amz-help-md-table th,
+.amz-help-md-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--amz-line, #e0e3de);
+  text-align: left;
+  vertical-align: top;
+}
+.amz-help-md-table thead th {
+  background: var(--amz-brand-soft, #e2ebe9);
+  color: var(--amz-brand, #173a39);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.amz-help-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.amz-help-md-table tbody tr:nth-child(even) td {
+  background: var(--amz-panel-2, #f7f8f6);
+}
+.amz-help-md-table th.is-num,
+.amz-help-md-table td.is-num {
+  text-align: right;
+  font-family: var(--amz-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.amz-help-md-table th.is-center,
+.amz-help-md-table td.is-center {
+  text-align: center;
+}
+.amz-help-bubble code,
+.amz-help-log-a code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--amz-brand-soft, #e2ebe9);
+  color: var(--amz-brand, #173a39);
+  font-family: var(--amz-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 0.9em;
+}
+.amz-help-log-a strong {
+  color: var(--amz-ink, #17201e);
+  font-weight: 600;
+}
