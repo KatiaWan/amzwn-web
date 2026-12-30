@@ -423,8 +423,13 @@ export function mountHelpAssistant({ call, getContext }) {
   let asking = false;
   let processingImage = false;
   let lastScopeKey = '';
+  let historyLoadedScope = '';
+  let historyLoading = false;
+  let historyReqSeq = 0;
+  let clearedByUser = false;
+  let hasServerHistory = false;
   let overrideCtx = null; // temporary focus (e.g., specific ops card campaignId)
-  let messages = []; // [{ role, content, contextLabel?, model?, latencyMs?, imagePreviewUrl? }]
+  let messages = []; // [{ role, content, contextLabel?, model?, latencyMs?, imagePreviewUrl?, hadImage?, createdAt?, fromHistory? }]
   let pendingImage = null; // { mimeType, dataBase64, bytes, width, height, previewUrl }
   let glossaryQuery = '';
   let glossaryGroup = '全部';
@@ -459,10 +464,12 @@ export function mountHelpAssistant({ call, getContext }) {
           <div class="amz-help-ctx-right">
             <span class="amz-help-quota-pill" data-help-quota-pill>额度加载中</span>
             <button type="button" class="amz-help-link-btn" data-help-clear-override hidden>取消锁定</button>
-            <button type="button" class="amz-help-link-btn" data-help-clear>清空</button>
+            <button type="button" class="amz-help-link-btn" data-help-restore-history hidden>恢复历史</button>
+            <button type="button" class="amz-help-link-btn" data-help-clear title="清空当前画面开始新对话（云端历史不会删除）">新对话</button>
           </div>
         </div>
         <div class="amz-help-chat-scroll" data-help-chat>
+          <div class="amz-help-history-banner" data-help-history-banner hidden></div>
           <div class="amz-help-welcome" data-help-welcome>
             <p class="amz-help-welcome-lead">有任何看不懂的名词、公式或活动操作卡建议，直接打字或 <strong>Ctrl+V 粘贴截图</strong>问我就行——我会<strong>自动带入你当前正在看的真实商品/活动数字</strong>来举例。</p>
             <div class="amz-help-quick-title">快捷提问（点击直发）：</div>
@@ -653,8 +660,25 @@ export function mountHelpAssistant({ call, getContext }) {
 
   function renderMessages() {
     const listEl = el('msg-list');
+    const bannerEl = el('history-banner');
+    const restoreBtn = el('restore-history');
     listEl.replaceChildren();
     el('welcome').hidden = messages.length > 0;
+    if (restoreBtn) {
+      restoreBtn.hidden = !(clearedByUser && hasServerHistory && messages.length === 0);
+    }
+    if (bannerEl) {
+      const historyPairs = messages.filter(m => m.fromHistory && m.role === 'assistant').length;
+      if (historyLoading && messages.length === 0) {
+        bannerEl.textContent = '正在同步你在本店本站的历史问答…';
+        bannerEl.hidden = false;
+      } else if (historyPairs > 0) {
+        bannerEl.textContent = `已同步最近 ${historyPairs} 条云端历史问答（跨设备保留）· 可直接接着追问`;
+        bannerEl.hidden = false;
+      } else {
+        bannerEl.hidden = true;
+      }
+    }
     for (const m of messages) {
       const item = document.createElement('div');
       item.className = `amz-help-msg amz-help-msg-${m.role}`;
@@ -679,6 +703,11 @@ export function mountHelpAssistant({ call, getContext }) {
           imgEl.src = m.imagePreviewUrl;
           imgEl.alt = '已发送的截图';
           bubble.appendChild(imgEl);
+        } else if (m.hadImage) {
+          const imgTag = document.createElement('div');
+          imgTag.className = 'amz-help-bubble-img-tag';
+          imgTag.textContent = '🖼️ 含截图（原图不留存）';
+          bubble.appendChild(imgTag);
         }
         const txtDiv = document.createElement('div');
         txtDiv.textContent = m.content;
@@ -686,20 +715,28 @@ export function mountHelpAssistant({ call, getContext }) {
       }
       item.appendChild(bubble);
 
-      if (m.role === 'assistant' && !m.loading && m.model) {
+      if (m.role === 'assistant' && !m.loading && (m.model || m.createdAt)) {
         const foot = document.createElement('div');
         foot.className = 'amz-help-msg-foot';
-        const chip = document.createElement('span');
-        chip.className = 'amz-help-model-chip';
-        chip.dataset.helpModelTag = m.model;
-        chip.title = `模型标识：${m.model}`;
-        chip.textContent = `模型：${formatModelLabel(m.model)}`;
-        foot.appendChild(chip);
+        if (m.model) {
+          const chip = document.createElement('span');
+          chip.className = 'amz-help-model-chip';
+          chip.dataset.helpModelTag = m.model;
+          chip.title = `模型标识：${m.model}`;
+          chip.textContent = `模型：${formatModelLabel(m.model)}`;
+          foot.appendChild(chip);
+        }
         if (Number.isFinite(Number(m.latencyMs)) && Number(m.latencyMs) > 0) {
           const lat = document.createElement('span');
           lat.className = 'amz-help-latency';
           lat.textContent = `${(Number(m.latencyMs) / 1000).toFixed(1)}s`;
           foot.appendChild(lat);
+        }
+        if (m.createdAt) {
+          const ts = document.createElement('span');
+          ts.className = 'amz-help-latency';
+          ts.textContent = fmtShortTime(m.createdAt);
+          foot.appendChild(ts);
         }
         item.appendChild(foot);
       }
@@ -819,6 +856,61 @@ export function mountHelpAssistant({ call, getContext }) {
     }
   }
 
+  async function loadHistory({ force = false } = {}) {
+    const ctx = effectiveCtx();
+    if (!ctx.storeId || disposed) return;
+    const country = ctx.countryCode || 'US';
+    const scopeKey = `${ctx.storeId}|${country}`;
+    if (!force && (historyLoadedScope === scopeKey || clearedByUser)) return;
+    const seq = ++historyReqSeq;
+    historyLoading = true;
+    renderMessages();
+    try {
+      const res = await call(
+        `/ads-auth/help/history?storeId=${encodeURIComponent(ctx.storeId)}&countryCode=${encodeURIComponent(country)}&limit=20`,
+      );
+      if (disposed || seq !== historyReqSeq) return;
+      const curCtx = effectiveCtx();
+      const curScopeKey = `${curCtx.storeId || ''}|${curCtx.countryCode || 'US'}`;
+      if (curScopeKey !== scopeKey) return;
+
+      historyLoadedScope = scopeKey;
+      const items = Array.isArray(res?.items) ? res.items : [];
+      hasServerHistory = items.length > 0;
+      if (force) clearedByUser = false;
+
+      if (force || (messages.length === 0 && !clearedByUser)) {
+        const restored = [];
+        for (const row of items) {
+          restored.push({
+            role: 'user',
+            content: row.question || DEFAULT_IMAGE_ONLY_LABEL,
+            hadImage: Boolean(row.hasImage),
+            createdAt: row.createdAt || null,
+            fromHistory: true,
+          });
+          restored.push({
+            role: 'assistant',
+            content: row.answer || '（未返回内容）',
+            contextLabel: row.contextLabel || '',
+            model: row.model || '',
+            latencyMs: row.latencyMs ?? null,
+            createdAt: row.createdAt || null,
+            fromHistory: true,
+          });
+        }
+        messages = restored;
+      }
+    } catch {
+      // Non-blocking: chat still works even if history probe fails
+    } finally {
+      if (!disposed && seq === historyReqSeq) {
+        historyLoading = false;
+        renderMessages();
+      }
+    }
+  }
+
   async function loadLogs() {
     const ctx = effectiveCtx();
     if (!ctx.storeId || disposed || !statusData?.canManage) return;
@@ -857,11 +949,40 @@ export function mountHelpAssistant({ call, getContext }) {
         aEl.className = 'amz-help-log-a';
         if (row.answerPreview) {
           const cleaned = cleanMarkdownPreview(row.answerPreview);
-          appendInlineSafe(aEl, `答：${cleaned}${row.answerPreview.length >= 240 ? '…' : ''}`);
+          appendInlineSafe(aEl, `答：${cleaned}${row.answerTruncated || row.answerPreview.length >= 240 ? '…' : ''}`);
         } else {
           aEl.textContent = '（无回答）';
         }
         item.append(top, qEl, aEl);
+
+        const fullAnswer = typeof row.answer === 'string' ? row.answer.trim() : '';
+        const canExpand = Boolean(fullAnswer && (row.answerTruncated || fullAnswer.length > 240 || fullAnswer.includes('\n')));
+        if (canExpand) {
+          const fullEl = document.createElement('div');
+          fullEl.className = 'amz-help-log-full';
+          fullEl.hidden = true;
+          let renderedFull = false;
+          const foot = document.createElement('div');
+          foot.className = 'amz-help-log-foot';
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'amz-help-link-btn amz-help-log-toggle';
+          toggleBtn.setAttribute('aria-expanded', 'false');
+          toggleBtn.textContent = '展开全文';
+          toggleBtn.addEventListener('click', () => {
+            const expanded = fullEl.hidden;
+            if (expanded && !renderedFull) {
+              renderSafeMarkdown(fullEl, fullAnswer);
+              renderedFull = true;
+            }
+            fullEl.hidden = !expanded;
+            aEl.hidden = expanded;
+            toggleBtn.setAttribute('aria-expanded', String(expanded));
+            toggleBtn.textContent = expanded ? '收起' : '展开全文';
+          });
+          foot.appendChild(toggleBtn);
+          item.append(fullEl, foot);
+        }
         listEl.appendChild(item);
       }
     } catch (e) {
@@ -887,6 +1008,11 @@ export function mountHelpAssistant({ call, getContext }) {
     const scopeKey = `${ctx.storeId || ''}|${ctx.countryCode || 'US'}`;
     if (lastScopeKey && scopeKey !== lastScopeKey) {
       messages = [];
+      historyLoadedScope = '';
+      historyLoading = false;
+      historyReqSeq += 1;
+      clearedByUser = false;
+      hasServerHistory = false;
       clearPendingImage();
       overrideCtx = null;
       statusData = null;
@@ -900,6 +1026,8 @@ export function mountHelpAssistant({ call, getContext }) {
     if (open) {
       if (drawerTab === 'glossary') renderGlossary();
       if (!statusData && ctx.storeId) loadStatus();
+      if (ctx.storeId && historyLoadedScope !== scopeKey && !clearedByUser) loadHistory();
+      if (drawerTab === 'logs' && statusData?.canManage) loadLogs();
     }
   }
 
@@ -912,6 +1040,7 @@ export function mountHelpAssistant({ call, getContext }) {
     if (open) {
       refreshContext();
       loadStatus();
+      loadHistory();
       if (drawerTab === 'glossary') renderGlossary();
       if (drawerTab === 'ai') el('input')?.focus();
     }
@@ -982,6 +1111,8 @@ export function mountHelpAssistant({ call, getContext }) {
       loadingMsg.contextLabel = res.contextLabel || '';
       loadingMsg.model = res.model || '';
       loadingMsg.latencyMs = res.latencyMs ?? null;
+      loadingMsg.createdAt = new Date().toISOString();
+      hasServerHistory = true;
       if (res.quota) {
         statusData = { ...(statusData || {}), enabled: true, ...res.quota };
         renderQuota();
@@ -1020,9 +1151,15 @@ export function mountHelpAssistant({ call, getContext }) {
   el('backdrop').addEventListener('click', () => setOpen(false));
   el('clear').addEventListener('click', () => {
     messages = [];
+    clearedByUser = true;
     clearPendingImage();
     el('err').hidden = true;
     renderMessages();
+  });
+  el('restore-history').addEventListener('click', () => {
+    clearedByUser = false;
+    el('err').hidden = true;
+    loadHistory({ force: true });
   });
   el('clear-override').addEventListener('click', () => { overrideCtx = null; refreshContext(); });
   el('logs-reload').addEventListener('click', () => loadLogs());

@@ -7,7 +7,7 @@ import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-hard
 import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';
 import { mountOpsCards } from './ops-cards.mjs?v=20261230-hardening-5items';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-hardening-5items';
-import { mountHelpAssistant } from './help-assistant.mjs?v=20261230-req014-polish';
+import { mountHelpAssistant } from './help-assistant.mjs?v=20261230-req014-history';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
 
