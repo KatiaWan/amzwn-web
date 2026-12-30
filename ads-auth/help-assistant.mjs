@@ -1,10 +1,18 @@
 /**
- * Scheme B: Floating Read-Only AI Help Assistant + Offline Glossary Drawer + Manager Q&A Review.
- * Strictly read-only: passes only lightweight identifiers to backend POST /ads-auth/help/ask,
- * backend fetches authoritative tenant/store-scoped DB numbers and rules.
+ * Scheme B + Req #014: Floating Read-Only AI Help Assistant + Screenshot Vision Q&A
+ * + Model Label + Offline Glossary Drawer + Manager Q&A Review.
+ * Strictly read-only: passes only lightweight identifiers (+ optional single compressed screenshot)
+ * to backend POST /ads-auth/help/ask; backend fetches authoritative tenant/store-scoped DB numbers
+ * and rules and never persists screenshot binaries/base64.
  * Safe DOM rendering (ZERO innerHTML on user/LLM content).
  */
 import { HELP_GLOSSARY, closeHelpPopover } from './help-glossary.mjs?v=20261228-help-ab';
+
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB raw input cap
+const TARGET_COMPRESSED_BYTES = 450 * 1024;  // 450 KiB decoded (safe under 512 KiB backend & 1m proxy)
+const MAX_IMAGE_LONG_EDGE = 1440;
+const DEFAULT_IMAGE_ONLY_LABEL = '请帮我解读这张截图里的内容';
 
 const QUICK_PROMPTS_BY_TAB = {
   'knowledge-base': [
@@ -44,14 +52,50 @@ const QUICK_PROMPTS_BY_TAB = {
   ],
 };
 
+export function formatModelLabel(rawModel) {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const stripped = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+  const lower = stripped.toLowerCase();
+  if (lower.startsWith('doubao-seed-2-0-lite')) return '豆包 2.0 Lite';
+  if (lower.startsWith('doubao-seed-2-0-pro')) return '豆包 2.0 Pro';
+  if (lower.startsWith('doubao-')) return stripped.replace(/^doubao-/i, '豆包 ');
+  if (lower === 'gpt-6.3-astra') return 'GPT-6.3 Astra';
+  if (lower === 'gpt-5.4-mini') return 'GPT-5.4 Mini';
+  if (lower === 'gpt-5.4-nano') return 'GPT-5.4 Nano';
+  if (lower === 'gpt-5.4') return 'GPT-5.4';
+  if (lower === 'gpt-5-mini') return 'GPT-5 Mini';
+  if (lower === 'gpt-5-nano') return 'GPT-5 Nano';
+  if (lower === 'gpt-5') return 'GPT-5';
+  if (lower === 'gpt-4.1-mini') return 'GPT-4.1 Mini';
+  if (lower === 'gpt-4.1-nano') return 'GPT-4.1 Nano';
+  if (lower === 'gpt-4.1') return 'GPT-4.1';
+  if (lower === 'gpt-4o-mini') return 'GPT-4o Mini';
+  if (lower === 'gpt-4o') return 'GPT-4o';
+  if (/^gpt-/i.test(stripped)) {
+    return stripped
+      .replace(/^gpt-/i, 'GPT-')
+      .replace(/-([a-z]+)/gi, (_, w) => ` ${w.charAt(0).toUpperCase()}${w.slice(1).toLowerCase()}`);
+  }
+  return stripped;
+}
+
 function formatHelpError(err) {
   const name = err?.name ?? '';
   const code = err?.code ?? err?.message ?? 'REQUEST_FAILED';
   const d = err?.details ?? null;
   if (name === 'TimeoutError' || name === 'AbortError' || code === 23 || code === 'TimeoutError' || code === 'HELP_AI_TIMEOUT') {
-    return 'AI 助教响应超时（模型较慢或网络波动），请稍后重试；如后台已完成回答，右上角额度会自动同步。';
+    return 'AI 助教响应超时（识图或模型响应较慢），请勿重复连点；可稍后查看右上角额度再重试。';
   }
   if (code === 'HELP_ASSISTANT_DISABLED') return 'AI 助教暂未开启（右侧「📖 名词速查」可继续离线免费使用）。';
+  if (code === 'HELP_IMAGE_DISABLED') return '当前暂未开启截图提问功能，请先用文字提问。';
+  if (code === 'HELP_IMAGE_INVALID_TYPE') return '仅支持 PNG、JPG、WebP 格式的截图（不支持 SVG 或其他文件）。';
+  if (code === 'HELP_IMAGE_TOO_LARGE' || code === 'BODY_TOO_LARGE') return '截图压缩后仍超过大小限制，请裁剪只保留关键区域后再发。';
+  if (code === 'HELP_IMAGE_INVALID') return '图片无法识别或已损坏，请重新截图粘贴。';
+  if (code === 'HELP_IMAGE_DIMENSIONS_EXCEEDED') return '截图尺寸过大，请截取局部画面后再发。';
+  if (code === 'HELP_IMAGE_USER_DAILY_LIMIT_REACHED') return `你今天的截图提问次数已用完（${d?.used ?? ''}/${d?.limit ?? 10} 次），明天自动重置；仍可继续用文字提问。`;
+  if (code === 'HELP_IMAGE_STORE_DAILY_LIMIT_REACHED') return `本店今日截图提问总次数已达上限（${d?.limit ?? 50} 次），明天自动重置；仍可继续用文字提问。`;
+  if (code === 'HELP_CONCURRENT_REQUEST') return '上一条提问还在思考中，请等它回复完再发下一条。';
   if (code === 'HELP_COOLDOWN_ACTIVE') return `提问太快啦，请等 ${err?.retryAfterSeconds || d?.retryAfterSeconds || 5} 秒后再发。`;
   if (code === 'HELP_USER_DAILY_LIMIT_REACHED') return `你今天的 AI 助教次数已用完（${d?.used ?? ''}/${d?.limit ?? 30} 次），明天自动重置；可先用「📖 名词速查」。`;
   if (code === 'HELP_STORE_DAILY_LIMIT_REACHED') return `本店今日 AI 助教总次数已达上限（${d?.limit ?? 200} 次），明天自动重置；可先用「📖 名词速查」。`;
@@ -67,6 +111,113 @@ function fmtShortTime(iso) {
   } catch {
     return String(iso).slice(0, 16);
   }
+}
+
+function fmtKb(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 KB';
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function base64ByteLength(b64) {
+  const len = b64.length;
+  const pad = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+  return Math.floor((len * 3) / 4) - pad;
+}
+
+function loadImageElement(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(Object.assign(new Error('HELP_IMAGE_INVALID'), { code: 'HELP_IMAGE_INVALID' }));
+    };
+    img.src = url;
+  });
+}
+
+function encodeCanvasDataUrl(canvas, mime, quality) {
+  const dataUrl = quality != null ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+  const prefix = `data:${mime};base64,`;
+  if (!dataUrl.startsWith(prefix)) return null;
+  const dataBase64 = dataUrl.slice(prefix.length);
+  return {
+    mimeType: mime,
+    dataBase64,
+    bytes: base64ByteLength(dataBase64),
+    previewUrl: dataUrl,
+  };
+}
+
+/**
+ * Compresses & re-encodes screenshot via offscreen Canvas (which also strips EXIF metadata),
+ * ensuring final decoded bytes stay safely under backend limit.
+ */
+async function prepareImageAttachment(file, maxDecodedBytes = TARGET_COMPRESSED_BYTES) {
+  if (!file || typeof file.type !== 'string') {
+    throw Object.assign(new Error('HELP_IMAGE_INVALID'), { code: 'HELP_IMAGE_INVALID' });
+  }
+  const mime = file.type.trim().toLowerCase();
+  if (!ALLOWED_IMAGE_TYPES.has(mime)) {
+    throw Object.assign(new Error('HELP_IMAGE_INVALID_TYPE'), { code: 'HELP_IMAGE_INVALID_TYPE' });
+  }
+  if (file.size > MAX_RAW_FILE_BYTES) {
+    throw Object.assign(new Error('HELP_IMAGE_TOO_LARGE'), { code: 'HELP_IMAGE_TOO_LARGE' });
+  }
+
+  const img = await loadImageElement(file);
+  const natW = img.naturalWidth || img.width || 0;
+  const natH = img.naturalHeight || img.height || 0;
+  if (natW < 8 || natH < 8) {
+    throw Object.assign(new Error('HELP_IMAGE_INVALID'), { code: 'HELP_IMAGE_INVALID' });
+  }
+
+  const targetLimit = Math.min(TARGET_COMPRESSED_BYTES, Number(maxDecodedBytes) || TARGET_COMPRESSED_BYTES);
+  const edges = [MAX_IMAGE_LONG_EDGE, 1080, 840];
+
+  for (const maxEdge of edges) {
+    const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+    const width = Math.max(8, Math.round(natW * scale));
+    const height = Math.max(8, Math.round(natH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw Object.assign(new Error('HELP_IMAGE_INVALID'), { code: 'HELP_IMAGE_INVALID' });
+    // White background prevents transparent PNGs turning black if converted to JPEG
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    // Prefer lossless PNG for crisp small UI screenshots when it fits under budget
+    if (mime === 'image/png' && maxEdge === MAX_IMAGE_LONG_EDGE) {
+      const pngTry = encodeCanvasDataUrl(canvas, 'image/png', null);
+      if (pngTry && pngTry.bytes <= targetLimit) {
+        return { ...pngTry, width, height };
+      }
+    }
+
+    const attempts = [
+      ['image/webp', 0.86],
+      ['image/webp', 0.72],
+      ['image/jpeg', 0.84],
+      ['image/jpeg', 0.68],
+      ['image/jpeg', 0.54],
+    ];
+    for (const [outMime, q] of attempts) {
+      const enc = encodeCanvasDataUrl(canvas, outMime, q);
+      if (enc && enc.bytes <= targetLimit) {
+        return { ...enc, width, height };
+      }
+    }
+  }
+
+  throw Object.assign(new Error('HELP_IMAGE_TOO_LARGE'), { code: 'HELP_IMAGE_TOO_LARGE' });
 }
 
 /**
@@ -129,9 +280,11 @@ export function mountHelpAssistant({ call, getContext }) {
   let statusData = null;
   let logsData = null;
   let asking = false;
+  let processingImage = false;
   let lastScopeKey = '';
   let overrideCtx = null; // temporary focus (e.g., specific ops card campaignId)
-  let messages = []; // [{ role: 'user'|'assistant', content, contextLabel? }]
+  let messages = []; // [{ role, content, contextLabel?, model?, latencyMs?, imagePreviewUrl? }]
+  let pendingImage = null; // { mimeType, dataBase64, bytes, width, height, previewUrl }
   let glossaryQuery = '';
   let glossaryGroup = '全部';
 
@@ -149,7 +302,7 @@ export function mountHelpAssistant({ call, getContext }) {
       <div class="amz-help-drawer-head">
         <div>
           <strong class="amz-help-drawer-title">工作台只读助教</strong>
-          <div class="amz-help-drawer-sub">用当前实盘数据大白话举例 · 只读答疑，绝不改设置</div>
+          <div class="amz-help-drawer-sub" data-help-drawer-sub>用当前实盘数据大白话举例 · 只读答疑，绝不改设置</div>
         </div>
         <button type="button" class="amz-help-pop-close" data-help-close aria-label="关闭助教抽屉">×</button>
       </div>
@@ -170,7 +323,7 @@ export function mountHelpAssistant({ call, getContext }) {
         </div>
         <div class="amz-help-chat-scroll" data-help-chat>
           <div class="amz-help-welcome" data-help-welcome>
-            <p class="amz-help-welcome-lead">有任何看不懂的名词、公式或活动操作卡建议，直接问我就行——我会<strong>自动带入你当前正在看的真实商品/活动数字</strong>来举例。</p>
+            <p class="amz-help-welcome-lead">有任何看不懂的名词、公式或活动操作卡建议，直接打字或 <strong>Ctrl+V 粘贴截图</strong>问我就行——我会<strong>自动带入你当前正在看的真实商品/活动数字</strong>来举例。</p>
             <div class="amz-help-quick-title">快捷提问（点击直发）：</div>
             <div class="amz-help-quick-list" data-help-quick-list></div>
           </div>
@@ -178,9 +331,21 @@ export function mountHelpAssistant({ call, getContext }) {
         </div>
         <p class="ads-error amz-help-err" data-help-err role="alert" hidden></p>
         <form class="amz-help-composer" data-help-form>
-          <textarea class="amz-help-input" data-help-input rows="2" maxlength="300" placeholder="输入你的问题，如：为什么封顶设 10% 会把可承受 CPA 截断？"></textarea>
+          <div class="amz-help-img-preview" data-help-img-preview hidden>
+            <img class="amz-help-img-thumb" data-help-img-thumb alt="待发送截图预览" />
+            <div class="amz-help-img-meta">
+              <div class="amz-help-img-info" data-help-img-info></div>
+              <div class="amz-help-img-note">截图仅用于本次识别，不存入后台记录；请勿包含密码或客户隐私</div>
+            </div>
+            <button type="button" class="amz-help-link-btn amz-help-img-remove" data-help-img-remove aria-label="移除截图">移除</button>
+          </div>
+          <textarea class="amz-help-input" data-help-input rows="2" maxlength="300" placeholder="输入问题，或直接 Ctrl+V 粘贴截图（每次 1 张）…"></textarea>
+          <input type="file" accept="image/png,image/jpeg,image/webp" data-help-file hidden />
           <div class="amz-help-composer-foot">
-            <span class="ads-subtle amz-help-counter" data-help-counter>0 / 300</span>
+            <div class="amz-help-composer-left">
+              <button type="button" class="ads-button amz-help-attach-btn" data-help-attach title="选择本地截图（支持 PNG/JPG/WebP，也可直接在输入框 Ctrl+V 粘贴）">📎 传截图</button>
+              <span class="ads-subtle amz-help-counter" data-help-counter>0 / 300</span>
+            </div>
             <button type="submit" class="ads-button ads-primary amz-help-send" data-help-send>发送提问</button>
           </div>
         </form>
@@ -222,6 +387,72 @@ export function mountHelpAssistant({ call, getContext }) {
     return `当前带入：${parts.join(' · ') || '工作台'}`;
   }
 
+  function clearPendingImage() {
+    pendingImage = null;
+    const preview = el('img-preview');
+    if (preview) preview.hidden = true;
+    const thumb = el('img-thumb');
+    if (thumb) thumb.removeAttribute('src');
+    const info = el('img-info');
+    if (info) info.textContent = '';
+    const fileInput = el('file');
+    if (fileInput) fileInput.value = '';
+  }
+
+  function renderPendingImage() {
+    const preview = el('img-preview');
+    if (!preview) return;
+    if (!pendingImage) {
+      preview.hidden = true;
+      return;
+    }
+    const thumb = el('img-thumb');
+    if (thumb) thumb.src = pendingImage.previewUrl;
+    const info = el('img-info');
+    if (info) {
+      const imgLimit = statusData?.userImageDailyLimit ?? 10;
+      const imgUsed = statusData?.userImageUsedToday ?? 0;
+      const imgRem = Math.max(0, imgLimit - imgUsed);
+      const quotaHint = statusData ? ` · 今日附图剩余 ${imgRem}/${imgLimit} 次` : '';
+      info.textContent = `已附截图（${pendingImage.width}×${pendingImage.height} · ${fmtKb(pendingImage.bytes)}${quotaHint}）`;
+    }
+    preview.hidden = false;
+  }
+
+  async function handleImageFile(file) {
+    if (!file || disposed || asking || processingImage) return;
+    if (statusData && statusData.imageEnabled === false) {
+      el('err').hidden = false;
+      el('err').textContent = formatHelpError({ code: 'HELP_IMAGE_DISABLED' });
+      return;
+    }
+    el('err').hidden = true;
+    processingImage = true;
+    const attachBtn = el('attach');
+    if (attachBtn) {
+      attachBtn.disabled = true;
+      attachBtn.textContent = '压缩中…';
+    }
+    try {
+      const maxBytes = statusData?.imageMaxBytes ? Math.min(TARGET_COMPRESSED_BYTES, statusData.imageMaxBytes - 16384) : TARGET_COMPRESSED_BYTES;
+      pendingImage = await prepareImageAttachment(file, maxBytes);
+      if (disposed) return;
+      renderPendingImage();
+      el('input')?.focus();
+    } catch (e) {
+      if (disposed) return;
+      clearPendingImage();
+      el('err').hidden = false;
+      el('err').textContent = formatHelpError(e);
+    } finally {
+      processingImage = false;
+      if (!disposed && attachBtn) {
+        attachBtn.disabled = asking || statusData?.imageEnabled === false;
+        attachBtn.textContent = '📎 传截图';
+      }
+    }
+  }
+
   function renderQuickPrompts() {
     const ctx = effectiveCtx();
     const list = QUICK_PROMPTS_BY_TAB[ctx.tab] || QUICK_PROMPTS_BY_TAB.default;
@@ -239,9 +470,22 @@ export function mountHelpAssistant({ call, getContext }) {
 
   function renderQuota() {
     const pill = el('quota-pill');
+    const sub = el('drawer-sub');
+    const attachBtn = el('attach');
     if (!statusData) {
       pill.textContent = '只读助教';
       return;
+    }
+    if (sub) {
+      const modelLbl = formatModelLabel(statusData.activeModel);
+      sub.textContent = modelLbl
+        ? `用当前实盘数据大白话举例 · 只读答疑 · 模型：${modelLbl}`
+        : '用当前实盘数据大白话举例 · 只读答疑，绝不改设置';
+    }
+    if (attachBtn) {
+      const imgOff = statusData.imageEnabled === false;
+      attachBtn.hidden = imgOff;
+      attachBtn.disabled = asking || processingImage || imgOff;
     }
     if (!statusData.enabled) {
       pill.textContent = 'AI 暂未开启';
@@ -249,10 +493,16 @@ export function mountHelpAssistant({ call, getContext }) {
       return;
     }
     const rem = Math.max(0, (statusData.userDailyLimit ?? 30) - (statusData.userUsedToday ?? 0));
+    const imgLimit = statusData.userImageDailyLimit ?? 10;
+    const imgRem = Math.max(0, imgLimit - (statusData.userImageUsedToday ?? 0));
     pill.textContent = `今日剩余 ${rem}/${statusData.userDailyLimit ?? 30} 次`;
+    pill.title = statusData.imageEnabled !== false
+      ? `文字与总提问剩余 ${rem}/${statusData.userDailyLimit ?? 30} 次；截图提问剩余 ${imgRem}/${imgLimit} 次`
+      : `今日提问剩余 ${rem}/${statusData.userDailyLimit ?? 30} 次`;
     pill.className = `amz-help-quota-pill${rem <= 3 ? ' is-warn' : ''}`;
     const logsTabBtn = host.querySelector('[data-help-tab="logs"]');
     if (logsTabBtn) logsTabBtn.hidden = !statusData.canManage;
+    if (pendingImage) renderPendingImage();
   }
 
   function renderMessages() {
@@ -271,13 +521,42 @@ export function mountHelpAssistant({ call, getContext }) {
       const bubble = document.createElement('div');
       bubble.className = 'amz-help-bubble';
       if (m.loading) {
-        bubble.textContent = '正在结合当前页实盘数据计算并组织解答…';
+        bubble.textContent = m.hasImage
+          ? '正在结合截图与当前页实盘数据分析并组织解答…'
+          : '正在结合当前页实盘数据计算并组织解答…';
       } else if (m.role === 'assistant') {
         renderSafeMarkdown(bubble, m.content);
       } else {
-        bubble.textContent = m.content;
+        if (m.imagePreviewUrl) {
+          const imgEl = document.createElement('img');
+          imgEl.className = 'amz-help-bubble-img';
+          imgEl.src = m.imagePreviewUrl;
+          imgEl.alt = '已发送的截图';
+          bubble.appendChild(imgEl);
+        }
+        const txtDiv = document.createElement('div');
+        txtDiv.textContent = m.content;
+        bubble.appendChild(txtDiv);
       }
       item.appendChild(bubble);
+
+      if (m.role === 'assistant' && !m.loading && m.model) {
+        const foot = document.createElement('div');
+        foot.className = 'amz-help-msg-foot';
+        const chip = document.createElement('span');
+        chip.className = 'amz-help-model-chip';
+        chip.dataset.helpModelTag = m.model;
+        chip.title = `模型标识：${m.model}`;
+        chip.textContent = `模型：${formatModelLabel(m.model)}`;
+        foot.appendChild(chip);
+        if (Number.isFinite(Number(m.latencyMs)) && Number(m.latencyMs) > 0) {
+          const lat = document.createElement('span');
+          lat.className = 'amz-help-latency';
+          lat.textContent = `${(Number(m.latencyMs) / 1000).toFixed(1)}s`;
+          foot.appendChild(lat);
+        }
+        item.appendChild(foot);
+      }
       listEl.appendChild(item);
     }
     const sc = el('chat');
@@ -420,7 +699,11 @@ export function mountHelpAssistant({ call, getContext }) {
         item.className = 'amz-help-log-card';
         const top = document.createElement('div');
         top.className = 'amz-help-log-meta';
-        top.textContent = `${fmtShortTime(row.createdAt)} · ${row.countryCode} · ${row.tab}${row.status !== 'ok' ? ` · 失败(${row.errorCode || 'ERR'})` : ''}`;
+        const metaParts = [fmtShortTime(row.createdAt), row.countryCode, row.tab];
+        if (row.model) metaParts.push(`模型：${formatModelLabel(row.model)}`);
+        if (row.hasImage) metaParts.push('含截图');
+        if (row.status !== 'ok') metaParts.push(`失败(${row.errorCode || 'ERR'})`);
+        top.textContent = metaParts.join(' · ');
         const qEl = document.createElement('div');
         qEl.className = 'amz-help-log-q';
         qEl.textContent = `问：${row.question}`;
@@ -453,6 +736,7 @@ export function mountHelpAssistant({ call, getContext }) {
     const scopeKey = `${ctx.storeId || ''}|${ctx.countryCode || 'US'}`;
     if (lastScopeKey && scopeKey !== lastScopeKey) {
       messages = [];
+      clearPendingImage();
       overrideCtx = null;
       statusData = null;
       logsData = null;
@@ -483,8 +767,10 @@ export function mountHelpAssistant({ call, getContext }) {
   }
 
   async function submitQuestion(rawText) {
-    const question = String(rawText ?? el('input').value ?? '').trim();
-    if (!question || asking || disposed) return;
+    const isDirectQuick = rawText !== undefined && rawText !== null;
+    const rawInput = String(isDirectQuick ? rawText : (el('input').value ?? '')).trim();
+    const attached = isDirectQuick ? null : pendingImage;
+    if ((!rawInput && !attached) || asking || processingImage || disposed) return;
     const ctx = effectiveCtx();
     if (!ctx.storeId) {
       el('err').hidden = false;
@@ -492,18 +778,27 @@ export function mountHelpAssistant({ call, getContext }) {
       return;
     }
     el('err').hidden = true;
+    const displayQuestion = rawInput || DEFAULT_IMAGE_ONLY_LABEL;
     const historyPayload = messages
       .filter(m => !m.loading && (m.role === 'user' || m.role === 'assistant'))
       .slice(-8)
       .map(m => ({ role: m.role, content: m.content.slice(0, 600) }));
 
-    messages.push({ role: 'user', content: question });
-    const loadingMsg = { role: 'assistant', content: '', loading: true };
+    messages.push({
+      role: 'user',
+      content: displayQuestion,
+      imagePreviewUrl: attached?.previewUrl || null,
+    });
+    const loadingMsg = { role: 'assistant', content: '', loading: true, hasImage: Boolean(attached) };
     messages.push(loadingMsg);
-    el('input').value = '';
-    el('counter').textContent = '0 / 300';
+    if (!isDirectQuick) {
+      el('input').value = '';
+      el('counter').textContent = '0 / 300';
+      clearPendingImage();
+    }
     asking = true;
     el('send').disabled = true;
+    if (el('attach')) el('attach').disabled = true;
     renderMessages();
 
     try {
@@ -511,19 +806,31 @@ export function mountHelpAssistant({ call, getContext }) {
         storeId: ctx.storeId,
         countryCode: ctx.countryCode || 'US',
         tab: ctx.tab || 'overview',
-        question,
+        question: rawInput,
         history: historyPayload,
       };
+      if (attached) {
+        payload.image = {
+          mimeType: attached.mimeType,
+          dataBase64: attached.dataBase64,
+        };
+      }
       if (ctx.kbId) payload.kbId = ctx.kbId;
       if (ctx.campaignId) payload.campaignId = String(ctx.campaignId);
       if (ctx.proposalId) payload.proposalId = ctx.proposalId;
       if (ctx.termNorm) payload.termNorm = ctx.termNorm;
 
-      const res = await call('/ads-auth/help/ask', { method: 'POST', body: payload, timeoutMs: 30000 });
+      const res = await call('/ads-auth/help/ask', {
+        method: 'POST',
+        body: payload,
+        timeoutMs: attached ? 65000 : 40000,
+      });
       if (disposed) return;
       loadingMsg.loading = false;
       loadingMsg.content = res.answer || '（未返回内容）';
       loadingMsg.contextLabel = res.contextLabel || '';
+      loadingMsg.model = res.model || '';
+      loadingMsg.latencyMs = res.latencyMs ?? null;
       if (res.quota) {
         statusData = { ...(statusData || {}), enabled: true, ...res.quota };
         renderQuota();
@@ -535,8 +842,14 @@ export function mountHelpAssistant({ call, getContext }) {
       messages = messages.filter(m => m !== loadingMsg);
       messages.pop();
       renderMessages();
-      el('input').value = question;
-      el('counter').textContent = `${question.length} / 300`;
+      if (!isDirectQuick) {
+        el('input').value = rawInput;
+        el('counter').textContent = `${rawInput.length} / 300`;
+        if (attached) {
+          pendingImage = attached;
+          renderPendingImage();
+        }
+      }
       el('err').hidden = false;
       el('err').textContent = formatHelpError(e);
       if (e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.code === 23 || e?.code === 'HELP_AI_TIMEOUT') {
@@ -544,16 +857,61 @@ export function mountHelpAssistant({ call, getContext }) {
       }
     } finally {
       asking = false;
-      if (!disposed) el('send').disabled = false;
+      if (!disposed) {
+        el('send').disabled = false;
+        if (el('attach')) el('attach').disabled = processingImage || statusData?.imageEnabled === false;
+      }
     }
   }
 
   el('fab').addEventListener('click', () => setOpen(!open));
   el('close').addEventListener('click', () => setOpen(false));
   el('backdrop').addEventListener('click', () => setOpen(false));
-  el('clear').addEventListener('click', () => { messages = []; el('err').hidden = true; renderMessages(); });
+  el('clear').addEventListener('click', () => {
+    messages = [];
+    clearPendingImage();
+    el('err').hidden = true;
+    renderMessages();
+  });
   el('clear-override').addEventListener('click', () => { overrideCtx = null; refreshContext(); });
   el('logs-reload').addEventListener('click', () => loadLogs());
+  el('attach').addEventListener('click', () => el('file')?.click());
+  el('img-remove').addEventListener('click', () => { clearPendingImage(); el('err').hidden = true; });
+  el('file').addEventListener('change', e => {
+    const file = e.target?.files?.[0] || null;
+    if (file) handleImageFile(file);
+  });
+  el('input').addEventListener('paste', e => {
+    const items = e.clipboardData?.items;
+    if (!items || !items.length) return;
+    for (const item of items) {
+      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) {
+          e.preventDefault();
+          handleImageFile(f);
+          return;
+        }
+      }
+    }
+  });
+  const formEl = el('form');
+  formEl.addEventListener('dragover', e => {
+    if (e.dataTransfer?.types && [...e.dataTransfer.types].includes('Files')) {
+      e.preventDefault();
+      formEl.classList.add('is-dragover');
+    }
+  });
+  formEl.addEventListener('dragleave', () => formEl.classList.remove('is-dragover'));
+  formEl.addEventListener('drop', e => {
+    formEl.classList.remove('is-dragover');
+    const file = e.dataTransfer?.files?.[0] || null;
+    if (file && file.type && file.type.startsWith('image/')) {
+      e.preventDefault();
+      handleImageFile(file);
+    }
+  });
+
   for (const btn of host.querySelectorAll('[data-help-tab]')) {
     btn.addEventListener('click', () => setDrawerTab(btn.dataset.helpTab));
   }
@@ -570,7 +928,7 @@ export function mountHelpAssistant({ call, getContext }) {
       submitQuestion();
     }
   });
-  el('form').addEventListener('submit', e => {
+  formEl.addEventListener('submit', e => {
     e.preventDefault();
     submitQuestion();
   });
@@ -602,6 +960,8 @@ export function mountHelpAssistant({ call, getContext }) {
     refreshContext,
     destroy() {
       disposed = true;
+      messages = [];
+      clearPendingImage();
       closeHelpPopover();
       document.removeEventListener('keydown', onKeyDown);
       host.remove();

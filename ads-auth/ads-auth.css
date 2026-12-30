@@ -3458,3 +3458,98 @@
     font-size: 12.5px;
   }
 }
+
+/* Req #014: Help Assistant screenshot attachment preview & model label chip */
+.amz-help-msg-foot {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--amz-faint, #8b9390);
+}
+.amz-help-model-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--amz-panel-2, #f7f8f6);
+  border: 1px solid var(--amz-line, #e0e3de);
+  color: var(--amz-sub, #56605c);
+  font-family: var(--amz-mono, monospace);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.amz-help-latency {
+  font-family: var(--amz-mono, monospace);
+  font-size: 10.5px;
+  color: var(--amz-faint, #8b9390);
+}
+.amz-help-bubble-img {
+  display: block;
+  max-width: 100%;
+  max-height: 160px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  object-fit: contain;
+  background: #ffffff;
+}
+.amz-help-composer.is-dragover {
+  background: var(--amz-brand-soft, #e2ebe9);
+  outline: 2px dashed var(--amz-brand, #173a39);
+  outline-offset: -4px;
+}
+.amz-help-img-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--amz-line, #e0e3de);
+  background: var(--amz-panel-2, #f7f8f6);
+}
+.amz-help-img-preview[hidden] {
+  display: none !important;
+}
+.amz-help-img-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: #ffffff;
+  flex-shrink: 0;
+}
+.amz-help-img-meta {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.amz-help-img-info {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #17201e);
+  word-break: break-word;
+}
+.amz-help-img-note {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--amz-sub, #56605c);
+}
+.amz-help-img-remove {
+  flex-shrink: 0;
+  color: var(--amz-attn, #d63d6c);
+}
+.amz-help-composer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.amz-help-attach-btn {
+  padding: 4px 9px !important;
+  font-size: 12px !important;
+}
