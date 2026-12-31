@@ -1,6 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261217-p23-s6b';
-import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req020-tier';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req021-dyn';
 
 const CAND_TYPE_LABEL = {
   exact_term: '具体词',

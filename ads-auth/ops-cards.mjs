@@ -1,6 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261216-eu-s1';
-import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req020-tier';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req021-dyn';
 
 const STANDARD_PLACEMENTS = ['PLACEMENT_TOP', 'PLACEMENT_REST_OF_SEARCH', 'PLACEMENT_PRODUCT_PAGE'];
 const PLACEMENT_LABEL = {

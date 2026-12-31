@@ -1,11 +1,11 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
-import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261231-req020-tier';
+import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261231-req021-dyn';
 import {
   THRESHOLD_GLOSSARY_MAP,
   createHelpTipButton,
   evaluateThresholdWarnings,
-} from './help-glossary.mjs?v=20261231-req020-tier';
+} from './help-glossary.mjs?v=20261231-req021-dyn';
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
@@ -182,6 +182,13 @@ function formatKbError(err) {
     LEARNING_SNAPSHOT_ALREADY_ADOPTED: '该快照已被采纳过，如需再次调整请先重新体检。',
     LEARNING_SNAPSHOT_ROLLED_BACK: '该体检快照已被撤销，禁止重复采纳，请重新点击「重新体检」。',
     LEARNING_SNAPSHOT_CUTOFF_MISMATCH: '三档高流量分界线与本次体检快照不一致，请重新体检后再采纳。',
+    LEARNING_SNAPSHOT_SOURCE_CHANGED: d?.message || '体检后搜索词数据、产品档案或配置已更新，请先点击「重新体检（0 费）」后再操作。',
+    AI_MINE_REQUIRES_SINGLE_ASIN_KB: d?.message || '仅单 ASIN 产品知识库支持按需调用「AI 深挖必否词根」（多品库为只读参考）。',
+    AI_ROOT_MINING_UNAVAILABLE: d?.message || '当前环境暂未启用 AI 大模型服务（或处于密钥冷却期），请先使用 0 费规则体检。',
+    AI_ROOT_MINING_IN_PROGRESS: d?.message || '该产品正在执行 AI 深挖必否词根，请稍候片刻再试。',
+    AI_ROOT_MINING_COOLDOWN: d?.message || `AI 深挖冷却中，请约 ${Math.max(1, Math.ceil((d?.retryAfterSec || 60) / 60))} 分钟后再试。`,
+    AI_ROOT_MINING_DAILY_LIMIT: d?.message || `该产品今日 AI 深挖次数已达上限（${d?.dailyLimit ?? 5} 次/天），请明日再试。`,
+    AI_ROOT_MINING_FAILED: d?.message || 'AI 深挖请求超时或返回异常，本次未写入候选词根，可稍后重试或继续使用 0 费体检规则。',
     TRAFFIC_DATA_UNAVAILABLE: '当前单品西柚词流量数据已过期、截断或不完整，运行时将自动回退通用具体词门槛。',
     TRAFFIC_TIER_MUST_USE_ADOPT_FLOW: '请刷新页面后重新保存词流量三档门槛。',
     TRAFFIC_TIER_RISK_CONFIRM_REQUIRED: d?.message || '当前三档门槛存在历史出单词误杀风险或样本不足，请在弹窗核对明细后确认是否继续保存。',
@@ -265,6 +272,8 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
   const blocklistSyncOpSeqByKey = new Map(); // dKey -> monotonic op seq (R4 P2-06)
   const activeBlocklistAddByKey = new Map(); // dKey -> active myOpSeq (R4 P2-06)
   const kbKeywordListsQueue = new Map(); // kbId -> serialized promise tail (R4 P2-06)
+  const activeQuickAllowlistOpsByKb = new Map(); // R1-P1-09: per-KB quick-allowlist lock so KB A in-flight never blocks KB B
+  const hasActiveQuickAllowlistFor = kbId => Boolean(kbId && (activeQuickAllowlistOpsByKb.get(kbId) || 0) > 0);
   const confirmedSettingsByKb = new Map(); // `${storeId}\0${cc}\0${kbId}` -> monotonic confirmed { settingsVersion, blocklistKeywords, manualCoreKeywords, allowlistKeywords } (R4 P2-06)
   const listDraftRev = { manualCore: 0, allowlist: 0, blocklist: 0 }; // per-field monotonic edit rev (R9-P2-02)
   const listDirtyByField = { manualCore: false, allowlist: false, blocklist: false }; // tracks user edits including intentional clears (R9-P2-02)
@@ -5050,7 +5059,9 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     el('allowlist').value = (settingsData.allowlistKeywords || []).join('\n');
     el('blocklist').value = (settingsData.blocklistKeywords || []).join('\n');
     if (el('thresholds-save')) el('thresholds-save').disabled = false;
-    if (el('lists-save')) el('lists-save').disabled = false;
+    const quickAllowBusy = hasActiveQuickAllowlistFor(selectedId);
+    if (el('lists-save')) el('lists-save').disabled = quickAllowBusy;
+    if (el('allowlist')) el('allowlist').readOnly = quickAllowBusy;
     for (const inp of tbody.querySelectorAll('[data-kb-threshold-input]')) {
       inp.addEventListener('input', () => renderKbThresholdWarnings());
       inp.addEventListener('change', () => renderKbThresholdWarnings());
@@ -5219,21 +5230,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (clearManual) listDirtyByField.manualCore = false;
     if (clearAllow) listDirtyByField.allowlist = false;
     if (clearBlock) listDirtyByField.blocklist = false;
-    // R9-P2-02: Protect per-field unsaved edits (including intentional clear-to-empty matching old server "")
-    // across BOTH `GET /settings` refreshes AND `POST /keyword-lists` responses!
-    const keepManual = clearListDraftFields
-      ? !clearManual
-      : (!clearManual && (listDirtyByField.manualCore || Boolean(prevSettings && prevManualDraft !== (prevSettings.manualCoreKeywords || []).join('\n'))));
-    const keepAllow = clearListDraftFields
-      ? !clearAllow
-      : (!clearAllow && (listDirtyByField.allowlist || Boolean(prevSettings && prevAllowDraft !== (prevSettings.allowlistKeywords || []).join('\n'))));
+    // R1-P1-09: NEVER treat unloaded empty DOM inputs (!prevSettings && !listDirtyByField.*) as user drafts!
+    const keepManual = !clearManual
+      && (listDirtyByField.manualCore || Boolean(prevSettings && prevManualDraft !== (prevSettings.manualCoreKeywords || []).join('\n')));
+    const keepAllow = !clearAllow
+      && (listDirtyByField.allowlist || Boolean(prevSettings && prevAllowDraft !== (prevSettings.allowlistKeywords || []).join('\n')));
 
     let mergedBlockDraft = null;
-    if (clearListDraftFields && !clearBlock) {
+    const hasBlockDraft = !clearBlock
+      && (listDirtyByField.blocklist || Boolean(prevSettings && prevBlockDraft !== (prevSettings.blocklistKeywords || []).join('\n')));
+    if (hasBlockDraft && addedRoots.length === 0 && removedRoots.length === 0) {
       mergedBlockDraft = prevBlockDraft;
-    } else if (!clearBlock && listDirtyByField.blocklist && addedRoots.length === 0 && removedRoots.length === 0) {
-      mergedBlockDraft = prevBlockDraft;
-    } else if (!clearBlock && (listDirtyByField.blocklist || (prevSettings && prevBlockDraft !== (prevSettings.blocklistKeywords || []).join('\n')))) {
+    } else if (hasBlockDraft) {
       const parseLines = v => String(v || '').split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
       const oldServerSet = new Set((prevSettings?.blocklistKeywords || []).map(s => s.toLowerCase()));
       const draftLines = parseLines(prevBlockDraft);
@@ -5280,6 +5288,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       if (inp) inp.value = val;
     }
     syncStaleMarginsIfNeeded();
+    negLearningCard?.syncContext?.();
     return true;
   }
 
@@ -5350,7 +5359,10 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
     if (el('thresholds-tbody')) el('thresholds-tbody').replaceChildren();
     if (el('manual-core')) el('manual-core').value = '';
-    if (el('allowlist')) el('allowlist').value = '';
+    if (el('allowlist')) {
+      el('allowlist').value = '';
+      el('allowlist').readOnly = false;
+    }
     if (el('blocklist')) el('blocklist').value = '';
     if (el('thresholds-save')) el('thresholds-save').disabled = true;
     if (el('lists-save')) el('lists-save').disabled = true;
@@ -5364,9 +5376,139 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     getStoreId,
     getCountryCode: () => countryCode,
     getKbId: () => (detailReadyKbId && detailReadyKbId === selectedId ? selectedId : null),
+    getCurrentOwnAsins: () => (detailReadyKbId && detailReadyKbId === selectedId ? (kbs.find(x => x.id === selectedId)?.ownAsins || []) : []),
     getSettingsVersion: () => (detailReadyKbId && detailReadyKbId === selectedId && settingsData && settingsData._kbId === selectedId ? settingsData.settingsVersion : null),
     hasUnsavedSettingsDraft,
     formatError: formatKbError,
+    onAskHelp,
+    getHelpContext: () => buildKbLiveHelpCtx(),
+    // P1-07 & R1-P1-09 & R1-P1-10: Race-safe quick-add to allowlist serialized via enqueueKbKeywordListsOp;
+    // validates live single-ASIN scope & snapshot ASIN parity, locks allowlist readOnly + lists-save while in flight,
+    // tracks allowlist draft revision to never clobber in-flight edits, and never wipes fields on A->B->A switch!
+    onAddAllowlistTerm(rawTerm, { expectedSnapshotAsins = null } = {}) {
+      const term = String(rawTerm || '').trim().toLowerCase();
+      const storeId = getStoreId();
+      const kbIdSnap = detailReadyKbId && detailReadyKbId === selectedId ? selectedId : null;
+      const ccSnap = countryCode;
+      const epochSnap = contextEpoch;
+      if (!term || !storeId || !kbIdSnap) {
+        return Promise.resolve({ ok: false, message: '知识库上下文未就绪，请刷新后重试。' });
+      }
+      const liveKbObj = kbs.find(x => x.id === kbIdSnap) || null;
+      const liveOwnAsins = [...new Set((liveKbObj?.ownAsins || []).map(a => String(a || '').trim().toUpperCase()).filter(Boolean))].sort();
+      if (liveOwnAsins.length !== 1) {
+        return Promise.resolve({
+          ok: false,
+          message: '当前为多 ASIN 知识库，仅单 ASIN 知识库支持快捷加入放行名单。',
+        });
+      }
+      if (Array.isArray(expectedSnapshotAsins) && expectedSnapshotAsins.length > 0) {
+        const expSorted = [...new Set(expectedSnapshotAsins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean))].sort();
+        if (expSorted.length !== 1 || expSorted[0] !== liveOwnAsins[0]) {
+          return Promise.resolve({
+            ok: false,
+            message: '产品自家 ASIN 成员已变更，请先点击「重新体检（0 费）」对齐最新快照后再操作。',
+          });
+        }
+      }
+      const isAllowlistDirtyNow = () => {
+        if (listDirtyByField.allowlist) return true;
+        if (settingsData && settingsData._kbId === kbIdSnap && el('allowlist')) {
+          return el('allowlist').value !== (settingsData.allowlistKeywords || []).join('\n');
+        }
+        return false;
+      };
+      if (isAllowlistDirtyNow()) {
+        return Promise.resolve({
+          ok: false,
+          blockedByDraft: true,
+          message: '检测到下方「关联词放行名单」有未保存修改，请先点击下方「保存三份名单并重算」后再使用快捷加入。',
+        });
+      }
+      const allowRevAtStart = listDraftRev.allowlist;
+      activeQuickAllowlistOpsByKb.set(kbIdSnap, (activeQuickAllowlistOpsByKb.get(kbIdSnap) || 0) + 1);
+      if (el('lists-save')) el('lists-save').disabled = true;
+      if (el('allowlist')) el('allowlist').readOnly = true;
+      return enqueueKbKeywordListsOp(kbIdSnap, async () => {
+        try {
+          if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) {
+            return { ok: false, message: '页面已切换，已取消快捷加入放行名单。' };
+          }
+          if (isAllowlistDirtyNow() || listDraftRev.allowlist !== allowRevAtStart) {
+            return {
+              ok: false,
+              blockedByDraft: true,
+              message: '检测到下方「关联词放行名单」刚刚有未保存修改，已取消快捷加入以防覆盖草稿；请先保存下方名单。',
+            };
+          }
+          const kbKey = getConfirmedKbSettingsKey(storeId, ccSnap, kbIdSnap);
+          const confirmed = kbKey ? confirmedSettingsByKb.get(kbKey) : null;
+          const liveVer = (settingsData && settingsData._kbId === kbIdSnap && Number.isInteger(settingsData.settingsVersion))
+            ? settingsData.settingsVersion
+            : 0;
+          const confVer = Number.isInteger(confirmed?.settingsVersion) ? confirmed.settingsVersion : 0;
+          const sv = Math.max(liveVer, confVer) || null;
+          if (!sv) {
+            return { ok: false, message: '知识库配置版本尚未加载完成，请稍候再试。' };
+          }
+          const currentAllow = (confVer >= liveVer && Array.isArray(confirmed?.allowlistKeywords))
+            ? confirmed.allowlistKeywords
+            : ((settingsData && settingsData._kbId === kbIdSnap && Array.isArray(settingsData.allowlistKeywords))
+              ? settingsData.allowlistKeywords
+              : []);
+          const existingNorm = new Set(currentAllow.map(x => String(x || '').trim().toLowerCase()).filter(Boolean));
+          if (existingNorm.has(term)) {
+            return { ok: true, alreadyExists: true, settingsVersion: sv };
+          }
+          const mergedAllow = [...currentAllow, term];
+          const saveRes = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/keyword-lists`, {
+            method: 'POST',
+            body: {
+              storeId,
+              countryCode: ccSnap,
+              allowlistKeywords: mergedAllow,
+              settingsVersion: sv,
+            },
+          });
+          if (disposed) return { ok: false };
+          if (getStoreId() === storeId && ccSnap === countryCode && saveRes?.settings) {
+            recordConfirmedKbSettings(storeId, ccSnap, kbIdSnap, saveRes.settings);
+            if (selectedId === kbIdSnap) {
+              if (epochSnap === contextEpoch && settingsData && settingsData._kbId === kbIdSnap) {
+                const allowUneditedDuringOp = listDraftRev.allowlist === allowRevAtStart && !listDirtyByField.allowlist;
+                applySettingsSafely(saveRes.settings, kbIdSnap, ccSnap, {
+                  fromMutation: true,
+                  preserveDrafts: true,
+                  clearListDraftFields: { manualCore: false, allowlist: allowUneditedDuringOp, blocklist: false },
+                });
+              } else {
+                // R1-P1-09 Repro B: Returned via A->B->A before GET /settings finished; apply cleanly preserving ONLY real dirty fields!
+                applySettingsSafely(saveRes.settings, kbIdSnap, ccSnap, {
+                  fromMutation: true,
+                  preserveDrafts: listDirtyByField.manualCore || listDirtyByField.allowlist || listDirtyByField.blocklist,
+                });
+              }
+            }
+          }
+          return {
+            ok: true,
+            alreadyExists: false,
+            settingsVersion: saveRes?.settings?.settingsVersion ?? sv + 1,
+            allowlistKeywords: saveRes?.settings?.allowlistKeywords ?? mergedAllow,
+          };
+        } finally {
+          const nextCnt = Math.max(0, (activeQuickAllowlistOpsByKb.get(kbIdSnap) || 0) - 1);
+          if (nextCnt === 0) activeQuickAllowlistOpsByKb.delete(kbIdSnap);
+          else activeQuickAllowlistOpsByKb.set(kbIdSnap, nextCnt);
+          if (!disposed && selectedId === kbIdSnap && countryCode === ccSnap && !hasActiveQuickAllowlistFor(kbIdSnap)) {
+            if (el('allowlist')) el('allowlist').readOnly = false;
+            if (settingsData && settingsData._kbId === kbIdSnap && el('lists-save')) {
+              el('lists-save').disabled = false;
+            }
+          }
+        }
+      });
+    },
     onAdopted(res) {
       if (res?.settings) {
         applySettingsSafely(res.settings, selectedId, countryCode, {
@@ -7028,7 +7170,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       Number.isInteger(confirmedSettingsByKb.get(kbKey)?.settingsVersion) ? confirmedSettingsByKb.get(kbKey).settingsVersion : 0,
     );
     if (!storeId || !kbIdSnap || !initialVer) return;
-    if (el('lists-save').disabled) return;
+    if (el('lists-save').disabled || hasActiveQuickAllowlistFor(kbIdSnap)) return;
     el('lists-save').disabled = true;
     el('settings-error').hidden = true;
     el('lists-status').textContent = '正在保存三份名单并重算…';
@@ -7038,13 +7180,18 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const clickedManualCore = el('manual-core').value;
     const clickedAllowlist = el('allowlist').value;
     const clickedBlocklist = el('blocklist').value;
+    const clickedServerAllowlist = [
+      ...(settingsData && settingsData._kbId === kbIdSnap && Array.isArray(settingsData.allowlistKeywords)
+        ? settingsData.allowlistKeywords
+        : (confirmedSettingsByKb.get(kbKey)?.allowlistKeywords || [])),
+    ];
     const clickedServerBlocklist = [
       ...(settingsData && settingsData._kbId === kbIdSnap && Array.isArray(settingsData.blocklistKeywords)
         ? settingsData.blocklistKeywords
         : (confirmedSettingsByKb.get(kbKey)?.blocklistKeywords || [])),
     ];
     // R4-P2-06 & R9-P2-02 & R11-P1-01: Share per-KB serialization queue, monotonically persist confirmed settingsVersion,
-    // send frozen click-time content (merging only intervening confirmed sync-bar additions), and preserve post-click edits!
+    // send frozen click-time content (merging only intervening confirmed sync-bar / quick-allowlist additions), and preserve post-click edits!
     void enqueueKbKeywordListsOp(kbIdSnap, async () => {
       try {
         if (disposed || epochSnap !== contextEpoch || getStoreId() !== storeId || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
@@ -7054,6 +7201,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           Number.isInteger(confirmedNow?.settingsVersion) ? confirmedNow.settingsVersion : 0,
         );
         if (!liveSv) return;
+        // Merge any allowlist terms newly committed by an intervening queued quick-allowlist add
+        const clickedAllowBaseSet = new Set(clickedServerAllowlist.map(s => String(s).trim().toLowerCase()).filter(Boolean));
+        const clickedAllowLines = String(clickedAllowlist || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const clickedAllowLineSet = new Set(clickedAllowLines.map(s => s.toLowerCase()));
+        const interveningAddedAllow = (confirmedNow?.allowlistKeywords || []).filter(k => {
+          const lk = String(k).trim().toLowerCase();
+          return lk && !clickedAllowBaseSet.has(lk) && !clickedAllowLineSet.has(lk);
+        });
+        const sentAllowlist = interveningAddedAllow.length > 0
+          ? [...clickedAllowLines, ...interveningAddedAllow].join('\n')
+          : clickedAllowlist;
         // Merge any blocklist roots newly committed by an intervening queued sync-bar add (e.g. `ipad`) onto frozen `clickedBlocklist`
         const clickedBaseSet = new Set(clickedServerBlocklist.map(s => String(s).trim().toLowerCase()).filter(Boolean));
         const clickedLines = String(clickedBlocklist || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -7071,7 +7229,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
             storeId,
             countryCode: ccSnap,
             manualCoreKeywords: clickedManualCore,
-            allowlistKeywords: clickedAllowlist,
+            allowlistKeywords: sentAllowlist,
             blocklistKeywords: sentBlocklist,
             settingsVersion: liveSv,
           },
@@ -7090,7 +7248,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         }
         const clearListDraftFields = {
           manualCore: listDraftRev.manualCore === clickedRevs.manualCore && el('manual-core').value === clickedManualCore,
-          allowlist: listDraftRev.allowlist === clickedRevs.allowlist && el('allowlist').value === clickedAllowlist,
+          allowlist: listDraftRev.allowlist === clickedRevs.allowlist && (el('allowlist').value === clickedAllowlist || el('allowlist').value === sentAllowlist),
           blocklist: listDraftRev.blocklist === clickedRevs.blocklist && (el('blocklist').value === clickedBlocklist || el('blocklist').value === sentBlocklist),
         };
         const hasInFlightDraftEdit = !(clearListDraftFields.manualCore && clearListDraftFields.allowlist && clearListDraftFields.blocklist);
@@ -7123,7 +7281,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
         }
       } finally {
         if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
-          el('lists-save').disabled = false;
+          el('lists-save').disabled = hasActiveQuickAllowlistFor(kbIdSnap);
         }
       }
     });

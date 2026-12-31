@@ -1,6 +1,6 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261221-p25-s8';
-import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req020-tier';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req021-dyn';
 
 const STATUS_META = {
   pending:        { label: '待处理', cls: 'pw-badge-muted' },

@@ -6,7 +6,7 @@
  * and rules and never persists screenshot binaries/base64.
  * Safe DOM rendering (ZERO innerHTML on user/LLM content).
  */
-import { HELP_GLOSSARY, closeHelpPopover } from './help-glossary.mjs?v=20261231-req020-tier';
+import { HELP_GLOSSARY, closeHelpPopover } from './help-glossary.mjs?v=20261231-req021-dyn';
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB raw input cap

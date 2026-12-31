@@ -460,7 +460,7 @@ export const HELP_GLOSSARY = [
     group: '知识库与否词',
     aliases: ['否词', '必否词根', '关联词放行', '持续出单不否', '低效转化率', '词流量三档', 'neg_exact_min_clicks', 'neg_blocklist_min_clicks', 'neg_protect_min_orders', 'neg_low_cvr_pct', 'neg_traffic_tier_enabled'],
     plain: '系统帮你挑出持续烧钱不出单（或转化极低）的搜索词建议否定，同时用三道保护防止误杀出单词和关联词。',
-    formula: '优先级：持续出单不否（≥ 门槛单数再贵也不否）> 关联词放行 & 兼容词（不否，交竞价降）> 必否词根（低点击门槛优先提否）> 具体词/词组常规门槛。',
+    formula: '优先级：持续出单不否（≥ 门槛单数再贵也不否）> 关联词放行（在否词管理高亮标「关联流量·慎否」提醒）& 兼容词 > 必否词根（低点击门槛优先提否）> 具体词/词组常规门槛。',
     pitfall: '单品「词流量三档门槛」可在知识库「判断阈值与三份名单」直接手动开关与调节（首版仅单 ASIN 知识库生效，多 ASIN 仅在否词管理列表展示西柚流量档位参考）；保存时后台自动做 5% 历史出单词误杀预检，超线或样本不足时弹窗提醒确认；活动混投多款产品时提交否词仍会强制二次确认。',
     whenToTune: '新品测词期可放宽点击门槛（或单库开「本产品关闭否词」）；明确不相关的硬件词根（如 macbook / ps5）直接加「必否词根」。',
     calcLive(ctx) {
@@ -470,6 +470,25 @@ export const HELP_GLOSSARY = [
       const p1 = th.neg_protect_min_orders;
       if (c1 == null && c2 == null && p1 == null) return null;
       return `当前生效：常规具体词 ${c1 ?? 20} 次点击进候选，必否词根 ${c2 ?? 3} 次点击即提醒，出单 ≥ ${p1 ?? 2} 单永久保护不否。`;
+    },
+  },
+  {
+    id: 'neg_learning',
+    title: '动态否词决策（五问体检）& 按需 AI 深挖词根',
+    group: '知识库与否词',
+    aliases: ['动态否词决策', '历史否词体检', '五问', '必否词根提炼', 'ai深挖', '否词效果', 'neg_learning'],
+    plain: '用 0 外部费用把当前产品的否词决策拆成 5 个问题回答：①什么时候该否 ②哪些关联/潜力词不能否 ③哪些无关词必须否 ④之前已确认生效的否词效果如何 ⑤提炼哪些必否词根沉淀到知识库。',
+    formula: '默认体检纯读本地广告报表、Listing 档案、人工说明与已确认否词记录（0 外部费用）；仅当单品运营手动点击「✨ AI 深挖必否词根」时，才按需调 1 次大模型（10 分钟冷却、5 次/天上限，结果默认不勾选）。',
+    pitfall: '效果评估只采信「工作台线上回读确认生效」和「带真实创建时间的后台手动否词」，并按广告组完整搜索词（含 ASIN 流量）做前后同等成熟天数对照；ASIN 自然单仅作整体辅助观察，绝不伪造广告组自然单。多 ASIN 知识库仅开放只读五问诊断。',
+    whenToTune: '定期点「重新体检（0 费）」查看新增必否词根与待观察词；看到高耗零转化关联词可点「+ 加入放行名单」做慎否提醒。',
+    calcLive(ctx) {
+      const th = ctx?.thresholds || {};
+      const disabled = Number(th.neg_disabled_for_product ?? 0) === 1;
+      if (disabled) return '当前产品已开启「关闭否词」，问题①暂不出待否提醒。';
+      const tierOn = Number(th.neg_traffic_tier_enabled ?? 0) === 1;
+      return tierOn
+        ? `当前启用三档动态门槛：高流量 ${th.neg_high_traffic_min_clicks ?? 30} 击 / 普通 ${th.neg_mid_traffic_min_clicks ?? 20} 击 / 长尾 ${th.neg_tail_traffic_min_clicks ?? 12} 击，必否词根 ${th.neg_blocklist_min_clicks ?? 3} 击优先。`
+        : `当前启用通用门槛 ${th.neg_exact_min_clicks ?? 20} 击，必否词根 ${th.neg_blocklist_min_clicks ?? 3} 击优先，出单 ≥ ${th.neg_protect_min_orders ?? 2} 单保护。`;
     },
   },
 ];

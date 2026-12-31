@@ -3,7 +3,7 @@ import {
   THRESHOLD_GLOSSARY_MAP,
   createHelpTipButton,
   evaluateThresholdWarnings,
-} from './help-glossary.mjs?v=20261231-req020-tier';
+} from './help-glossary.mjs?v=20261231-req021-dyn';
 
 function fmtDateTime(iso) {
   if (!iso) return '默认值（未修改）';

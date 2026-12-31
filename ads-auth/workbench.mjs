@@ -1,13 +1,13 @@
 import { mountSearchTermDashboard } from './search-terms.mjs?v=20261229-req013-016';
 import { mountAdsManage } from './ads-manage.mjs?v=20261229-req013-016';
 import { mountCampaignDetail } from './campaign-detail.mjs?v=20261230-req019-strat';
-import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261231-req020-tier';
-import { mountKbThresholds } from './kb-thresholds.mjs?v=20261231-req020-tier';
+import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261231-req021-dyn';
+import { mountKbThresholds } from './kb-thresholds.mjs?v=20261231-req021-dyn';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-req019-strat';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261231-req020-tier';
-import { mountOpsCards } from './ops-cards.mjs?v=20261231-req020-tier';
-import { mountKeywordPromote } from './keyword-promote.mjs?v=20261231-req020-tier';
-import { mountHelpAssistant } from './help-assistant.mjs?v=20261231-req020-tier';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261231-req021-dyn';
+import { mountOpsCards } from './ops-cards.mjs?v=20261231-req021-dyn';
+import { mountKeywordPromote } from './keyword-promote.mjs?v=20261231-req021-dyn';
+import { mountHelpAssistant } from './help-assistant.mjs?v=20261231-req021-dyn';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
 import { SITES } from './sites.mjs?v=20261216-eu-s1';
 
