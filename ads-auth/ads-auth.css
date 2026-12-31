@@ -4317,3 +4317,181 @@
     min-width: 0;
   }
 }
+
+/* ============================================================================
+   Req #020: Module-A-only Negative Learning Card, Manual 3-Tier Risk Modal &
+   Negative Manager Type-Column Traffic-Tier Badges (--amz-*)
+   ============================================================================ */
+#ads-workbench .kbnl-grid-single {
+  grid-template-columns: 1fr;
+}
+#ads-workbench .kb-tier-multi-badge {
+  display: inline-block;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--amz-panel-2, #f7f8f6);
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  color: var(--amz-sub, #56605c);
+  white-space: nowrap;
+}
+#ads-workbench .kb-tier-risk-banner {
+  padding: 11px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid var(--amz-line, #e0e3de);
+}
+#ads-workbench .kb-tier-risk-banner.is-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  border-color: rgba(154, 93, 18, 0.34);
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .kb-tier-risk-banner.is-danger {
+  background: var(--amz-attn-soft, #fbe7ee);
+  border-color: rgba(214, 61, 108, 0.38);
+  color: var(--amz-attn, #d63d6c);
+}
+#ads-workbench .kb-tier-risk-reasons {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+#ads-workbench .kb-tier-risk-reasons li {
+  margin: 3px 0;
+}
+#ads-workbench .kb-tier-risk-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  #ads-workbench .kb-tier-risk-metrics {
+    grid-template-columns: 1fr;
+  }
+}
+#ads-workbench .kb-tier-risk-metric {
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--amz-panel-2, #f7f8f6);
+}
+#ads-workbench .kb-tier-risk-mk {
+  font-size: 11.5px;
+}
+#ads-workbench .kb-tier-risk-mv {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--amz-ink, #1c2220);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+#ads-workbench .kb-tier-risk-sub {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--amz-ink, #1c2220);
+}
+#ads-workbench .kb-tier-risk-table-wrap {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--amz-line, #e0e3de);
+  border-radius: 8px;
+}
+#ads-workbench .kb-tier-risk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+#ads-workbench .kb-tier-risk-table th,
+#ads-workbench .kb-tier-risk-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--amz-line, #e0e3de);
+}
+#ads-workbench .kb-tier-risk-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+#ads-workbench .kb-tier-risk-confirm-btn {
+  background: var(--amz-money, #9a5d12);
+  border-color: var(--amz-money, #9a5d12);
+  color: #ffffff;
+  font-weight: 700;
+}
+#ads-workbench .kb-tier-risk-confirm-btn:hover {
+  filter: brightness(0.94);
+}
+#ads-workbench .nm-type-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+#ads-workbench .nm-type-main {
+  font-weight: 600;
+  color: var(--amz-ink, #1c2220);
+  line-height: 1.25;
+}
+#ads-workbench .nm-type-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+#ads-workbench .nm-tier-pill,
+#ads-workbench .nm-basis-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  max-width: 100%;
+}
+#ads-workbench .nm-tier-pill {
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+#ads-workbench .nm-tier-high {
+  background: var(--amz-attn-soft, #fbe7ee);
+  color: var(--amz-attn, #d63d6c);
+  border-color: rgba(214, 61, 108, 0.28);
+}
+#ads-workbench .nm-tier-mid {
+  background: var(--amz-brand-soft, #e2ebe9);
+  color: var(--amz-brand, #173a39);
+  border-color: rgba(23, 58, 57, 0.24);
+}
+#ads-workbench .nm-tier-tail {
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+  border-color: var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .nm-tier-unknown {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: rgba(154, 93, 18, 0.30);
+}
+#ads-workbench .nm-basis-pill {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+}
+#ads-workbench .nm-basis-tier {
+  background: var(--amz-ok-soft, #e5f3ec);
+  color: var(--amz-ok, #1b7f5a);
+  border-color: rgba(27, 127, 90, 0.28);
+}
+#ads-workbench .nm-basis-block {
+  background: var(--amz-attn-soft, #fbe7ee);
+  color: var(--amz-attn, #d63d6c);
+  border-color: rgba(214, 61, 108, 0.30);
+}
+#ads-workbench .nm-basis-fallback {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: rgba(154, 93, 18, 0.32);
+}

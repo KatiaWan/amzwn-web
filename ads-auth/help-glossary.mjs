@@ -461,7 +461,7 @@ export const HELP_GLOSSARY = [
     aliases: ['否词', '必否词根', '关联词放行', '持续出单不否', '低效转化率', '词流量三档', 'neg_exact_min_clicks', 'neg_blocklist_min_clicks', 'neg_protect_min_orders', 'neg_low_cvr_pct', 'neg_traffic_tier_enabled'],
     plain: '系统帮你挑出持续烧钱不出单（或转化极低）的搜索词建议否定，同时用三道保护防止误杀出单词和关联词。',
     formula: '优先级：持续出单不否（≥ 门槛单数再贵也不否）> 关联词放行 & 兼容词（不否，交竞价降）> 必否词根（低点击门槛优先提否）> 具体词/词组常规门槛。',
-    pitfall: '单品「词流量三档门槛」需先在历史否词体检卡通过 5% 误杀红线回测后才可采纳开启；活动混投多款产品时提交否词会强制二次确认受影响产品。',
+    pitfall: '单品「词流量三档门槛」可在知识库「判断阈值与三份名单」直接手动开关与调节（首版仅单 ASIN 知识库生效，多 ASIN 仅在否词管理列表展示西柚流量档位参考）；保存时后台自动做 5% 历史出单词误杀预检，超线或样本不足时弹窗提醒确认；活动混投多款产品时提交否词仍会强制二次确认。',
     whenToTune: '新品测词期可放宽点击门槛（或单库开「本产品关闭否词」）；明确不相关的硬件词根（如 macbook / ps5）直接加「必否词根」。',
     calcLive(ctx) {
       const th = ctx?.thresholds || {};
@@ -490,6 +490,10 @@ export const THRESHOLD_GLOSSARY_MAP = {
   neg_low_cvr_pct: 'neg_rules',
   neg_protect_min_orders: 'neg_rules',
   neg_traffic_tier_enabled: 'neg_rules',
+  neg_high_traffic_cutoff: 'neg_rules',
+  neg_high_traffic_min_clicks: 'neg_rules',
+  neg_mid_traffic_min_clicks: 'neg_rules',
+  neg_tail_traffic_min_clicks: 'neg_rules',
   neg_disabled_for_product: 'ops_disable_switches',
   ops_eval_days: 'ops_dual_window',
   ops_verify_days: 'ops_dual_window',
@@ -585,6 +589,27 @@ export function evaluateThresholdWarnings(values = {}, { heroMargin = null, kbNa
       key: 'ops_pause_campaign_cvr_pct',
       level: 'warn',
       message: `关闭活动转化率线设为 ${pauseCvr}% 偏高，客单价较高的产品正常转化率往往低于此值，容易频繁弹出暂停活动选项。`,
+    });
+  }
+
+  const tierHigh = values.neg_high_traffic_min_clicks != null && values.neg_high_traffic_min_clicks !== ''
+    ? Number(values.neg_high_traffic_min_clicks)
+    : null;
+  const tierMid = values.neg_mid_traffic_min_clicks != null && values.neg_mid_traffic_min_clicks !== ''
+    ? Number(values.neg_mid_traffic_min_clicks)
+    : null;
+  const tierTail = values.neg_tail_traffic_min_clicks != null && values.neg_tail_traffic_min_clicks !== ''
+    ? Number(values.neg_tail_traffic_min_clicks)
+    : null;
+  if (
+    tierHigh != null && tierMid != null && tierTail != null
+    && Number.isFinite(tierHigh) && Number.isFinite(tierMid) && Number.isFinite(tierTail)
+    && !(tierTail <= tierMid && tierMid <= tierHigh)
+  ) {
+    warnings.push({
+      key: 'neg_traffic_tier_enabled',
+      level: 'attn',
+      message: `词流量三档点击门槛顺序无效（长尾 ${tierTail} / 普通 ${tierMid} / 高流量 ${tierHigh}），必须满足：长尾词 ≤ 普通词 ≤ 高流量大词。`,
     });
   }
 

@@ -1,11 +1,11 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { currencySymbol, normalizeSiteCode, siteInfo } from './sites.mjs?v=20261216-eu-s1';
-import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261225-req006-p1e';
+import { mountKbNegLearningCard } from './kb-neg-learning.mjs?v=20261231-req020-tier';
 import {
   THRESHOLD_GLOSSARY_MAP,
   createHelpTipButton,
   evaluateThresholdWarnings,
-} from './help-glossary.mjs?v=20261228-help-ab';
+} from './help-glossary.mjs?v=20261231-req020-tier';
 
 const COMPETITOR_RE = /^B0[A-Z0-9]{8}$/;
 const OWN_ASIN_RE = /^[A-Z0-9]{10}$/;
@@ -182,22 +182,23 @@ function formatKbError(err) {
     LEARNING_SNAPSHOT_ALREADY_ADOPTED: '该快照已被采纳过，如需再次调整请先重新体检。',
     LEARNING_SNAPSHOT_ROLLED_BACK: '该体检快照已被撤销，禁止重复采纳，请重新点击「重新体检」。',
     LEARNING_SNAPSHOT_CUTOFF_MISMATCH: '三档高流量分界线与本次体检快照不一致，请重新体检后再采纳。',
-    TRAFFIC_DATA_UNAVAILABLE: '当前单品西柚词流量数据已过期、截断或不完整，暂不允许开启三档门槛。',
-    TRAFFIC_TIER_MUST_USE_ADOPT_FLOW: '词流量三档门槛的开启与调整必须通过上方「历史否词体检与阈值建议」安全校验后采纳（此处仅可直接关闭三档开关）。',
-    EMPTY_ADOPT_SELECTION: '请至少勾选 1 条候选词根或开启三档门槛后再采纳。',
+    TRAFFIC_DATA_UNAVAILABLE: '当前单品西柚词流量数据已过期、截断或不完整，运行时将自动回退通用具体词门槛。',
+    TRAFFIC_TIER_MUST_USE_ADOPT_FLOW: '请刷新页面后重新保存词流量三档门槛。',
+    TRAFFIC_TIER_RISK_CONFIRM_REQUIRED: d?.message || '当前三档门槛存在历史出单词误杀风险或样本不足，请在弹窗核对明细后确认是否继续保存。',
+    EMPTY_ADOPT_SELECTION: '请至少勾选 1 条候选词根后再采纳。',
     BLOCKLIST_CONFLICT: `候选词根「${d?.root ?? ''}」与保护规则冲突：${d?.reason ?? '禁止采纳'}。`,
     ROOT_NOT_IN_SNAPSHOT: `词根「${d?.root ?? ''}」不在本次体检候选名单中。`,
     INVALID_TRAFFIC_TIER_ORDER: '词流量三档门槛必须满足：长尾词 ≤ 普通词 ≤ 高流量大词。',
     INVALID_THRESHOLD_ORDER_WARN_URGENT: '否词警示线必须小于否词紧急线。',
-    TRAFFIC_TIER_REQUIRES_SINGLE_ASIN_KB: '第一期仅支持单 ASIN 知识库采纳历史否词学习结果。',
-    TRAFFIC_TIER_REQUIRES_VALID_SNAPSHOT: '当前单品样本不足或尚无有效体检快照，禁止开启三档门槛。',
-    TRAFFIC_TIER_NO_SAFE_SOLUTION: '当前 63 组回测均超过 5% 误杀红线，系统禁止直接开启三档门槛。',
-    TRAFFIC_TIER_EXCEEDS_RISK_REDLINE: '所选三档组合超出 5% 误杀红线，禁止直接采纳开启。',
+    TRAFFIC_TIER_REQUIRES_SINGLE_ASIN_KB: d?.message || '首版仅支持单 ASIN 知识库开启与调整词流量三档门槛（多 ASIN 知识库在否词管理列表仍可只读查看西柚流量档位参考）。',
+    TRAFFIC_TIER_REQUIRES_VALID_SNAPSHOT: '当前单品暂无法开启词流量三档门槛，请核对配置后重试。',
+    TRAFFIC_TIER_NO_SAFE_SOLUTION: '当前三档组合超出 5% 误杀红线。',
+    TRAFFIC_TIER_EXCEEDS_RISK_REDLINE: '所选三档组合超出 5% 误杀红线。',
     KB_HAS_ADOPTED_LEARNING_AUDIT: '该知识库存在已采纳的历史否词学习审计记录，禁止直接删除。',
     NO_ADOPTED_SNAPSHOT_TO_ROLLBACK: '没有可撤销的体检采纳记录。',
     ROLLBACK_NOT_LATEST_ADOPTION: '只能撤销最近一次尚未撤销的采纳记录，请刷新页面核对。',
     ROLLBACK_GENERATION_MISMATCH: '该采纳记录属于变更自家 ASIN 之前的历史配置，已自动失效，无需撤销。',
-    ROLLBACK_CONFLICT_MANUAL_EDIT: '检测到采纳后有人手动改过三档阈值，已阻断自动撤销以防误覆盖，请到下方阈值表手动调整。',
+    ROLLBACK_CONFLICT_MANUAL_EDIT: d?.message || '该次采纳的三档阈值已由您在下方阈值表手动调整且无可撤销的新增词根，已保留您的手动设置。',
   };
   return map[code] ?? `操作未完成（${code}），请稍后重试。`;
 }
@@ -1450,6 +1451,20 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       </div>
     </div>
 
+    <div class="kb-modal-backdrop" data-kb-tier-risk-modal hidden role="dialog" aria-modal="true" aria-labelledby="kb-tier-risk-title">
+      <div class="kb-modal kb-modal-md">
+        <div class="kb-modal-head">
+          <h3 id="kb-tier-risk-title">⚠️ 词流量三档门槛风险预检提醒</h3>
+          <button type="button" class="ads-button" data-kb-tier-risk-close>关闭</button>
+        </div>
+        <div class="kb-modal-body" data-kb-tier-risk-body></div>
+        <div class="kb-modal-foot">
+          <button type="button" class="ads-button" data-kb-tier-risk-cancel>取消调整</button>
+          <button type="button" class="ads-button kb-tier-risk-confirm-btn" data-kb-tier-risk-confirm>确认风险并保存</button>
+        </div>
+      </div>
+    </div>
+
     <div class="kb-modal-backdrop" data-kb-margin-modal hidden role="dialog" aria-modal="true" aria-labelledby="kb-margin-modal-title">
       <div class="kb-modal kb-modal-md">
         <div class="kb-modal-head">
@@ -1784,6 +1799,116 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     deletingTarget = null;
     if (el('delete-modal')) el('delete-modal').hidden = true;
     if (el('delete-error')) el('delete-error').hidden = true;
+  }
+
+  let pendingTierRiskSave = null;
+
+  function closeTierRiskModal({ restoreStatus = false } = {}) {
+    pendingTierRiskSave = null;
+    if (el('tier-risk-modal')) el('tier-risk-modal').hidden = true;
+    if (el('tier-risk-body')) el('tier-risk-body').replaceChildren();
+    if (restoreStatus && el('settings-status')) {
+      el('settings-status').textContent = '已取消保存，您可调宽三档点击门槛后再试。';
+    }
+  }
+
+  function openTierRiskModal(riskCheck, pendingCtx) {
+    pendingTierRiskSave = pendingCtx;
+    const modal = el('tier-risk-modal');
+    const body = el('tier-risk-body');
+    if (!modal || !body) return;
+    body.replaceChildren();
+
+    const sym = currencySymbol(riskCheck?.currencyCode || countryCode || 'US');
+    const banner = document.createElement('div');
+    banner.className = `kb-tier-risk-banner ${riskCheck?.status === 'over_redline' ? 'is-danger' : 'is-warn'}`;
+    const bTitle = document.createElement('strong');
+    bTitle.textContent = riskCheck?.status === 'over_redline'
+      ? '🔴 当前三档设置超出 5% 历史出单词误杀警戒线'
+      : '⚠️ 当前样本或数据条件不满足完整 5% 误杀预检';
+    banner.append(bTitle);
+    const reasons = Array.isArray(riskCheck?.reasons) && riskCheck.reasons.length
+      ? riskCheck.reasons
+      : [riskCheck?.summaryMessage || '请核对下方风险明细后再决定是否保存。'];
+    const ul = document.createElement('ul');
+    ul.className = 'kb-tier-risk-reasons';
+    for (const r of reasons) {
+      const li = document.createElement('li');
+      li.textContent = r;
+      ul.append(li);
+    }
+    banner.append(ul);
+    body.append(banner);
+
+    const stats = document.createElement('div');
+    stats.className = 'kb-tier-risk-metrics';
+    const combo = riskCheck?.combo || {};
+    const metricItems = [
+      { k: '本次三档组合', v: `高 ${combo.high ?? '—'} / 普 ${combo.mid ?? '—'} / 尾 ${combo.tail ?? '—'}（分界线 ≥ ${riskCheck?.highTrafficCutoff ?? '—'}）` },
+      { k: '可对照历史出单词', v: `${riskCheck?.eligibleConvertingTerms ?? 0} 词（另有 ${riskCheck?.shieldedTermCount ?? 0} 词受保护）` },
+      {
+        k: '预计误杀词数与占比',
+        v: riskCheck?.riskTermPct == null
+          ? '样本不足，无法计算'
+          : `${riskCheck?.riskTermCount ?? 0} 词（${Number(riskCheck.riskTermPct).toFixed(2)}%）`,
+      },
+      {
+        k: '涉及历史销售额',
+        v: riskCheck?.riskSalesPct == null
+          ? '样本不足，无法计算'
+          : `${sym}${Number(riskCheck?.riskSales ?? 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}（占 ${Number(riskCheck.riskSalesPct).toFixed(2)}%）`,
+      },
+    ];
+    for (const item of metricItems) {
+      const box = document.createElement('div');
+      box.className = 'kb-tier-risk-metric';
+      const mk = document.createElement('div');
+      mk.className = 'ads-subtle kb-tier-risk-mk';
+      mk.textContent = item.k;
+      const mv = document.createElement('div');
+      mv.className = 'kb-tier-risk-mv';
+      mv.textContent = item.v;
+      box.append(mk, mv);
+      stats.append(box);
+    }
+    body.append(stats);
+
+    const riskyTerms = Array.isArray(riskCheck?.riskyTerms) ? riskCheck.riskyTerms : [];
+    if (riskyTerms.length > 0) {
+      const subTitle = document.createElement('p');
+      subTitle.className = 'kb-tier-risk-sub';
+      subTitle.textContent = `以下历史真实出单词在当前三档门槛下会被提前命中（展示前 ${riskyTerms.length} 词，共 ${riskCheck?.riskTermCount ?? riskyTerms.length} 词）：`;
+      body.append(subTitle);
+
+      const tblWrap = document.createElement('div');
+      tblWrap.className = 'ads-table-wrap kb-tier-risk-table-wrap';
+      const tbl = document.createElement('table');
+      tbl.className = 'kb-tier-risk-table';
+      tbl.innerHTML = '<thead><tr><th>历史出单搜索词</th><th>流量档</th><th class="ads-number">适用门槛</th><th class="ads-number">触发点击</th><th class="ads-number">历史订单</th><th class="ads-number">历史销售额</th></tr></thead>';
+      const tb = document.createElement('tbody');
+      const tierLabel = t => (t === 'high' ? '🔥 高流量' : t === 'mid' ? '📊 普通' : t === 'unknown' ? '❓ 未知' : '🌱 长尾');
+      for (const rt of riskyTerms) {
+        const tr = document.createElement('tr');
+        const c1 = document.createElement('td'); c1.textContent = rt.term;
+        const c2 = document.createElement('td'); c2.textContent = tierLabel(rt.tier);
+        const c3 = document.createElement('td'); c3.className = 'ads-number'; c3.textContent = `${rt.limit} 次`;
+        const c4 = document.createElement('td'); c4.className = 'ads-number'; c4.textContent = `${rt.clicksAtTrigger ?? rt.totalClicks} 次`;
+        const c5 = document.createElement('td'); c5.className = 'ads-number'; c5.textContent = String(rt.totalOrders ?? 0);
+        const c6 = document.createElement('td'); c6.className = 'ads-number'; c6.textContent = `${sym}${Number(rt.totalSales ?? 0).toFixed(2)}`;
+        tr.append(c1, c2, c3, c4, c5, c6);
+        tb.append(tr);
+      }
+      tbl.append(tb);
+      tblWrap.append(tbl);
+      body.append(tblWrap);
+    }
+
+    const footNote = document.createElement('p');
+    footNote.className = 'ads-subtle kb-tier-risk-note';
+    footNote.textContent = '提示：确认保存将一并写入本次修改的全部知识库阈值变更，不会自动修改亚马逊线上广告；如西柚词流量数据未就绪或广告组存在混投，运行时仍会自动回退通用具体词门槛。';
+    body.append(footNote);
+
+    modal.hidden = false;
   }
 
   function closeMarginModal() {
@@ -4815,6 +4940,12 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     const defs = settingsData.definitions || [];
     const globalVals = settingsData.globalValues || {};
     const overrides = settingsData.overrides || {};
+    const isSingleAsinKb = Boolean(
+      settingsData.isSingleAsinKb !== undefined
+        ? settingsData.isSingleAsinKb
+        : ((settingsData.ownAsins || []).length === 1),
+    );
+    const curTierEnabled = Number(settingsData.effectiveValues?.neg_traffic_tier_enabled ?? 0) === 1;
 
     for (const def of defs) {
       const hasOverride = Object.hasOwn(overrides, def.key) && overrides[def.key] !== null && overrides[def.key] !== '';
@@ -4864,16 +4995,16 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       input.value = hasOverride ? String(overrides[def.key]) : '';
       input.dataset.kbThresholdInput = def.key;
       input.setAttribute('aria-label', `${def.label}（本知识库覆写值）`);
-      // R2-P0-02: Traffic-tier numeric keys are managed solely via the safe adopt flow; switch only allows disabling (1 -> 0).
+      // #020 P0-01 & P0-04: Single-ASIN KBs can manually edit all 5 traffic-tier thresholds directly;
+      // Multi-ASIN KBs remain read-only for 3-tier thresholds (pure 1 -> 0 disable still allowed for recovery).
       const isTierNumeric = TRAFFIC_TIER_NUMERIC_KEYS.has(def.key);
       const isTierSwitch = def.key === 'neg_traffic_tier_enabled';
-      const curTierEnabled = Number(settingsData.effectiveValues?.neg_traffic_tier_enabled ?? 0) === 1;
-      if (isTierNumeric) {
+      const isTierLockedMultiAsin = !isSingleAsinKb && (isTierNumeric || (isTierSwitch && !curTierEnabled));
+      if (isTierLockedMultiAsin) {
         input.disabled = true;
-        input.title = '三档点击阈值需在上方「历史否词体检与阈值建议」通过 5% 误杀红线回测后采纳';
-      } else if (isTierSwitch && !curTierEnabled) {
-        input.disabled = true;
-        input.title = '开启三档需在上方「历史否词体检与阈值建议」通过安全回测后采纳；此处仅支持关闭已开启的三档';
+        input.title = '首版仅单 ASIN 知识库可开启与调整词流量三档门槛；多 ASIN 知识库在否词管理列表仍可只读查看西柚流量档位参考';
+      } else if (isSingleAsinKb && (isTierSwitch || isTierNumeric)) {
+        input.title = '单 ASIN 知识库可直接手动调节；开启或修改保存时后台会自动做 5% 历史出单词误杀预检';
       }
       const unit = document.createElement('span');
       unit.className = 'ads-subtle';
@@ -4886,7 +5017,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
       tdDesc.textContent = def.description;
 
       const tdAct = document.createElement('td');
-      if (hasOverride && !isTierNumeric) {
+      if (hasOverride && !isTierLockedMultiAsin) {
         const resetBtn = document.createElement('button');
         resetBtn.type = 'button';
         resetBtn.className = 'ads-button kb-btn-xs';
@@ -4897,10 +5028,17 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           isTierSwitch ? '已关闭本单品三档点击门槛' : (def.kbOnly ? `已将「${def.label}」恢复产品默认` : `已将「${def.label}」恢复跟随全站`),
         ));
         tdAct.append(resetBtn);
+      } else if (isTierLockedMultiAsin) {
+        const sp = document.createElement('span');
+        sp.className = 'ads-subtle kb-tier-multi-badge';
+        sp.dataset.kbTierMultiBadge = def.key;
+        sp.textContent = '仅单品生效';
+        sp.title = '首版仅单 ASIN 知识库生效三档门槛；多 ASIN 仅在否词管理列表显示西柚流量档位参考';
+        tdAct.append(sp);
       } else {
         const sp = document.createElement('span');
         sp.className = 'ads-subtle';
-        sp.textContent = isTierNumeric ? '体检卡托管' : (def.kbOnly ? '产品默认' : '跟随全站');
+        sp.textContent = def.kbOnly ? '产品默认' : '跟随全站';
         tdAct.append(sp);
       }
 
@@ -5181,6 +5319,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (el('profile-retry-load')) el('profile-retry-load').hidden = true;
     renderProfileAlerts();
     closeDeleteModal();
+    closeTierRiskModal();
     closeMarginModal();
     if (hideContent) {
       if (el('content')) el('content').hidden = true;
@@ -5289,7 +5428,11 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   }
 
-  async function saveKbThresholdOverrides(overrides, okMsg = '已保存本知识库阈值') {
+  async function saveKbThresholdOverrides(
+    overrides,
+    okMsg = '已保存本知识库阈值',
+    { confirmRiskOverride = false, confirmRiskToken = null } = {},
+  ) {
     const storeId = getStoreId();
     const kbIdSnap = selectedId;
     const ccSnap = countryCode;
@@ -5306,22 +5449,28 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     if (!storeId || !kbIdSnap || !settingsData || settingsData._kbId !== kbIdSnap || !liveThSv) return;
     el('thresholds-save').disabled = true;
     el('settings-error').hidden = true;
-    el('settings-status').textContent = '正在保存阈值并重算…';
+    el('settings-status').textContent = confirmRiskOverride ? '正在按确认结果保存阈值并重算…' : '正在保存阈值并预检…';
     try {
+      const reqBody = {
+        storeId,
+        countryCode: ccSnap,
+        overrides,
+        settingsVersion: liveThSv,
+      };
+      if (confirmRiskOverride === true && confirmRiskToken) {
+        reqBody.confirmRiskOverride = true;
+        reqBody.confirmRiskToken = confirmRiskToken;
+      }
       const res = await call(`/ads-auth/kb/${encodeURIComponent(kbIdSnap)}/thresholds`, {
         method: 'POST',
-        body: {
-          storeId,
-          countryCode: ccSnap,
-          overrides,
-          settingsVersion: liveThSv,
-        },
+        body: reqBody,
       });
       if (disposed) return;
       if (getStoreId() === storeId && countryCode === ccSnap && res?.settings) {
         recordConfirmedKbSettings(storeId, ccSnap, kbIdSnap, res.settings);
       }
       if (epochSnap !== contextEpoch || selectedId !== kbIdSnap || countryCode !== ccSnap) return;
+      closeTierRiskModal();
       applySettingsSafely(res.settings, kbIdSnap, ccSnap, {
         fromMutation: true,
         preserveDrafts: true,
@@ -5356,12 +5505,31 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
           void loadBattle(selectedWeek || battleData?.weekStart || null, { preserveAdviceDraft: true });
         }
       }
-      el('settings-status').textContent = res.rebuiltBattle ? `${okMsg}，并已立即重算本周作战总表与毛利线` : okMsg;
+      const riskNote = res.riskOverrideConfirmed
+        ? '（已确认风险提醒并保存）'
+        : (res.tierRiskCheck?.isSafe ? '（已通过 5% 历史出单词预检）' : '');
+      el('settings-status').textContent = res.rebuiltBattle
+        ? `${okMsg}${riskNote}，并已立即重算本周作战总表与毛利线`
+        : `${okMsg}${riskNote}`;
     } catch (e) {
       if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap) {
-        el('settings-error').hidden = false;
-        el('settings-error').textContent = formatKbError(e);
-        el('settings-status').textContent = '';
+        if (e?.code === 'TRAFFIC_TIER_RISK_CONFIRM_REQUIRED' && e?.details?.riskCheck) {
+          el('settings-error').hidden = true;
+          el('settings-status').textContent = '请核对三档风险预检提醒后确认是否继续保存。';
+          openTierRiskModal(e.details.riskCheck, {
+            storeId,
+            kbId: kbIdSnap,
+            countryCode: ccSnap,
+            epoch: epochSnap,
+            overrides,
+            okMsg,
+            confirmRiskToken: e.details.riskCheck.riskConfirmToken,
+          });
+        } else {
+          el('settings-error').hidden = false;
+          el('settings-error').textContent = formatKbError(e);
+          el('settings-status').textContent = '';
+        }
       }
     } finally {
       if (!disposed && epochSnap === contextEpoch && selectedId === kbIdSnap && countryCode === ccSnap && settingsData && settingsData._kbId === kbIdSnap) {
@@ -5587,6 +5755,7 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     battleRefreshStaleError = null;
     closeModal();
     closeDeleteModal();
+    closeTierRiskModal();
     closeMarginModal();
     closeCompMonitorModal();
     resetDetailForms({ hideContent: true });
@@ -6083,13 +6252,34 @@ export function mountKnowledgeBase(root, { call, getStoreId, getCountryCode = nu
     }
   });
 
+  el('tier-risk-close')?.addEventListener('click', () => closeTierRiskModal({ restoreStatus: true }));
+  el('tier-risk-cancel')?.addEventListener('click', () => closeTierRiskModal({ restoreStatus: true }));
+  el('tier-risk-modal')?.addEventListener('click', e => {
+    if (e.target === el('tier-risk-modal')) closeTierRiskModal({ restoreStatus: true });
+  });
+  el('tier-risk-confirm')?.addEventListener('click', () => {
+    const pending = pendingTierRiskSave;
+    if (!pending) {
+      closeTierRiskModal();
+      return;
+    }
+    if (pending.epoch !== contextEpoch || selectedId !== pending.kbId || countryCode !== pending.countryCode || getStoreId() !== pending.storeId) {
+      closeTierRiskModal();
+      return;
+    }
+    closeTierRiskModal();
+    saveKbThresholdOverrides(pending.overrides, pending.okMsg, {
+      confirmRiskOverride: true,
+      confirmRiskToken: pending.confirmRiskToken,
+    });
+  });
+
   el('thresholds-save').addEventListener('click', () => {
     if (!settingsData || settingsData._kbId !== selectedId) return;
-    // R2-P0-02: Diff-only submit — ONLY send threshold keys whose input actually changed!
+    // #020 P0-01: Diff-only submit across ALL enabled thresholds including the 5 traffic-tier keys!
     const prevOverrides = settingsData.overrides || {};
     const overrides = {};
     for (const def of settingsData.definitions || []) {
-      if (TRAFFIC_TIER_NUMERIC_KEYS.has(def.key)) continue;
       const input = root.querySelector(`[data-kb-threshold-input="${def.key}"]`);
       if (!input || input.disabled) continue;
       const raw = input.value.trim();

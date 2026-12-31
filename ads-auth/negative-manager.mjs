@@ -1,12 +1,118 @@
 import { createCampaignLink } from './campaign-link.mjs';
 import { siteInfo } from './sites.mjs?v=20261217-p23-s6b';
-import { createHelpTipButton } from './help-glossary.mjs?v=20261228-help-ab';
+import { createHelpTipButton } from './help-glossary.mjs?v=20261231-req020-tier';
 
 const CAND_TYPE_LABEL = {
   exact_term: '具体词',
   phrase: '词组',
   dedup: '同词去重',
 };
+
+const TRAFFIC_TIER_META = {
+  high: { label: '🔥 高流量', cls: 'nm-tier-pill nm-tier-high' },
+  mid: { label: '📊 普通', cls: 'nm-tier-pill nm-tier-mid' },
+  tail: { label: '🌱 长尾', cls: 'nm-tier-pill nm-tier-tail' },
+  unknown: { label: '❓ 流量未知', cls: 'nm-tier-pill nm-tier-unknown' },
+};
+
+const FALLBACK_REASON_LABEL = {
+  multi_asin_kb: '多 ASIN 知识库首版仅展示西柚流量档位参考，点击门槛自动沿用通用具体词线',
+  xiyou_missing: '西柚反查数据尚未就绪，自动回退通用具体词点击门槛',
+  xiyou_stale_or_incomplete: '西柚词流量数据已过期或抓取不完整，自动回退通用具体词点击门槛',
+  stale_product_ads: '商品广告同步超过有效期，无法校验单品独占广告组，自动回退通用门槛',
+  no_product_ads: '缺少商品广告同步记录，自动回退通用门槛',
+  missing_synced_at: '缺少商品广告同步时间记录，自动回退通用门槛',
+  exclusive_scope_unverified: '单品独占广告组范围未通过验证，自动回退通用门槛',
+  shared_or_unverified_ad_group: '该词命中了混投或未验证独占的广告组，自动回退通用具体词点击门槛',
+  unknown_keyword_traffic: '该词在西柚快照中缺少有效周流量数值，自动回退通用具体词点击门槛',
+};
+
+function buildTrafficTierTooltip(ev) {
+  const tier = ev?.trafficTier;
+  const parts = [];
+  if (ev?.estKeywordTraffic != null) {
+    parts.push(`西柚周估算流量 ${Number(ev.estKeywordTraffic).toLocaleString('zh-CN')}`);
+  } else if (tier === 'tail') {
+    parts.push('西柚完整反查范围内未上榜（归类长尾词）');
+  } else if (tier === 'unknown') {
+    parts.push('西柚周流量缺失、过期或未完整抓取');
+  }
+  if (ev?.trafficHighCutoff != null) {
+    parts.push(`高流量分界线 ≥ ${ev.trafficHighCutoff} 次/周`);
+  }
+  if (ev?.trafficWeekStart) {
+    parts.push(`西柚快照周 ${ev.trafficWeekStart}`);
+  }
+  if (ev?.trafficDataStatus === 'stale_or_incomplete') {
+    parts.push('数据提示：西柚快照已过期或不完整，仅供只读参考');
+  } else if (ev?.trafficDataStatus === 'missing') {
+    parts.push('数据提示：暂无西柚反查数据');
+  }
+  return parts.join(' · ');
+}
+
+function renderTypeCellContent(tdType, row) {
+  const ev = row?.evidence || {};
+  const wrap = document.createElement('div');
+  wrap.className = 'nm-type-wrap';
+
+  const main = document.createElement('div');
+  main.className = 'nm-type-main';
+  main.textContent = CAND_TYPE_LABEL[row.candidateType] || row.candidateType || '—';
+  wrap.appendChild(main);
+
+  // #020: Show XiYou traffic tier + trigger basis in 「类型」 column ONLY for exact_term & dedup (NEVER phrase!)
+  if (row.candidateType === 'exact_term' || row.candidateType === 'dedup') {
+    const pills = document.createElement('div');
+    pills.className = 'nm-type-pills';
+
+    const tierMeta = ev.trafficTier ? TRAFFIC_TIER_META[ev.trafficTier] : null;
+    if (tierMeta) {
+      const pill = document.createElement('span');
+      pill.className = tierMeta.cls;
+      pill.dataset.nmTrafficTier = ev.trafficTier;
+      pill.textContent = tierMeta.label;
+      const tip = buildTrafficTierTooltip(ev);
+      if (tip) pill.title = tip;
+      pills.appendChild(pill);
+    }
+
+    const minClicks = ev.appliedMinClicks;
+    const src = ev.thresholdSource;
+    if (minClicks != null && Number.isFinite(Number(minClicks)) && src) {
+      const basis = document.createElement('span');
+      basis.dataset.nmThresholdSource = src;
+      if (src === 'traffic_tier') {
+        basis.className = 'nm-basis-pill nm-basis-tier';
+        basis.textContent = `三档 ${minClicks} 次`;
+        basis.title = `按单品词流量三档门槛（${minClicks} 次点击）触发`;
+      } else if (src === 'blocklist') {
+        basis.className = 'nm-basis-pill nm-basis-block';
+        basis.textContent = `必否词根 ${minClicks} 次`;
+        basis.title = `命中必否词根优先通道（${minClicks} 次点击）触发`;
+      } else if (src === 'fallback') {
+        basis.className = 'nm-basis-pill nm-basis-fallback';
+        basis.textContent = `回退 ${minClicks} 次`;
+        basis.title = FALLBACK_REASON_LABEL[ev.fallbackReason] || `未满足三档生效条件，自动回退 ${minClicks} 次通用具体词门槛`;
+      } else if (src === 'dedup_exact') {
+        basis.className = 'nm-basis-pill nm-basis-std';
+        basis.textContent = `去重 ${minClicks} 次`;
+        basis.title = `同词去重仍按具体词通用门槛（${minClicks} 次）触发，上方流量档位仅供运营参考`;
+      } else {
+        basis.className = 'nm-basis-pill nm-basis-std';
+        basis.textContent = `通用 ${minClicks} 次`;
+        basis.title = `按通用具体词点击门槛（${minClicks} 次）触发，上方流量档位仅供运营参考`;
+      }
+      pills.appendChild(basis);
+    }
+
+    if (pills.childElementCount > 0) {
+      wrap.appendChild(pills);
+    }
+  }
+
+  tdType.appendChild(wrap);
+}
 
 const MATCH_TYPE_LABEL = {
   NEGATIVE_EXACT: '否定精准（广告组级）',
@@ -3554,7 +3660,7 @@ export function mountNegativeManager(root, {
 
     trH.append(
       thTerm,
-      makeSortableTh('类型', 'candidateType', { width: '76px' }),
+      makeSortableTh('类型', 'candidateType', { width: '126px' }),
       makeSortableTh('否定方式', 'matchType', { width: '132px' }),
       makeSortableTh('挂在哪', null, { width: '185px' }),
       makeSortableTh('产品', 'asin', { width: '185px' }),
@@ -3615,9 +3721,9 @@ export function mountNegativeManager(root, {
         tdTerm.appendChild(sub);
       }
 
-      // 类型
+      // 类型（含具体词/同词去重的西柚词流量档位与实际触发门槛依据，词组不套用流量档）
       const tdType = document.createElement('td');
-      tdType.textContent = CAND_TYPE_LABEL[row.candidateType] || row.candidateType;
+      renderTypeCellContent(tdType, row);
 
       // 否定方式 (reflects live inline edit)
       const tdMatch = document.createElement('td');
@@ -3684,25 +3790,6 @@ export function mountNegativeManager(root, {
       }
       if (row.evidence.allowlistBadge) {
         relWrap.appendChild(makeBadge('放行名单', 'pw-badge-money', row.evidence.allowlistNote || '命中放行名单'));
-      }
-      if (row.evidence.thresholdSource === 'traffic_tier' && row.evidence.appliedMinClicks) {
-        const tierLabel = row.evidence.trafficTier === 'high'
-          ? '🔥 高流量词'
-          : (row.evidence.trafficTier === 'mid' ? '📊 普通词' : '🌱 长尾词');
-        const trNote = row.evidence.estKeywordTraffic != null
-          ? `西柚周流量 ${row.evidence.estKeywordTraffic}（${row.evidence.trafficWeekStart || '最新周'}）`
-          : '西柚有效反查范围内未上榜，走长尾档';
-        relWrap.appendChild(makeBadge(
-          `${tierLabel} · ${row.evidence.appliedMinClicks} 次触发`,
-          'pw-badge-muted',
-          trNote,
-        ));
-      } else if (row.evidence.thresholdSource === 'fallback' && row.evidence.appliedMinClicks) {
-        relWrap.appendChild(makeBadge(
-          `流量数据不足 · 沿用 ${row.evidence.appliedMinClicks} 次门槛`,
-          'pw-badge-warn',
-          '西柚词流量过期或截断未补全，自动回退该单品现行有效门槛',
-        ));
       }
       if (!row.product?.hasProfile) {
         relWrap.appendChild(makeBadge('⚠️ 未建档', 'pw-badge-warn', '该 ASIN 尚未生成产品理解档案'));

@@ -3,7 +3,7 @@ import {
   THRESHOLD_GLOSSARY_MAP,
   createHelpTipButton,
   evaluateThresholdWarnings,
-} from './help-glossary.mjs?v=20261228-help-ab';
+} from './help-glossary.mjs?v=20261231-req020-tier';
 
 function fmtDateTime(iso) {
   if (!iso) return '默认值（未修改）';
@@ -30,6 +30,9 @@ function formatThresholdError(err) {
   }
   if (code === 'GLOBAL_THRESHOLDS_STALE_CONFLICT' || code === 'GLOBAL_THRESHOLDS_VERSION_REQUIRED') {
     return d?.message || '全站阈值刚刚已被其他管理员修改（包括执行器开关或单日写上限），已拦截本次保存以防覆盖，请先点击「刷新」核对后再保存。';
+  }
+  if (code === 'TRAFFIC_TIER_RISK_CONFIRM_REQUIRED') {
+    return d?.message || '本次全站阈值调整会影响已开启词流量三档的单品知识库，请在弹窗核对风险明细后确认是否继续保存。';
   }
   return `保存未完成（${code}），请稍后重试。`;
 }
@@ -73,9 +76,84 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       <div class="amz-help-warn-box" data-gth-warn hidden></div>
       <div data-gth-groups></div>
     </section>
+    <div class="kb-modal-backdrop" data-gth-tier-risk-modal hidden role="dialog" aria-modal="true" aria-labelledby="gth-tier-risk-title">
+      <div class="kb-modal kb-modal-md">
+        <div class="kb-modal-head">
+          <h3 id="gth-tier-risk-title">⚠️ 全站规则变更影响已开启三档的单品知识库</h3>
+          <button type="button" class="ads-button" data-gth-tier-risk-close>关闭</button>
+        </div>
+        <div class="kb-modal-body" data-gth-tier-risk-body></div>
+        <div class="kb-modal-foot">
+          <button type="button" class="ads-button" data-gth-tier-risk-cancel>取消调整</button>
+          <button type="button" class="ads-button kb-tier-risk-confirm-btn" data-gth-tier-risk-confirm>确认风险并保存全站阈值</button>
+        </div>
+      </div>
+    </div>
   `;
 
   const el = k => root.querySelector(`[data-gth-${k}]`);
+  let pendingGlobalRiskSave = null;
+
+  function closeGlobalRiskModal({ restoreStatus = false } = {}) {
+    pendingGlobalRiskSave = null;
+    if (el('tier-risk-modal')) el('tier-risk-modal').hidden = true;
+    if (el('tier-risk-body')) el('tier-risk-body').replaceChildren();
+    if (restoreStatus && el('status')) {
+      el('status').textContent = '已取消全站阈值保存，您可调整规则后再试。';
+    }
+  }
+
+  function openGlobalRiskModal(riskCheck, pendingCtx) {
+    pendingGlobalRiskSave = pendingCtx;
+    const modal = el('tier-risk-modal');
+    const body = el('tier-risk-body');
+    if (!modal || !body) return;
+    body.replaceChildren();
+
+    const banner = document.createElement('div');
+    banner.className = `kb-tier-risk-banner ${riskCheck?.status === 'over_redline' ? 'is-danger' : 'is-warn'}`;
+    const bTitle = document.createElement('strong');
+    bTitle.textContent = riskCheck?.summaryMessage || '本次全站规则调整将触发已开启词流量三档的单品知识库风险提醒。';
+    banner.append(bTitle);
+    body.append(banner);
+
+    const affected = Array.isArray(riskCheck?.affectedKbs) ? riskCheck.affectedKbs : [];
+    for (const kbRc of affected) {
+      const card = document.createElement('div');
+      card.className = 'kb-tier-risk-metric';
+      const head = document.createElement('div');
+      head.className = 'kb-tier-risk-mv';
+      const sym = siteInfo(pendingCtx.countryCode).symbol || '$';
+      const termPart = kbRc.riskTermPct == null
+        ? '样本不足，无法计算'
+        : `${kbRc.riskTermCount ?? 0}/${kbRc.eligibleConvertingTerms ?? 0} 词（${Number(kbRc.riskTermPct).toFixed(2)}%）`;
+      const salesPart = kbRc.riskSalesPct == null
+        ? '销售额占比样本不足'
+        : `${sym}${Number(kbRc.riskSales ?? 0).toFixed(2)}（${Number(kbRc.riskSalesPct).toFixed(2)}%）`;
+      const pctText = kbRc.riskTermPct == null && kbRc.riskSalesPct == null
+        ? '样本不足，无法计算'
+        : `${termPart} · ${salesPart}`;
+      head.textContent = `${kbRc.kbName || kbRc.kbId} — ${pctText}`;
+      const sub = document.createElement('div');
+      sub.className = 'ads-subtle';
+      sub.textContent = kbRc.summaryMessage || '';
+      card.append(head, sub);
+      if (Array.isArray(kbRc.riskyTerms) && kbRc.riskyTerms.length) {
+        const termsLine = document.createElement('div');
+        termsLine.className = 'ads-subtle';
+        termsLine.style.marginTop = '4px';
+        termsLine.textContent = `受影响历史出单词：${kbRc.riskyTerms.slice(0, 5).map(t => `${t.term}（${t.clicksAtTrigger ?? t.totalClicks}击/${t.totalOrders}单）`).join('、')}`;
+        card.append(termsLine);
+      }
+      body.append(card);
+    }
+
+    const note = document.createElement('p');
+    note.className = 'ads-subtle kb-tier-risk-note';
+    note.textContent = '提示：确认保存将一并写入本次修改的全部全站阈值，不会自动修改亚马逊线上广告。';
+    body.append(note);
+    modal.hidden = false;
+  }
 
   function readDraftValues() {
     const out = { ...(data?.globalValues || {}) };
@@ -319,6 +397,7 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
   async function reload() {
     const storeId = getStoreId();
     if (!storeId || disposed) return;
+    closeGlobalRiskModal();
     const countryCode = activeCountry();
     const sInfo = siteInfo(countryCode);
     el('error').hidden = true;
@@ -388,33 +467,75 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
         return;
       }
     }
-    saving = true;
-    el('save').disabled = true;
-    el('error').hidden = true;
-    el('status').textContent = '正在保存全站阈值并同步重算本周作战总表…';
-    try {
-      const reqBody = { storeId, countryCode, values };
-      if (typeof data.globalVersion === 'string' && data.globalVersion.trim() !== '') {
-        reqBody.expectedGlobalVersion = data.globalVersion.trim();
+    async function submitGlobalThresholds({ confirmRiskOverride = false, confirmRiskToken = null } = {}) {
+      saving = true;
+      el('save').disabled = true;
+      el('error').hidden = true;
+      el('status').textContent = confirmRiskOverride
+        ? '正在按确认结果保存全站阈值并同步重算本周作战总表…'
+        : '正在保存全站阈值并预检受影响单品三档规则…';
+      try {
+        const reqBody = { storeId, countryCode, values };
+        if (typeof data.globalVersion === 'string' && data.globalVersion.trim() !== '') {
+          reqBody.expectedGlobalVersion = data.globalVersion.trim();
+        }
+        if (confirmRiskOverride === true && confirmRiskToken) {
+          reqBody.confirmRiskOverride = true;
+          reqBody.confirmRiskToken = confirmRiskToken;
+        }
+        const res = await call('/ads-auth/kb/thresholds/global', {
+          method: 'POST',
+          body: reqBody,
+        });
+        if (disposed) return;
+        closeGlobalRiskModal();
+        data = res;
+        render();
+        const riskSuffix = res.riskOverrideConfirmed ? '（已确认三档风险提醒并保存）' : '';
+        el('status').textContent = `已保存全站阈值${riskSuffix}${res.rebuiltKbs ? `（已即时重算 ${res.rebuiltKbs} 份本周作战总表）` : ''}；否词、活动操作卡与转正/回溯默认次日自动重算，如需立刻生效请点上方「立即重算全部建议」。`;
+      } catch (e) {
+        if (!disposed) {
+          if (e?.code === 'TRAFFIC_TIER_RISK_CONFIRM_REQUIRED' && e?.details?.riskCheck) {
+            el('error').hidden = true;
+            el('status').textContent = '请核对受影响单品三档风险预检提醒后确认是否继续保存。';
+            openGlobalRiskModal(e.details.riskCheck, {
+              storeId,
+              countryCode,
+              globalVersion: data?.globalVersion || '',
+              confirmRiskToken: e.details.riskCheck.riskConfirmToken,
+              submit: submitGlobalThresholds,
+            });
+          } else {
+            el('error').hidden = false;
+            el('error').textContent = formatThresholdError(e);
+            el('status').textContent = '';
+          }
+        }
+      } finally {
+        saving = false;
+        if (!disposed) el('save').disabled = false;
       }
-      const res = await call('/ads-auth/kb/thresholds/global', {
-        method: 'POST',
-        body: reqBody,
-      });
-      if (disposed) return;
-      data = res;
-      render();
-      el('status').textContent = `已保存全站阈值${res.rebuiltKbs ? `（已即时重算 ${res.rebuiltKbs} 份本周作战总表）` : ''}；否词、活动操作卡与转正/回溯默认次日自动重算，如需立刻生效请点上方「立即重算全部建议」。`;
-    } catch (e) {
-      if (!disposed) {
-        el('error').hidden = false;
-        el('error').textContent = formatThresholdError(e);
-        el('status').textContent = '';
-      }
-    } finally {
-      saving = false;
-      if (!disposed) el('save').disabled = false;
     }
+    await submitGlobalThresholds();
+  });
+
+  el('tier-risk-close')?.addEventListener('click', () => closeGlobalRiskModal({ restoreStatus: true }));
+  el('tier-risk-cancel')?.addEventListener('click', () => closeGlobalRiskModal({ restoreStatus: true }));
+  el('tier-risk-modal')?.addEventListener('click', e => {
+    if (e.target === el('tier-risk-modal')) closeGlobalRiskModal({ restoreStatus: true });
+  });
+  el('tier-risk-confirm')?.addEventListener('click', async () => {
+    const pending = pendingGlobalRiskSave;
+    if (!pending) {
+      closeGlobalRiskModal();
+      return;
+    }
+    if (getStoreId() !== pending.storeId || activeCountry() !== pending.countryCode || (data?.globalVersion || '') !== pending.globalVersion) {
+      closeGlobalRiskModal();
+      return;
+    }
+    closeGlobalRiskModal();
+    await pending.submit({ confirmRiskOverride: true, confirmRiskToken: pending.confirmRiskToken });
   });
 
   el('recalc-neg').addEventListener('click', async () => {
@@ -476,11 +597,13 @@ export function mountKbThresholds(root, { call, getStoreId, getStoreName = null,
       };
     },
     resetForStore() {
+      closeGlobalRiskModal();
       data = null;
       heroCtx = null;
       if (!disposed) render();
     },
     destroy() {
+      closeGlobalRiskModal();
       disposed = true;
       root.replaceChildren();
     },
