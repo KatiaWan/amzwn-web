@@ -39,6 +39,137 @@ function formatStrategyLabel(raw) {
 }
 
 /**
+ * Req #023-B R2 (P2-09): Render fixed 7-day target performance & average CPC badge (XSS-safe textContent only).
+ * - Strictly distinguishes 5 backend states: ok, zero_clicks, partial_report, report_missing, unmatched.
+ * - Preserves actual order counts on zero_clicks (never hardcoding 0单).
+ * - Distinguishes partial_report missing-target-row (`clicks == null`) from observed partial clicks.
+ * - Never labels a legacy rounded-cost fallback estimate as exact 4-decimal CPC!
+ */
+function createTargetMetrics7dEl(metrics7d, sym = '$', coverage = null, legacy = null) {
+  const span = document.createElement('span');
+  let m = metrics7d && typeof metrics7d === 'object' ? metrics7d : null;
+  let isLegacyEstimatedCpc = false;
+  if (!m && legacy && typeof legacy === 'object') {
+    const lc = Number(legacy.clicks ?? 0);
+    const hasExactLegacyCpc = legacy.cpc != null && Number.isFinite(Number(legacy.cpc));
+    let lcpc = null;
+    if (hasExactLegacyCpc) {
+      lcpc = Number(legacy.cpc);
+    } else if (lc > 0 && legacy.cost != null && Number.isFinite(Number(legacy.cost))) {
+      lcpc = Number(legacy.cost) / lc;
+      isLegacyEstimatedCpc = true;
+    }
+    m = {
+      status: lc > 0 ? 'ok' : 'zero_clicks',
+      clicks: lc,
+      cost: Number(legacy.cost ?? 0),
+      orders: Number(legacy.orders ?? 0),
+      cpc: lcpc,
+      cpa: legacy.cpa != null && Number.isFinite(Number(legacy.cpa)) ? Number(legacy.cpa) : null,
+    };
+  }
+  const st = String(m?.status || 'unmatched');
+  span.dataset.ocTgtMetrics = '1';
+  span.dataset.ocTgtMetricsStatus = st;
+
+  const covSpan = coverage?.startDate && coverage?.endDate ? `${coverage.startDate} ~ ${coverage.endDate}` : '近 7 天';
+
+  if (st === 'unmatched') {
+    span.className = 'ads-subtle pw-mono oc-tgt-metrics oc-tgt-metrics-muted';
+    span.textContent = '7天 暂无匹配明细';
+    span.title = '该行缺少完整广告组/对象标识或对象类型存在冲突，未展示猜测均CPC';
+    return span;
+  }
+  if (st === 'report_missing') {
+    span.className = 'pw-mono oc-tgt-metrics oc-tgt-metrics-warn';
+    span.textContent = '7天 投放日报缺失';
+    span.title = `${covSpan} 站点暂无 SP 投放日报数据，未按 0 点击展示`;
+    return span;
+  }
+  if (st === 'zero_clicks') {
+    const zOrders = Number.isFinite(Number(m?.orders)) ? Number(m.orders) : 0;
+    const zCpa = (m?.cpa != null && Number.isFinite(Number(m.cpa))) ? ` · CPA ${fmtMoney(m.cpa, sym)}` : '';
+    span.className = 'ads-subtle pw-mono oc-tgt-metrics';
+    span.textContent = `7天 0击 / ${fmtNum(zOrders)}单 · 均CPC —${zCpa}`;
+    span.title = `固定近 7 天（${covSpan}）0 次点击，无均CPC`;
+    return span;
+  }
+  if (st === 'partial_report' && (m?.clicks == null || !Number.isFinite(Number(m.clicks)))) {
+    span.className = 'pw-mono oc-tgt-metrics oc-tgt-metrics-warn';
+    span.textContent = '7天 缺报待核实（无该词明细）';
+    const covNote = coverage
+      ? `投放日报仅覆盖 ${coverage.reportedDays ?? '?'}/${coverage.expectedDays ?? 7} 天（截至 ${coverage.endDate || '—'}）${coverage.partialJobCount > 0 ? `，含 ${coverage.partialJobCount} 个未补齐缺报任务` : ''}`
+      : '投放日报覆盖不完整';
+    span.title = `固定近 7 天（${covSpan}）未查到该对象明细，且${covNote}，未按 0 点击展示`;
+    return span;
+  }
+
+  const clicks = Number(m?.clicks ?? 0);
+  const orders = Number(m?.orders ?? 0);
+  const hasCpc = clicks > 0 && m?.cpc != null && Number.isFinite(Number(m.cpc));
+  const cpcStr = hasCpc ? (isLegacyEstimatedCpc ? `≈${fmtMoney(m.cpc, sym)}` : fmtMoney(m.cpc, sym)) : '—';
+  const hasCpa = m?.cpa != null && Number.isFinite(Number(m.cpa));
+  const cpaPart = hasCpa ? ` · CPA ${fmtMoney(m.cpa, sym)}` : '';
+  const isPartial = st === 'partial_report';
+  const partialPart = isPartial ? '（含缺报）' : '';
+
+  span.className = isPartial
+    ? 'pw-mono oc-tgt-metrics oc-tgt-metrics-warn'
+    : 'ads-subtle pw-mono oc-tgt-metrics';
+  span.textContent = `7天 ${fmtNum(clicks)}击 / ${fmtNum(orders)}单 · 均CPC ${cpcStr}${cpaPart}${partialPart}`;
+
+  const tipParts = [`固定近 7 天（${covSpan}），不受工作台 3~30 天出价周期影响`];
+  if (hasCpc) {
+    if (isLegacyEstimatedCpc) {
+      tipParts.push('旧版接口仅返回两位小数花费，均CPC为估算值');
+    } else {
+      tipParts.push(`精确均CPC ${sym}${Number(m.cpc).toFixed(4)}`);
+    }
+  }
+  if (isPartial && coverage) {
+    const jobHint = coverage.partialJobCount > 0 ? `（含 ${coverage.partialJobCount} 个未补齐缺报任务）` : '';
+    tipParts.push(`投放日报覆盖 ${coverage.reportedDays ?? '?'}/${coverage.expectedDays ?? 7} 天，截至 ${coverage.endDate || '—'}${jobHint}`);
+  }
+  span.title = tipParts.join('；');
+  return span;
+}
+
+/**
+ * Req #023-B R3 (P1-02 & P2-07): Strict 4D target identity matcher between a bidding proposal / manual entry and `effectiveBidRefTarget`.
+ * Fails closed when `refTarget.adGroupId` or `prop.identityValid === true` is missing (e.g. legacy 0.9.19 backend)
+ * so uncertain/abnormal bids NEVER pollute effective-bid previews or post-submit frozen bids!
+ */
+function matchesRefTargetProposal(prop, refTarget) {
+  if (!prop || !refTarget) return false;
+  if (prop.action === 'pause_target') return false;
+  if (prop.identityValid !== true || prop.metrics7d?.status === 'unmatched') return false;
+  const propTid = String(prop.resolvedTargetId || '').trim();
+  const refTid = String(refTarget.targetId || '').trim();
+  const refAg = String(refTarget.adGroupId || '').trim();
+  const propAg = String(prop.adGroupId || '').trim();
+  if (!propTid || !refTid || !refAg || !propAg) return false;
+  if (propTid !== refTid || propAg !== refAg) return false;
+  if (!refTarget.targetKind || !prop.targetKind || String(prop.targetKind) !== String(refTarget.targetKind)) {
+    return false;
+  }
+  return true;
+}
+
+function matchesRefTargetManual(entry, refTarget) {
+  if (!entry || !refTarget) return false;
+  const expectedAction = refTarget.targetKind === 'keyword'
+    ? 'update_keyword_bid'
+    : (refTarget.targetKind === 'target' ? 'update_target_bid' : '');
+  if (!expectedAction || entry.action !== expectedAction) return false;
+  const refTid = String(refTarget.targetId || '').trim();
+  const refAg = String(refTarget.adGroupId || '').trim();
+  const entAg = String(entry.adGroupId || '').trim();
+  if (!refTid || !refAg || !entAg) return false;
+  if (String(entry.objectId || '').trim() !== refTid || entAg !== refAg) return false;
+  return true;
+}
+
+/**
  * Req #019 Tier 2: Pure read-only bidding strategy risk hint (ZERO new thresholds).
  * Surfaces plain-Chinese warning when a campaign runs AUTO_FOR_SALES (提高和降低)
  * alongside actual CPC overrun over base*(1+maxPct), 0-order / over-CPA spend, or catch-all naming.
@@ -717,7 +848,9 @@ export function mountOpsCards(root, {
       const warnSlot = cardEl.querySelector(`[data-oc-mismatch="${CSS.escape(chk.proposalId)}"]`);
       if (warnSlot) {
         warnSlot.hidden = false;
-        warnSlot.textContent = `⚠️ 线上已改成 ${chk.summaryLive}，这条建议是按 ${chk.summaryExpected} 算的，明天重算`;
+        warnSlot.textContent = chk.identityBlocked
+          ? `⚠️ ${chk.summaryLive || '提案对象标识异常或冲突，已阻断采纳'}，请点击忽略`
+          : `⚠️ 线上已改成 ${chk.summaryLive}，这条建议是按 ${chk.summaryExpected} 算的，明天重算`;
       }
       const rowEl = cardEl.querySelector(`[data-oc-prop-row="${CSS.escape(chk.proposalId)}"]`);
       if (rowEl) {
@@ -1788,7 +1921,7 @@ export function mountOpsCards(root, {
       if (lockedRefAfterBaseBid != null && Number.isFinite(lockedRefAfterBaseBid) && lockedRefAfterBaseBid > 0) {
         return lockedRefAfterBaseBid;
       }
-      const refProp = card.proposals.bidding.find(p => p.value === refT.targetId);
+      const refProp = card.proposals.bidding.find(p => matchesRefTargetProposal(p, refT));
       if (refProp && aiEntries.has(refProp.id)) {
         const entry = aiEntries.get(refProp.id);
         if (entry.isSelected() && refProp.action !== 'pause_target') {
@@ -1796,8 +1929,13 @@ export function mountOpsCards(root, {
           if (Number.isFinite(pv.bid) && pv.bid > 0) return pv.bid;
         }
       }
-      const manRef = manualEntries.get(`update_keyword_bid:${refT.targetId}`) || manualEntries.get(`update_target_bid:${refT.targetId}`);
-      if (manRef && manRef.isSelected()) {
+      const expectedManAction = refT.targetKind === 'keyword'
+        ? 'update_keyword_bid'
+        : (refT.targetKind === 'target' ? 'update_target_bid' : '');
+      const manRef = expectedManAction
+        ? manualEntries.get(`${expectedManAction}:${refT.targetId}`)
+        : (manualEntries.get(`update_keyword_bid:${refT.targetId}`) || manualEntries.get(`update_target_bid:${refT.targetId}`));
+      if (manRef && matchesRefTargetManual(manRef, refT) && manRef.isSelected()) {
         const pv = manRef.getProposedValue();
         if (Number.isFinite(pv.bid) && pv.bid > 0) return pv.bid;
       }
@@ -2240,7 +2378,13 @@ export function mountOpsCards(root, {
     tgtStrong.textContent = '③ 投放词 / 定向';
     const tgtHintEl = document.createElement('span');
     tgtHintEl.className = 'ads-subtle oc-sec-hint';
-    tgtHintEl.textContent = `AI 建议 ${card.proposals.bidding.length} 项 · 无建议在投花费前 ${card.extraTargets.length} 项`;
+    const tgtCov = card.targeting7dCoverage || null;
+    let tgtCovNote = '';
+    if (tgtCov && tgtCov.status && tgtCov.status !== 'complete') {
+      const jobPart = tgtCov.partialJobCount > 0 ? `，含 ${tgtCov.partialJobCount} 个未补齐缺报任务` : '';
+      tgtCovNote = `（投放日报覆盖 ${tgtCov.reportedDays ?? 0}/${tgtCov.expectedDays ?? 7} 天${jobPart}，截至 ${tgtCov.endDate || '—'}）`;
+    }
+    tgtHintEl.textContent = `AI 建议 ${card.proposals.bidding.length} 项 · 无建议在投花费前 ${card.extraTargets.length} 项 · 均CPC固定近7天${tgtCovNote}`;
     tgtHead.append(tgtStrong, tgtHintEl);
     secTgt.appendChild(tgtHead);
 
@@ -2249,13 +2393,18 @@ export function mountOpsCards(root, {
 
     for (const bp of card.proposals.bidding) {
       const bpSpecial = getSpecialTagMeta(bp);
+      const isIdentityBlocked = bp.identityValid === false || Boolean(bp.identityBlockedReason);
       const row = document.createElement('div');
-      row.className = `oc-item-row oc-row-ai${bpSpecial ? ` ${bpSpecial.rowCls}` : ''}`;
+      row.className = `oc-item-row oc-row-ai${bpSpecial ? ` ${bpSpecial.rowCls}` : ''}${isIdentityBlocked ? ' oc-row-mismatch' : ''}`;
       row.dataset.ocPropRow = bp.id;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.checked = true;
+      cb.checked = !isIdentityBlocked;
+      cb.disabled = isIdentityBlocked;
       cb.className = 'oc-check';
+      if (isIdentityBlocked) {
+        cb.title = '该提案的对象编号、广告组或对象类型异常/冲突，已禁止采纳，请点击全部忽略或前往台账处理';
+      }
       cb.addEventListener('change', () => { recalcEffectiveBids(); updateSummary(); });
 
       const main = document.createElement('div');
@@ -2270,6 +2419,11 @@ export function mountOpsCards(root, {
       const statusSlot = document.createElement('span');
       statusSlot.className = 'oc-row-status';
       statusSlot.dataset.ocRowStatus = bp.id;
+      if (isIdentityBlocked) {
+        statusSlot.replaceChildren(
+          makeBadge('⛔ 对象异常·禁止采纳', 'pw-badge-attn', '提案对象标识与线上广告组/类型不匹配或存在冲突，已禁止采纳以防误改其他投放'),
+        );
+      }
       const spBadge = bpSpecial ? (() => {
         const s = document.createElement('span');
         s.className = bpSpecial.cls;
@@ -2277,13 +2431,14 @@ export function mountOpsCards(root, {
         return s;
       })() : null;
 
+      const bpMetricsEl = createTargetMetrics7dEl(bp.metrics7d, sym, tgtCov);
       let getValFn;
       if (bp.action === 'pause_target') {
         line.appendChild(cb);
         if (spBadge) line.appendChild(spBadge);
         line.appendChild(txtStrong);
         if (mtBadge) line.appendChild(mtBadge);
-        line.append(makeBadge('启用 → 暂停 (PAUSED)', 'pw-badge-attn'), statusSlot);
+        line.append(makeBadge('启用 → 暂停 (PAUSED)', 'pw-badge-attn'), bpMetricsEl, statusSlot);
         getValFn = () => ({ state: 'PAUSED' });
       } else {
         const inp = document.createElement('input');
@@ -2291,9 +2446,14 @@ export function mountOpsCards(root, {
         inp.step = '0.01';
         inp.min = '0.02';
         inp.max = '1000';
-        inp.className = 'oc-num-input';
+        inp.className = `oc-num-input${isIdentityBlocked ? ' oc-input-readonly' : ''}`;
         inp.value = String(bp.proposedValue?.bid ?? '');
         inp.dataset.ocAiOrig = String(bp.proposedValue?.bid ?? '');
+        if (isIdentityBlocked) {
+          inp.disabled = true;
+          inp.readOnly = true;
+          inp.title = '该提案对象标识异常，已锁定禁止采纳';
+        }
         inp.addEventListener('input', () => {
           inp.classList.toggle('oc-input-edited', Math.abs(Number(inp.value) - Number(inp.dataset.ocAiOrig)) > 1e-6);
           recalcEffectiveBids();
@@ -2306,7 +2466,7 @@ export function mountOpsCards(root, {
         if (spBadge) line.appendChild(spBadge);
         line.appendChild(txtStrong);
         if (mtBadge) line.appendChild(mtBadge);
-        line.append(curSpan, inp, statusSlot);
+        line.append(curSpan, inp, bpMetricsEl, statusSlot);
         getValFn = () => ({ bid: round2(Number(inp.value)) });
       }
 
@@ -2331,19 +2491,22 @@ export function mountOpsCards(root, {
         proposal: bp,
         checkbox: cb,
         rowEl: row,
-        isSelected: () => cb.checked && !cb.disabled,
+        isSelected: () => !isIdentityBlocked && cb.checked && !cb.disabled,
         getProposedValue: getValFn,
       });
       tgtList.appendChild(row);
     }
 
     for (const et of card.extraTargets) {
+      const blockedByAbnormalAi = Boolean(et.hasBlockedAiProposal);
+      const canEditExtra = execEnabled && !blockedByAbnormalAi;
       const row = document.createElement('div');
       row.className = 'oc-item-row oc-row-manual';
+      row.dataset.ocExtraTarget = et.targetId;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = false;
-      cb.disabled = !execEnabled;
+      cb.disabled = !canEditExtra;
       cb.className = 'oc-check';
       cb.addEventListener('change', () => { recalcEffectiveBids(); updateSummary(); });
 
@@ -2354,10 +2517,13 @@ export function mountOpsCards(root, {
       inp.max = '1000';
       inp.className = 'oc-num-input';
       inp.value = et.currentBid != null ? Number(et.currentBid).toFixed(2) : '';
-      if (!execEnabled) {
+      if (!canEditExtra) {
         inp.readOnly = true;
+        inp.disabled = blockedByAbnormalAi;
         inp.classList.add('oc-input-readonly');
-        inp.title = '执行器没开，请去后台改';
+        inp.title = blockedByAbnormalAi
+          ? '本卡存在同编号异常待处理 AI 建议，请先忽略该异常建议后再调整此投放'
+          : '执行器没开，请去后台改';
       }
       const manTag = makeBadge('人工', 'pw-badge-run');
       manTag.hidden = true;
@@ -2365,7 +2531,7 @@ export function mountOpsCards(root, {
       statusSlot.className = 'oc-row-status';
 
       inp.addEventListener('input', () => {
-        if (!execEnabled) return;
+        if (!canEditExtra) return;
         const changed = et.currentBid != null && Math.abs(Number(inp.value) - Number(et.currentBid)) > 1e-6;
         cb.checked = changed;
         manTag.hidden = !changed;
@@ -2380,15 +2546,21 @@ export function mountOpsCards(root, {
       txtSpan.className = 'oc-tgt-text';
       txtSpan.textContent = et.text;
       const mtBadge = et.matchType ? makeBadge(et.matchType, 'pw-badge-muted') : null;
-      const mSpan = document.createElement('span');
-      mSpan.className = 'ads-subtle pw-mono oc-extra-metrics';
-      mSpan.textContent = `7天 ${et.clicks7d}击 / ${et.orders7d}单${et.cpa7d != null ? ` / CPA ${fmtMoney(et.cpa7d, sym)}` : ''}`;
+      const mSpan = createTargetMetrics7dEl(et.metrics7d, sym, tgtCov, {
+        clicks: et.clicks7d,
+        cost: et.cost7d,
+        orders: et.orders7d,
+        cpc: et.cpc7d,
+        cpa: et.cpa7d,
+      });
       const curSpan = document.createElement('span');
       curSpan.className = 'pw-mono';
       curSpan.textContent = `${fmtMoney(et.currentBid, sym)} → ${sym}`;
       const hint = document.createElement('span');
       hint.className = 'ads-subtle oc-inline-hint';
-      hint.textContent = execEnabled ? '（无建议，可直接改）' : '（执行器关，去后台改）';
+      hint.textContent = blockedByAbnormalAi
+        ? '（存在同号异常 AI 建议，请先忽略后再改）'
+        : (execEnabled ? '（无建议，可直接改）' : '（执行器关，去后台改）');
 
       line.append(cb, txtSpan);
       if (mtBadge) line.appendChild(mtBadge);
@@ -2401,12 +2573,14 @@ export function mountOpsCards(root, {
         key: mKey,
         action: mAction,
         objectId: et.targetId,
+        adGroupId: et.adGroupId || '',
+        targetKind: et.targetKind || '',
         asin: card.asin,
         currentValue: { bid: et.currentBid },
         checkbox: cb,
         statusSlot,
         rowEl: row,
-        isSelected: () => execEnabled && cb.checked && !cb.disabled,
+        isSelected: () => canEditExtra && cb.checked && !cb.disabled,
         getProposedValue: () => ({ bid: round2(Number(inp.value)) }),
       });
       tgtList.appendChild(row);
@@ -2708,8 +2882,8 @@ export function mountOpsCards(root, {
           if (entry) {
             // R6 P2-03: Prefer backend-confirmed `u.proposedValue` (e.g. hydrated live strategy on legacy null AI cards) over local pre-submit snapshot!
             const snap = (u.proposedValue && typeof u.proposedValue === 'object') ? u.proposedValue : submittedAiSnapById.get(u.id);
-            // R3 P2-02: Freeze submitted reference target bid so effective-bid preview remains exact after controls lock!
-            if (refT && entry.proposal?.value === refT.targetId && entry.proposal?.action !== 'pause_target' && Number.isFinite(snap?.bid) && snap.bid > 0) {
+            // R3 P2-02 + Req #023-B R2 P1-02: Freeze submitted reference target bid strictly on 4D identity match!
+            if (refT && matchesRefTargetProposal(entry.proposal, refT) && Number.isFinite(snap?.bid) && snap.bid > 0) {
               lockedRefAfterBaseBid = snap.bid;
             }
             if (typeof entry.applySnapshot === 'function') entry.applySnapshot(snap);
@@ -2736,7 +2910,7 @@ export function mountOpsCards(root, {
           const m = manualEntries.get(mKey);
           if (m) {
             const snap = submittedManualSnapByKey.get(mKey);
-            if (refT && (cm.action === 'update_keyword_bid' || cm.action === 'update_target_bid') && String(cm.objectId) === String(refT.targetId) && Number.isFinite(snap?.bid) && snap.bid > 0) {
+            if (refT && matchesRefTargetManual(m, refT) && Number.isFinite(snap?.bid) && snap.bid > 0) {
               lockedRefAfterBaseBid = snap.bid;
             }
             if (typeof m.applySnapshot === 'function') m.applySnapshot(snap);

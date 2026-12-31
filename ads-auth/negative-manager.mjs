@@ -11,7 +11,72 @@ const CAND_TYPE_LABEL = {
 const MATCH_TYPE_LABEL = {
   NEGATIVE_EXACT: '否定精准（广告组级）',
   NEGATIVE_PHRASE: '否定词组（活动级）',
+  NEGATIVE_ASIN: '否定 ASIN',
+  NEGATIVE_BRAND: '否定品牌',
+  NEGATIVE_TARGET_OTHER: '否定商品定向',
 };
+
+function formatAppliedMatchType(matchType, targetLevel) {
+  const mt = String(matchType || '').toUpperCase();
+  const lvl = targetLevel === 'campaign' ? '活动级' : (targetLevel === 'ad_group' ? '广告组级' : '');
+  if (mt === 'NEGATIVE_EXACT') return lvl ? `否定精准（${lvl}）` : '否定精准';
+  if (mt === 'NEGATIVE_PHRASE') return lvl ? `否定词组（${lvl}）` : '否定词组';
+  if (mt === 'NEGATIVE_ASIN') return lvl ? `否定 ASIN（${lvl}）` : '否定 ASIN';
+  if (mt === 'NEGATIVE_BRAND') return lvl ? `否定品牌（${lvl}）` : '否定品牌';
+  if (mt === 'NEGATIVE_TARGET_OTHER') return lvl ? `否定商品定向（${lvl}）` : '否定商品定向';
+  return MATCH_TYPE_LABEL[mt] || matchType || '—';
+}
+
+const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function getBeijingTodayIso(now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const y = parts.find(p => p.type === 'year')?.value;
+    const mo = parts.find(p => p.type === 'month')?.value;
+    const da = parts.find(p => p.type === 'day')?.value;
+    if (y && mo && da) return `${y}-${mo}-${da}`;
+  } catch {}
+  const shifted = new Date(now.getTime() + 8 * 3600 * 1000);
+  return shifted.toISOString().slice(0, 10);
+}
+
+function addDaysIso(iso, deltaDays) {
+  const m = ISO_DATE_ONLY_RE.exec(String(iso || ''));
+  if (!m) return '';
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  const y = String(dt.getUTCFullYear()).padStart(4, '0');
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const da = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${da}`;
+}
+
+function getBeijingDatePresetRange(presetKey, now = new Date()) {
+  const today = getBeijingTodayIso(now);
+  const m = ISO_DATE_ONLY_RE.exec(today);
+  if (!m) return { from: '', to: '' };
+  const dow = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay(); // 0=Sun..6=Sat
+  const daysSinceMon = (dow + 6) % 7;
+  if (presetKey === 'this_week') {
+    return { from: addDaysIso(today, -daysSinceMon), to: today };
+  }
+  if (presetKey === 'last_week') {
+    const thisMon = addDaysIso(today, -daysSinceMon);
+    return { from: addDaysIso(thisMon, -7), to: addDaysIso(thisMon, -1) };
+  }
+  if (presetKey === 'last_7d') {
+    return { from: addDaysIso(today, -6), to: today };
+  }
+  if (presetKey === 'last_30d') {
+    return { from: addDaysIso(today, -29), to: today };
+  }
+  return { from: '', to: '' };
+}
 
 const EXEC_STATUS_META = {
   queued:  { label: '⏳ 排队', cls: 'pw-badge-run' },
@@ -107,8 +172,9 @@ function makeProductCell(item) {
   asinEl.className = 'pw-mono pw-asin';
   asinEl.textContent = item.asin || '—';
   meta.appendChild(asinEl);
-  if (item.isSharedManual && Array.isArray(item.associatedAsins) && item.associatedAsins.length > 1) {
-    const tip = `共投产品：${(item.associatedModels || item.associatedAsins).join('、')} (${item.associatedAsins.join(', ')})`;
+  if ((item.isSharedScope || item.isSharedManual) && Array.isArray(item.associatedAsins) && item.associatedAsins.length > 1) {
+    const scopePrefix = item.source === 'ai_proposal' ? '当前活动共投产品（回滚/生效均影响以下产品）' : '当前共投产品';
+    const tip = `${scopePrefix}：${(item.associatedModels || item.associatedAsins).join('、')} (${item.associatedAsins.join(', ')})`;
     meta.appendChild(makeBadge(`共投 ${item.associatedAsins.length} 个 ASIN`, 'nm-scope-shared', tip));
   } else if (item.product?.title) {
     const t = document.createElement('span');
@@ -361,7 +427,22 @@ function getProposalActionBus() {
   return globalThis[PROPOSAL_ACTION_BUS_KEY];
 }
 
-function validateAndNormalizeNegativesPayload(raw, { reqPage = null, reqPageSize = null, reqTab = null, reqStoreId = '', reqCountryCode = '' } = {}) {
+const NEW_APPLIED_TARGET_MATCH_TYPES = new Set(['NEGATIVE_ASIN', 'NEGATIVE_BRAND', 'NEGATIVE_TARGET_OTHER']);
+
+function validateAndNormalizeNegativesPayload(
+  raw,
+  {
+    reqPage = null,
+    reqPageSize = null,
+    reqTab = null,
+    reqStoreId = '',
+    reqCountryCode = '',
+    reqAdoptedFrom = '',
+    reqAdoptedTo = '',
+    reqMissingDateOnly = false,
+    reqMatchType = '',
+  } = {},
+) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('列表响应格式异常，请稍后刷新重试。');
   }
@@ -391,6 +472,33 @@ function validateAndNormalizeNegativesPayload(raw, { reqPage = null, reqPageSize
   }
   if (reqTab != null && raw.tab !== reqTab) {
     throw new Error('列表页签与请求不一致，请稍后刷新重试。');
+  }
+  // R2 P2-07 & R3 P2-06: Require matching server appliedDateFilter receipt when date filter, missingDateOnly,
+  // OR new target matchType (NEGATIVE_ASIN / NEGATIVE_BRAND / NEGATIVE_TARGET_OTHER) was requested on 'applied'!
+  if (reqTab === 'applied' && (reqAdoptedFrom || reqAdoptedTo || reqMissingDateOnly)) {
+    const adf = raw.appliedDateFilter;
+    if (
+      !adf
+      || typeof adf !== 'object'
+      || Array.isArray(adf)
+      || adf.timezone !== 'Asia/Shanghai'
+      || String(adf.adoptedFrom || '') !== String(reqAdoptedFrom || '')
+      || String(adf.adoptedTo || '') !== String(reqAdoptedTo || '')
+      || Boolean(adf.missingDateOnly) !== Boolean(reqMissingDateOnly)
+    ) {
+      throw new Error('服务端未按所选时间条件返回筛选结果（可能版本尚未同步），已保留原列表，请稍后刷新重试。');
+    }
+  }
+  if (reqTab === 'applied' && NEW_APPLIED_TARGET_MATCH_TYPES.has(reqMatchType)) {
+    const adf = raw.appliedDateFilter;
+    if (!adf || typeof adf !== 'object' || Array.isArray(adf)) {
+      throw new Error('当前后端版本尚未支持否定 ASIN/品牌定向筛选，已保留原列表，请等待后端更新后重试。');
+    }
+    for (const it of raw.items) {
+      if (String(it?.matchType || '').toUpperCase() !== reqMatchType) {
+        throw new Error('服务端返回了与所选否定类型不符的记录，已保留原列表，请稍后刷新重试。');
+      }
+    }
   }
   if (reqPage != null && reqPageSize != null) {
     const expectedCount = Math.min(reqPageSize, Math.max(0, raw.total - (reqPage - 1) * reqPageSize));
@@ -1053,6 +1161,9 @@ export function mountNegativeManager(root, {
   let relevance = '';
   let source = '';
   let matchTypeFilter = '';
+  let adoptedFrom = '';
+  let adoptedTo = '';
+  let missingDateOnly = false;
   let sortBy = 'cost';
   let sortDir = 'desc';
   let page = 1;
@@ -1068,6 +1179,7 @@ export function mountNegativeManager(root, {
   let searchDraft = null; // Uncommitted search input draft (survives filter DOM re-render)
   let searchDraftPendingAfterBusy = false;
   let flashIsSyncWarning = false;
+  let flashIsDateError = false;
   let pendingUnverifiedFlash = '';
 
   function currentContextKey() {
@@ -1093,6 +1205,9 @@ export function mountNegativeManager(root, {
       relevance,
       source,
       matchTypeFilter,
+      adoptedFrom,
+      adoptedTo,
+      missingDateOnly,
       sortBy,
       sortDir,
       page,
@@ -1291,9 +1406,10 @@ export function mountNegativeManager(root, {
     pendingUnverifiedFlash = msg || '';
     renderFlashBox();
   };
-  const showFlash = (msg, { syncWarning = false } = {}) => {
+  const showFlash = (msg, { syncWarning = false, dateError = false } = {}) => {
     flashMsg = msg || '';
     flashIsSyncWarning = Boolean(flashMsg && syncWarning);
+    flashIsDateError = Boolean(flashMsg && dateError);
     renderFlashBox();
   };
 
@@ -1349,6 +1465,9 @@ export function mountNegativeManager(root, {
     if (refreshBtn) refreshBtn.disabled = busy;
     const recalcBtn = el('recalc');
     if (recalcBtn) recalcBtn.disabled = busy || pendingNavInFlight;
+    for (const node of root.querySelectorAll('[data-nm-date-from], [data-nm-date-to], [data-nm-date-preset], [data-nm-clear-date], [data-nm-missing-date-btn]')) {
+      node.disabled = busy;
+    }
     for (const node of root.querySelectorAll('[data-nm-check], thead input[type="checkbox"], [data-nm-match-select]')) {
       const rowId = node.dataset?.nmCheck || node.dataset?.nmMatchSelect;
       node.disabled = locked || isIdSubmittedInTab(rowId);
@@ -1490,7 +1609,12 @@ export function mountNegativeManager(root, {
     const mg = data?.modelGroups;
     const models = Array.isArray(mg?.models) ? mg.models : [];
     const unattr = Number(mg?.unattributedCount || 0);
-    if (!models.length && unattr === 0 && !selectedModel && !selectedAsin) {
+    const adf = data?.appliedDateFilter || null;
+    const excludedMissing = Number(adf?.excludedMissingDateCount || 0);
+    const hasAppliedDateBar = tab === 'applied' && Boolean(
+      adoptedFrom || adoptedTo || missingDateOnly || excludedMissing > 0,
+    );
+    if (!models.length && unattr === 0 && !selectedModel && !selectedAsin && !hasAppliedDateBar) {
       bar.hidden = true;
       return;
     }
@@ -1685,6 +1809,84 @@ export function mountNegativeManager(root, {
       scopeBar.append(left, tip);
       bar.appendChild(scopeBar);
     }
+
+    // Active applied-date filter status + missing-date reminder (Req #023-A)
+    if (tab === 'applied' && (adoptedFrom || adoptedTo || missingDateOnly)) {
+      const dateStatus = document.createElement('div');
+      dateStatus.className = 'nm-date-status-bar';
+      dateStatus.dataset.nmDateStatus = '1';
+      const left = document.createElement('div');
+      left.className = 'nm-active-scope-left';
+      const desc = document.createElement('span');
+      if (missingDateOnly) {
+        desc.append(document.createTextNode('时间筛选：'));
+        const st = document.createElement('strong');
+        st.textContent = '仅看缺少原始创建时间的记录';
+        desc.append(st);
+      } else {
+        const rangeText = adoptedFrom && adoptedTo
+          ? `${adoptedFrom} 至 ${adoptedTo}`
+          : (adoptedFrom ? `${adoptedFrom} 起` : `截至 ${adoptedTo}`);
+        desc.append(document.createTextNode('否词时间（北京时间）：'));
+        const st = document.createElement('strong');
+        st.className = 'pw-mono';
+        st.textContent = rangeText;
+        desc.append(st);
+      }
+      left.appendChild(desc);
+
+      const clrDateBtn = document.createElement('button');
+      clrDateBtn.type = 'button';
+      clrDateBtn.className = 'nm-clear-scope-btn';
+      clrDateBtn.dataset.nmClearDate = '1';
+      clrDateBtn.disabled = busy;
+      clrDateBtn.textContent = missingDateOnly ? '返回全部记录' : '× 清除时间';
+      clrDateBtn.addEventListener('click', () => {
+        const cur = getActiveState();
+        if (busy || cur.tab !== 'applied') return;
+        const searchPatch = consumePendingSearchPatch();
+        reload({
+          nextState: { ...(searchPatch || {}), adoptedFrom: '', adoptedTo: '', missingDateOnly: false, page: 1 },
+          clearOnSuccess: true,
+        });
+      });
+      left.appendChild(clrDateBtn);
+
+      const note = document.createElement('span');
+      note.className = 'ads-subtle';
+      note.textContent = missingDateOnly
+        ? '仅展示亚马逊未返回创建时间的现存记录（不以同步时间冒充）'
+        : (adf?.hasSharedModelRecords
+          ? '各型号数量已按该时段重算（含现存关键词 + 否定 ASIN；多产品共投活动在各对应型号均计入）'
+          : '各型号数量已按该时段重算（含当前现存关键词 + 否定 ASIN，不含已归档/已回滚）');
+      dateStatus.append(left, note);
+      bar.appendChild(dateStatus);
+    }
+
+    if (tab === 'applied' && !missingDateOnly && excludedMissing > 0) {
+      const missBar = document.createElement('div');
+      missBar.className = 'nm-missing-date-bar';
+      missBar.dataset.nmMissingDateNotice = '1';
+      const txt = document.createElement('span');
+      txt.textContent = `另有 ${excludedMissing} 条后台手动记录缺少亚马逊原始创建时间，未计入当前时间范围统计（绝不以同步时间冒充）。`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nm-missing-date-btn';
+      btn.dataset.nmMissingDateBtn = 'enter';
+      btn.disabled = busy;
+      btn.textContent = `仅看缺失时间 (${excludedMissing})`;
+      btn.addEventListener('click', () => {
+        const cur = getActiveState();
+        if (busy || cur.tab !== 'applied') return;
+        const searchPatch = consumePendingSearchPatch();
+        reload({
+          nextState: { ...(searchPatch || {}), adoptedFrom: '', adoptedTo: '', missingDateOnly: true, page: 1 },
+          clearOnSuccess: true,
+        });
+      });
+      missBar.append(txt, btn);
+      bar.appendChild(missBar);
+    }
   }
 
   function renderFilters() {
@@ -1768,10 +1970,117 @@ export function mountNegativeManager(root, {
         ['manual_console', '后台手动'],
       ], v => ({ source: v })));
       host.appendChild(makeSelect('data-nm-filter-match', () => getActiveState().matchTypeFilter, [
-        ['', '全部匹配方式'],
-        ['NEGATIVE_EXACT', '否定精准'],
-        ['NEGATIVE_PHRASE', '否定词组'],
+        ['', '全部类型 / 匹配方式'],
+        ['NEGATIVE_EXACT', '否定精准（词）'],
+        ['NEGATIVE_PHRASE', '否定词组（词）'],
+        ['NEGATIVE_ASIN', '否定 ASIN'],
+        ['NEGATIVE_BRAND', '否定品牌'],
+        ['NEGATIVE_TARGET_OTHER', '其他否定定向'],
       ], v => ({ matchTypeFilter: v })));
+
+      const dateBar = document.createElement('div');
+      dateBar.className = 'nm-date-bar';
+      dateBar.dataset.nmDateBar = '1';
+
+      const dateGroup = document.createElement('div');
+      dateGroup.className = 'nm-date-group';
+      const dLbl = document.createElement('span');
+      dLbl.className = 'nm-date-label';
+      dLbl.textContent = '否词时间（北京时间）';
+      const fromInp = document.createElement('input');
+      fromInp.type = 'date';
+      fromInp.className = 'nm-date-input';
+      fromInp.dataset.nmDateFrom = '1';
+      fromInp.setAttribute('aria-label', '否词开始日期');
+      fromInp.value = getActiveState().adoptedFrom || '';
+      const sep = document.createElement('span');
+      sep.className = 'ads-subtle';
+      sep.textContent = '至';
+      const toInp = document.createElement('input');
+      toInp.type = 'date';
+      toInp.className = 'nm-date-input';
+      toInp.dataset.nmDateTo = '1';
+      toInp.setAttribute('aria-label', '否词结束日期');
+      toInp.value = getActiveState().adoptedTo || '';
+
+      const onDateInputChange = () => {
+        const cur = getActiveState();
+        if (busy || cur.tab !== 'applied') {
+          fromInp.value = cur.adoptedFrom || '';
+          toInp.value = cur.adoptedTo || '';
+          return;
+        }
+        const nextFrom = String(fromInp.value || '').trim();
+        const nextTo = String(toInp.value || '').trim();
+        if (nextFrom && nextTo && nextFrom > nextTo) {
+          showFlash('否词开始日期不能晚于结束日期，请重新选择。', { dateError: true });
+          fromInp.value = cur.adoptedFrom || '';
+          toInp.value = cur.adoptedTo || '';
+          return;
+        }
+        if (nextFrom === cur.adoptedFrom && nextTo === cur.adoptedTo && !cur.missingDateOnly) return;
+        if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) {
+          fromInp.value = cur.adoptedFrom || '';
+          toInp.value = cur.adoptedTo || '';
+          return;
+        }
+        showFlash('');
+        const searchPatch = consumePendingSearchPatch();
+        reload({
+          nextState: {
+            ...(searchPatch || {}),
+            adoptedFrom: nextFrom,
+            adoptedTo: nextTo,
+            missingDateOnly: false,
+            page: 1,
+          },
+          clearOnSuccess: true,
+        });
+      };
+      fromInp.addEventListener('change', onDateInputChange);
+      toInp.addEventListener('change', onDateInputChange);
+      dateGroup.append(dLbl, fromInp, sep, toInp);
+
+      const presetsWrap = document.createElement('div');
+      presetsWrap.className = 'nm-date-presets';
+      const PRESETS = [
+        ['this_week', '本周'],
+        ['last_week', '上周'],
+        ['last_7d', '近 7 天'],
+        ['last_30d', '近 30 天'],
+        ['all', '不限'],
+      ];
+      for (const [key, label] of PRESETS) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'nm-date-preset';
+        btn.dataset.nmDatePreset = key;
+        btn.textContent = label;
+        btn.addEventListener('click', () => {
+          const cur = getActiveState();
+          if (busy || cur.tab !== 'applied') return;
+          const rng = getBeijingDatePresetRange(key);
+          if (cur.adoptedFrom === rng.from && cur.adoptedTo === rng.to && !cur.missingDateOnly) return;
+          if (!pendingDiscardConfirmed && !confirmDiscardDirtyState()) return;
+          showFlash('');
+          const searchPatch = consumePendingSearchPatch();
+          reload({
+            nextState: {
+              ...(searchPatch || {}),
+              adoptedFrom: rng.from,
+              adoptedTo: rng.to,
+              missingDateOnly: false,
+              page: 1,
+            },
+            clearOnSuccess: true,
+          });
+        });
+        presetsWrap.appendChild(btn);
+      }
+
+      dateBar.append(dateGroup, presetsWrap);
+      host.appendChild(dateBar);
+      syncFilterDom();
     } else {
       host.appendChild(makeSelect('data-nm-filter-type', () => getActiveState().candidateType, [
         ['', '全部类型'],
@@ -1809,6 +2118,28 @@ export function mountNegativeManager(root, {
     if (srcEl) srcEl.value = source;
     const mtEl = el('filter-match');
     if (mtEl) mtEl.value = matchTypeFilter;
+    const fromEl = el('date-from');
+    if (fromEl) fromEl.value = adoptedFrom;
+    const toEl = el('date-to');
+    if (toEl) toEl.value = adoptedTo;
+    const presetButtons = root.querySelectorAll('[data-nm-date-preset]');
+    if (presetButtons.length > 0) {
+      const now = new Date();
+      for (const btn of presetButtons) {
+        const key = btn.dataset.nmDatePreset;
+        let isActive = false;
+        if (!missingDateOnly) {
+          if (key === 'all') {
+            isActive = !adoptedFrom && !adoptedTo;
+          } else {
+            const rng = getBeijingDatePresetRange(key, now);
+            isActive = Boolean(rng.from && adoptedFrom === rng.from && adoptedTo === rng.to);
+          }
+        }
+        btn.classList.toggle('nm-date-preset-active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      }
+    }
     const ctEl = el('filter-type');
     if (ctEl) ctEl.value = candidateType;
     const urgEl = el('filter-urgency');
@@ -3466,7 +3797,11 @@ export function mountNegativeManager(root, {
     if (!items.length) {
       const p = document.createElement('p');
       p.className = 'ads-subtle nm-empty';
-      p.textContent = '当前筛选条件下没有已否记录。';
+      p.textContent = missingDateOnly
+        ? '当前筛选条件下没有缺少原始创建时间的已否记录。'
+        : ((adoptedFrom || adoptedTo)
+          ? '所选时间与筛选条件下没有现存已否记录（含关键词与否定 ASIN）。'
+          : '当前筛选条件下没有已否记录。');
       wrap.appendChild(p);
       return;
     }
@@ -3475,11 +3810,11 @@ export function mountNegativeManager(root, {
     tbl.className = 'pw-table nm-table';
     const thead = document.createElement('thead');
     const trH = document.createElement('tr');
-    const thAppliedVal = makeSortableTh('否词', 'value', { width: '190px' });
+    const thAppliedVal = makeSortableTh('否词 / 否定对象', 'value', { width: '190px' });
     thAppliedVal.classList.add('nm-sticky-col-1-only');
     trH.append(
       thAppliedVal,
-      makeSortableTh('匹配方式', 'matchType', { width: '132px' }),
+      makeSortableTh('类型 / 匹配方式', 'matchType', { width: '148px' }),
       makeSortableTh('挂在哪', null, { width: '190px' }),
       makeSortableTh('产品', null, { width: '175px' }),
       makeSortableTh('来源', 'source', { width: '100px' }),
@@ -3499,12 +3834,28 @@ export function mountNegativeManager(root, {
 
       const tdVal = document.createElement('td');
       tdVal.className = 'nm-sticky-col-1-only';
+      const valWrap = document.createElement('div');
+      valWrap.className = 'nm-applied-val-cell';
       const strong = document.createElement('strong');
+      if (row.matchType === 'NEGATIVE_ASIN') {
+        strong.className = 'pw-mono';
+      }
       strong.textContent = row.value || '—';
-      tdVal.appendChild(strong);
+      if (row.displayText && row.displayText !== row.value) {
+        strong.title = row.displayText;
+      }
+      valWrap.appendChild(strong);
+      if (row.matchType === 'NEGATIVE_ASIN') {
+        valWrap.appendChild(makeBadge('ASIN', 'nm-target-badge nm-target-badge-asin', row.displayText || '否定商品 ASIN'));
+      } else if (row.matchType === 'NEGATIVE_BRAND') {
+        valWrap.appendChild(makeBadge('品牌', 'nm-target-badge nm-target-badge-brand', row.displayText || '否定品牌'));
+      } else if (row.matchType === 'NEGATIVE_TARGET_OTHER') {
+        valWrap.appendChild(makeBadge('定向', 'nm-target-badge', row.displayText || '否定商品定向'));
+      }
+      tdVal.appendChild(valWrap);
 
       const tdMt = document.createElement('td');
-      tdMt.textContent = MATCH_TYPE_LABEL[row.matchType] || row.matchType || '—';
+      tdMt.textContent = formatAppliedMatchType(row.matchType, row.targetLevel);
 
       const tdWhere = renderTargetsCell(row, { allowExpandClick: false });
 
@@ -3527,7 +3878,29 @@ export function mountNegativeManager(root, {
 
       const tdAt = document.createElement('td');
       tdAt.className = 'pw-subline';
-      tdAt.textContent = fmtDateTime(row.adoptedAt);
+      // R2 P2-07: On manual_console rows, ONLY display trusted creation time (negatedAtSource === 'amazon_created_at' or explicit negatedAt).
+      // Never leak legacy backend's synced_at fallback when version-skewed against older 0.9.19!
+      const isTrustedManualTime = row.source === 'manual_console'
+        && (row.negatedAtSource === 'amazon_created_at' || (row.negatedAt != null && row.negatedAtSource !== 'unknown'));
+      const negTs = row.source === 'ai_proposal'
+        ? (row.negatedAt ?? row.adoptedAt ?? null)
+        : (isTrustedManualTime ? (row.negatedAt ?? row.adoptedAt ?? null) : null);
+      if (negTs) {
+        tdAt.textContent = fmtDateTime(negTs);
+        if (row.negatedAtSource === 'amazon_created_at') {
+          tdAt.title = '亚马逊后台原始创建时间（北京时间）';
+        } else if (row.negatedAtSource === 'ai_adopted_at') {
+          tdAt.title = '工作台采纳时间（北京时间）';
+        }
+      } else {
+        const unk = document.createElement('span');
+        unk.className = 'nm-time-unknown';
+        unk.textContent = '时间未知';
+        tdAt.appendChild(unk);
+        tdAt.title = row.syncedAt
+          ? `亚马逊未返回原始创建时间；最近同步：${fmtDateTime(row.syncedAt)}`
+          : '亚马逊未返回原始创建时间（或当前后端尚未返回创建时间来源）';
+      }
 
       const tdSt = document.createElement('td');
       const em = EXEC_STATUS_META[row.execStatus] || { label: row.execStatus || '—', cls: 'pw-badge-muted' };
@@ -3562,6 +3935,8 @@ export function mountNegativeManager(root, {
         b.textContent = '撤销';
         b.addEventListener('click', () => submitAction('revoke', [row.proposalId], null, '将回到建议否并从否词库移除，若已手动在后台挂了需要自己去删。确定撤销？'));
         tdOps.appendChild(b);
+      } else if (row.source === 'ai_proposal' && row.rollbackBlockedReason) {
+        tdOps.appendChild(makeBadge('不可回滚', 'pw-badge-muted', row.rollbackBlockedReason));
       } else {
         tdOps.textContent = '—';
       }
@@ -3676,6 +4051,9 @@ export function mountNegativeManager(root, {
     relevance = st.relevance;
     source = st.source;
     matchTypeFilter = st.matchTypeFilter;
+    adoptedFrom = st.adoptedFrom || '';
+    adoptedTo = st.adoptedTo || '';
+    missingDateOnly = Boolean(st.missingDateOnly);
     sortBy = st.sortBy;
     sortDir = st.sortDir;
     page = st.page;
@@ -3740,6 +4118,12 @@ export function mountNegativeManager(root, {
     if (eff.tab === 'applied') {
       if (eff.source) sp.set('source', eff.source);
       if (eff.matchTypeFilter) sp.set('matchType', eff.matchTypeFilter);
+      if (eff.missingDateOnly) {
+        sp.set('missingDateOnly', '1');
+      } else {
+        if (eff.adoptedFrom) sp.set('adoptedFrom', eff.adoptedFrom);
+        if (eff.adoptedTo) sp.set('adoptedTo', eff.adoptedTo);
+      }
     } else {
       if (eff.candidateType) sp.set('candidateType', eff.candidateType);
       if (eff.urgency) sp.set('urgency', eff.urgency);
@@ -3867,6 +4251,12 @@ export function mountNegativeManager(root, {
       ...baseState,
       ...(nextState && typeof nextState === 'object' ? nextState : {}),
     };
+    // R2 P2-06: Always force applied-only date filters empty whenever navigating to or staying on a non-applied tab!
+    if (eff.tab !== 'applied') {
+      eff.adoptedFrom = '';
+      eff.adoptedTo = '';
+      eff.missingDateOnly = false;
+    }
     const isNavigating = Boolean(nextState || hasPending);
     const reqSeq = ++loadSeq;
     const getStartCoordSeq = sharedCoord.seq;
@@ -3901,6 +4291,10 @@ export function mountNegativeManager(root, {
         reqTab: eff.tab,
         reqStoreId: storeId,
         reqCountryCode: cc,
+        reqAdoptedFrom: eff.tab === 'applied' && !eff.missingDateOnly ? eff.adoptedFrom : '',
+        reqAdoptedTo: eff.tab === 'applied' && !eff.missingDateOnly ? eff.adoptedTo : '',
+        reqMissingDateOnly: eff.tab === 'applied' && Boolean(eff.missingDateOnly),
+        reqMatchType: eff.tab === 'applied' ? eff.matchTypeFilter : '',
       });
       const nextTotal = nextData.total;
       const maxPages = Math.max(1, Math.ceil(nextTotal / eff.pageSize));
@@ -4257,7 +4651,7 @@ export function mountNegativeManager(root, {
         }
         if (staleSubmittedEchoCount > 0) {
           showFlash('部分已提交记录尚未完成服务端状态同步，已自动暂隐并锁定防重复提交，请稍后点击「刷新」。', { syncWarning: true });
-        } else if (flashIsSyncWarning) {
+        } else if (flashIsSyncWarning || flashIsDateError) {
           showFlash('');
         }
       } catch (renderErr) {
@@ -4314,6 +4708,7 @@ export function mountNegativeManager(root, {
           tab: nextTab,
           selectedModel: dropUnattr ? '' : cur.selectedModel,
           selectedModelLabel: dropUnattr ? '' : cur.selectedModelLabel,
+          ...(nextTab !== 'applied' ? { adoptedFrom: '', adoptedTo: '', missingDateOnly: false } : {}),
           page: 1,
           sortBy: nextTab === 'applied' ? 'adoptedAt' : 'cost',
           sortDir: 'desc',
@@ -4552,8 +4947,16 @@ export function mountNegativeManager(root, {
       nextState.candidateType = '';
       nextState.urgency = '';
       nextState.q = '';
+      nextState.adoptedFrom = '';
+      nextState.adoptedTo = '';
+      nextState.missingDateOnly = false;
     } else {
       nextState.relevance = '';
+      if (nextTab !== 'applied') {
+        nextState.adoptedFrom = '';
+        nextState.adoptedTo = '';
+        nextState.missingDateOnly = false;
+      }
       if (nextTab !== 'applied' && cur.selectedModel === '__unattributed__') {
         nextState.selectedModel = '';
         nextState.selectedModelLabel = '';
@@ -4646,8 +5049,12 @@ export function mountNegativeManager(root, {
       selectedModel = '';
       selectedModelLabel = '';
       selectedAsin = '';
+      adoptedFrom = '';
+      adoptedTo = '';
+      missingDateOnly = false;
       clearSelectionAndEdits();
       showFlash('');
+      syncFilterDom();
       renderModelBar();
       renderPager();
     },

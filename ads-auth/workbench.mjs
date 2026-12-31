@@ -4,8 +4,8 @@ import { mountCampaignDetail } from './campaign-detail.mjs?v=20261230-req019-str
 import { mountKnowledgeBase } from './knowledge-base.mjs?v=20261230-req017-listing';
 import { mountKbThresholds } from './kb-thresholds.mjs?v=20261230-req019-strat';
 import { mountProposalWorkbench } from './proposal-workbench.mjs?v=20261230-req019-strat';
-import { mountNegativeManager } from './negative-manager.mjs?v=20261230-hardening-5items';
-import { mountOpsCards } from './ops-cards.mjs?v=20261230-req019-strat';
+import { mountNegativeManager } from './negative-manager.mjs?v=20261231-req023-ab';
+import { mountOpsCards } from './ops-cards.mjs?v=20261231-req023-ab';
 import { mountKeywordPromote } from './keyword-promote.mjs?v=20261230-req019-strat';
 import { mountHelpAssistant } from './help-assistant.mjs?v=20261230-req014-history';
 import { parseCampaignFromUrl, syncCampaignUrl } from './campaign-link.mjs';
@@ -98,6 +98,8 @@ const messages = {
   ACTIVE_BINDING_NOT_FOUND: '当前站点尚未绑定有效广告账户。',
   PROMOTE_ALREADY_EXISTED_NOT_ROLLBACKABLE: '该拓词单复用线上既有关键词（非本单新建），禁止回滚以免误暂停原有在投词。',
   PROMOTE_MISSING_CREATED_KEYWORD_ID: '该拓词单缺少本单新建关键词编号，禁止自动回滚以免误暂停既有词。',
+  INVALID_PROPOSAL_TARGET_IDENTITY: '该投放调价提案的对象编号、广告组或对象类型异常/冲突，已禁止采纳；请点击忽略。',
+  NEGATIVE_ROLLBACK_OWNERSHIP_CONFLICT: '原提案创建的否词已失效（或仅复用既有否词），当前线上为同词新实体，已拦截自动回滚以免误删手动否词。',
   PROMOTE_UNVERIFIED_OWNERSHIP: '该拓词单缺少本单新建归属凭证（历史旧单或异常记录），为防止误暂停线上既有词，已禁止自动回滚；请核对执行日志后到亚马逊后台处理。',
   PROMOTE_TARGET_LOCKED_BY_PRIOR_RECEIPT: '该拓词提案已有创建回执或待核实写入记录，禁止直接变更落地广告组；请先人工核实原关键词或新建独立提案。',
   EXECUTOR_DISABLED_FOR_ROLLBACK: '当前站点执行器已关闭，无法自动回滚亚马逊线上配置；请先开启执行器或前往亚马逊后台手动恢复。',

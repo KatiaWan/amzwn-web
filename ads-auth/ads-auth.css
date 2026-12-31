@@ -4141,3 +4141,179 @@
     flex-wrap: wrap;
   }
 }
+
+/* ============================================================================
+   Req #023-A (Applied negative date range & ASIN/brand badges)
+   & Req #023-B (Ops card section ③ fixed 7-day average CPC)
+   ============================================================================ */
+#ads-workbench .nm-date-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  flex: 1 1 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--amz-line, #e0e3de);
+  background: var(--amz-panel-2, #f7f8f6);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+#ads-workbench .nm-date-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#ads-workbench .nm-date-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--amz-sub, #56605c);
+  white-space: nowrap;
+}
+#ads-workbench .nm-date-input {
+  height: 30px;
+  padding: 2px 8px;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  border-radius: 7px;
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#ads-workbench .nm-date-input:focus {
+  outline: none;
+  border-color: var(--amz-brand, #173a39);
+  box-shadow: 0 0 0 2px rgba(23, 58, 57, 0.14);
+}
+#ads-workbench .nm-date-presets {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#ads-workbench .nm-date-preset {
+  appearance: none;
+  min-height: 28px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-ink, #17201e);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+#ads-workbench .nm-date-preset:hover:not(:disabled) {
+  border-color: var(--amz-brand, #173a39);
+  color: var(--amz-brand, #173a39);
+}
+#ads-workbench .nm-date-preset-active {
+  background: var(--amz-brand, #173a39) !important;
+  border-color: var(--amz-brand, #173a39) !important;
+  color: #ffffff !important;
+}
+#ads-workbench .nm-date-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--amz-panel, #ffffff);
+  border: 1px solid rgba(23, 58, 57, 0.22);
+  font-size: 12px;
+  color: var(--amz-ink, #17201e);
+}
+#ads-workbench .nm-missing-date-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--amz-money-soft, #fbf1e1);
+  border: 1px solid rgba(154, 93, 18, 0.34);
+  font-size: 12px;
+  color: var(--amz-money, #9a5d12);
+}
+#ads-workbench .nm-missing-date-btn {
+  appearance: none;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(154, 93, 18, 0.42);
+  background: var(--amz-panel, #ffffff);
+  color: var(--amz-money, #9a5d12);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#ads-workbench .nm-missing-date-btn:hover:not(:disabled) {
+  background: #fff7e6;
+}
+#ads-workbench .nm-applied-val-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#ads-workbench .nm-target-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 700;
+  background: var(--amz-panel-2, #f7f8f6);
+  color: var(--amz-sub, #56605c);
+  border: 1px solid var(--amz-line-2, #cfd4ce);
+}
+#ads-workbench .nm-target-badge-asin {
+  background: var(--amz-brand-soft, #e2ebe9);
+  color: var(--amz-brand, #173a39);
+  border-color: rgba(23, 58, 57, 0.28);
+}
+#ads-workbench .nm-target-badge-brand {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: rgba(154, 93, 18, 0.32);
+}
+#ads-workbench .nm-time-unknown {
+  color: var(--amz-sub, #56605c);
+  font-style: italic;
+}
+#ads-workbench .oc-tgt-metrics {
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--amz-panel-2, #f7f8f6);
+  border: 1px solid var(--amz-line, #e0e3de);
+  max-width: 100%;
+  word-break: break-word;
+}
+#ads-workbench .oc-tgt-metrics-warn {
+  background: var(--amz-money-soft, #fbf1e1);
+  color: var(--amz-money, #9a5d12);
+  border-color: rgba(154, 93, 18, 0.34);
+  font-weight: 600;
+}
+#ads-workbench .oc-tgt-metrics-muted {
+  border-style: dashed;
+}
+@media (max-width: 520px) {
+  #ads-workbench .nm-date-input {
+    width: 132px;
+    min-width: 0;
+  }
+}
